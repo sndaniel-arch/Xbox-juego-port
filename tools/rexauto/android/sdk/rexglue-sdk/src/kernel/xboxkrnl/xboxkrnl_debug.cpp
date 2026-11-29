@@ -326,10 +326,13 @@ void KeBugCheckEx_entry(u32 code, u32 param1, u32 param2, u32 param3, u32 param4
   // Release -- so the game kept running with whatever inconsistent
   // state made it bugcheck, and the failure surfaced later as an
   // unrelated crash or silent corruption. The game calls KeBugCheck
-  // (code 242, via sub_82A3DAE8) and KeBugCheckEx (7 sites in
-  // ppc_recomp.250.cpp, 3 in .260.cpp) on internal-inconsistency
-  // paths, including the R21 guard tripwire (sub_82A365C0 tail-calls
-  // sub_82A3DAE8 when a guard value differs). Abort after giving a
+  // (code 242, via sub_82A3DAE8) and KeBugCheckEx on
+  // internal-inconsistency paths, including the R21 guard tripwire
+  // (sub_82A365C0 tail-calls sub_82A3DAE8 when a guard value
+  // differs). (Ronda 27, A3-R27-01: the old census "7 sites in
+  // .250.cpp, 3 in .260.cpp" was stale -- those files do not exist
+  // in this tree; the live census @ 26e964a7 is 8 KeBugCheck +
+  // 4 KeBugCheckEx sites across 12 files.) Abort after giving a
   // debugger its chance: the STOP line above stays in the log, and
   // the process dies with SIGABRT instead of continuing silently.
   // No correct guest code can depend on returning from KeBugCheck --
