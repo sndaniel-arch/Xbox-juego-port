@@ -391,9 +391,18 @@ public final class GpuDriver {
         // no pueda renombrar sobre ella) y "driver.txt.tmp" es la
         // escritura en curso de esa misma config. Los tres caen al
         // slug plano "driver", como "." / "..".
+        // (Hunt v1.4.6 ronda 28, A4-R28-01.) ".old" es el sufijo del backup
+        // del reemplazo (importZip :409-:418) y installed() (:242) salta
+        // todo directorio que termina en ".old": un driver con slug
+        // "foo.old" (p. ej. un zip "panvk.old.zip" — stripZip solo quita
+        // la extension) se instalaba pero nunca se listaba en la UI
+        // (invisible, no seleccionable ni borrable) y, peor, el siguiente
+        // import de un driver "foo" borraba el directorio "foo.old" con
+        // deleteTree(backup) (:410) sin que nadie lo hubiera visto. El
+        // sufijo cae al slug plano "driver", como los reservados de arriba.
         if (slug.isEmpty() || slug.equals(".") || slug.equals("..") || slug.equals("tmp") ||
             slug.equals("driver.txt") || slug.equals("driver.txt.tmp") ||
-            slug.startsWith("import_")) slug = "driver";
+            slug.startsWith("import_") || slug.endsWith(".old")) slug = "driver";
         File dest = new File(root(), slug);
         // (Hunt v1.4.6 ronda 11, A4-R11-07.) The old code deleted the
         // installed driver first and then renamed tmp over it, ignoring
