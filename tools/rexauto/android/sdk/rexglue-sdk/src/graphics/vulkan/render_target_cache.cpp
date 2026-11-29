@@ -234,6 +234,19 @@ bool VulkanRenderTargetCache::Initialize(uint32_t shared_memory_binding_count) {
     // shaders, and the usage of fragment shader interlock, prefer the former
     // for simplicity.
     if (!fsi_path_supported) {
+      // (Caza v1.4.6 ronda 28, A1-R28-01.) The explicit "fsi" request is
+      // downgraded silently here: unlike the three format-driven path
+      // switches below (which all REXGPU_WARN when they change path_),
+      // this one left no trace, so a phone log could never tell whether
+      // the requested fragment-shader-interlock path or the host render
+      // target path is active -- and a user who hand-set
+      // render_target_path_vulkan=fsi would never know the device
+      // refused it (Mali has no fragment shader interlock). Log-only;
+      // no behavior change.
+      REXGPU_WARN(
+          "VulkanRenderTargetCache: Fragment shader interlock path "
+          "requested (render_target_path_vulkan=fsi) but unsupported on "
+          "this device; falling back to host render targets");
       path_ = Path::kHostRenderTargets;
     }
   }
