@@ -84,21 +84,21 @@
 #     8BA00 no sirve como etiqueta en 6E950/85428 (arg stale a 9DA60);
 #     los leaks de slots en el camino de skip son de una sola vez.
 # RONDA 27 (A2): 28 sitios crash-(i)/(ii) nuevos (ver evidence-a2.md R27):
-# - 25 arg-+136 59F10: guardia tras la carga `lwz r3,136(rX)` (el ctor
-# deja el lazy en 0 si su Alloc(24) falla; 59F10 leeria [0+4]);
-# 14 reutilizan etiqueta R26 de epilogo, 11 crean etiqueta
-# nueva `loc_<func>_r27_skip` (3 compartidas entre hermanos).
-# - 2 arg-+136 getters 3A728 (84348, 82F00): misma premisa +136, el
-# getter leeria [0+20]; 87838 refutado (MT Guard-A domina).
-# - 1 ret-61508 (61A00:10171, 2a llamada): 61508 devuelve 0 y 29538
-# dereferencia [r3+16]/[r3+28]; la 1a llamada ya estaba guardada R22.
-# - 1 custom 691A0: replica `mr r3,r31` (devuelve `this`), salta a la
-# etiqueta R26 existente.
-# - Simple-B2: NO SE TOCA. Refutaciones R27: 62/63 sitios 61508 sin
-# ancla ya tenian Guard-A MT (check r3==0 ANTES de la llamada); los 4 sitios 59F10 sin guardia eran los
-# no-targets de R26; los retornos de getter son seguros aguas abajo
-# (callees SIB comprueban r31==0); P20-A2-01 CERRADO en R25
-# (57/57 SIB guardados; ver evidence-a2.md R25 §1).
+#   - 25 arg-+136 59F10: guardia tras la carga `lwz r3,136(rX)` (el ctor
+#     deja el lazy en 0 si su Alloc(24) falla; 59F10 leeria [0+4]);
+#     14 reutilizan etiqueta R26 de epilogo, 11 crean etiqueta
+#     nueva `loc_<func>_r27_skip` (3 compartidas entre hermanos).
+#   - 2 arg-+136 getters 3A728 (84348, 82F00): misma premisa +136, el
+#     getter leeria [0+20]; 87838 refutado (MT Guard-A domina).
+#   - 1 ret-61508 (61A00:10171, 2a llamada): 61508 devuelve 0 y 29538
+#     dereferencia [r3+16]/[r3+28]; la 1a llamada ya estaba guardada R22.
+#   - 1 custom 691A0: replica `mr r3,r31` (devuelve `this`), salta a la
+#     etiqueta R26 existente.
+#   - Simple-B2: NO SE TOCA. Refutaciones R27: 62/63 sitios 61508 sin
+#     ancla ya tenian Guard-A MT (check r3==0 ANTES de la llamada); los 4 sitios 59F10 sin guardia eran los
+#     no-targets de R26; los retornos de getter son seguros aguas abajo
+#     (callees SIB comprueban r31==0); P20-A2-01 CERRADO en R25
+#     (57/57 SIB guardados; ver evidence-a2.md R25 §1).
 # Post-codegen guard pass for the deterministic R14 crash (hunt v1.4.6, ronda 15,
 # A2-R15-01). Runs on the GENERATED tree, after tools/localize_fix_col.py and
 # before the pack step, like the localize pass (same CLI: a glob of
@@ -1525,7 +1525,7 @@ TARGETS_R27 = [
     ('sub_82487220', 135, 'sub_82487220+ARG136A', ('\t// lwz r3,136(r31)', '\tctx.r3.u64 = REX_LOAD_U32(ctx.r31.u32 + 136);', '\t// stw r10,116(r1)', '\tREX_STORE_U32(ctx.r1.u32 + 116, ctx.r10.u32);', '\t// bl 0x82459f10', '\tctx.lr = 0x824872B0;', '\tsub_82459F10(ctx, base);'), 2, 'r3', 'loc_82487220_r26_skip', None, None),
     ('sub_82487220', 135, 'sub_82487220+ARG136B', ('\t// lwz r3,136(r31)', '\tctx.r3.u64 = REX_LOAD_U32(ctx.r31.u32 + 136);', '\t// bl 0x82459f10', '\tctx.lr = 0x82487378;', '\tsub_82459F10(ctx, base);'), 2, 'r3', 'loc_82487220_r26_skip', None, None),
     ('sub_82488148', 174, 'sub_82488148+ARG136', ('\t// lwz r3,136(r30)', '\tctx.r3.u64 = REX_LOAD_U32(ctx.r30.u32 + 136);', '\t// bl 0x82459f10', '\tctx.lr = 0x82488274;', '\tsub_82459F10(ctx, base);'), 2, 'r3', 'loc_82488148_r26_skip', None, None),
-    ('sub_824691A0', 63, 'sub_824691A0+ARG136', ('\t// lwz r3,136(r31)', '\tctx.r3.u64 = REX_LOAD_U32(ctx.r31.u32 + 136);', '\t// bl 0x82459f10', '\tctx.lr = 0x824693F4;', '\tsub_82459F10(ctx, base);'), 2, None, 'loc_824691A0_r26_skip', None, '\t// GUARD_R27 sub_824691A0+ARG136: 59F10 recibe `this`==0 ([r31+136]==0, el ctor\ntor dejo el lazy en 0 cuando su Alloc(24) fallo;) su primera\n\t// instruccion `lwz r11,4(r3)` leeria [0+4] -> SIGSEGV en base+4\n\t// (crash-(i)). 691A0 devuelve `this` (mr r3,r31 en 9860; r31 = r3\n\t// de entrada, unico escritor en [9860,10251)); el snippet replica\n\t// ese `mr r3,r31` antes de saltar al epilogo R26.\n\tif (ctx.r3.u32 == 0) {\n\t\tctx.r3.u64 = ctx.r31.u64;\n\t\tgoto loc_824691A0_r26_skip;\n\t}\n'),
+    ('sub_824691A0', 63, 'sub_824691A0+ARG136', ('\t// lwz r3,136(r31)', '\tctx.r3.u64 = REX_LOAD_U32(ctx.r31.u32 + 136);', '\t// bl 0x82459f10', '\tctx.lr = 0x824693F4;', '\tsub_82459F10(ctx, base);'), 2, None, 'loc_824691A0_r26_skip', None, '\t// GUARD_R27 sub_824691A0+ARG136: 59F10 recibe `this`==0 ([r31+136]==0, el ctor\n\t// dejo el lazy en 0 cuando su Alloc(24) fallo); su primera\n\t// instruccion `lwz r11,4(r3)` leeria [0+4] -> SIGSEGV en base+4\n\t// (crash-(i)). 691A0 devuelve `this` (mr r3,r31 en 9860; r31 = r3\n\t// de entrada, unico escritor en [9860,10251)); el snippet replica\n\t// ese `mr r3,r31` antes de saltar al epilogo R26.\n\tif (ctx.r3.u32 == 0) {\n\t\tctx.r3.u64 = ctx.r31.u64;\n\t\tgoto loc_824691A0_r26_skip;\n\t}\n'),
 ]
 
 R27_IDS = {t[2] for t in TARGETS_R27}
@@ -2743,7 +2743,7 @@ def main():
               f"{', '.join(missing_r27)} -- the generated tree does not "
               "contain them (glob or codegen changed)", file=sys.stderr)
         return 1
-            # (Ronda 17, A2-R17-04.) Write only now: every file transformed
+    # (Ronda 17, A2-R17-04.) Write only now: every file transformed
     # cleanly and every target was found, so a failed run above modified
     # zero files. In dry-run mode nothing is written, same as before.
     for path, new_text in pending:
