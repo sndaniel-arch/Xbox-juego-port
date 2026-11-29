@@ -481,6 +481,14 @@ REX_HOOK_RAW(__imp___vsnprintf) {
     }
   } else {
     std::memcpy(buffer, data.str().c_str(), buffer_count);
+    // (Hunt v1.4.6, ronda 28, A3-R28-01.) MS Learn (_vsnprintf):
+    // unlike C99 vsnprintf, _vsnprintf does NOT null-terminate on
+    // truncation and returns -1 -- the same -1 the __snprintf
+    // sibling above already returns. The old code returned the
+    // would-be count, so a caller branching on r3 <= 0 (the live
+    // site .99.cpp:37266 does exactly that) took the "success"
+    // path with a truncated, unterminated buffer.
+    count = -1;
   }
   ctx.r3.u64 = count;
 }
@@ -577,6 +585,11 @@ REX_HOOK_RAW(__imp___vsnwprintf) {
   } else {
     rex::memory::copy_and_swap(buffer, reinterpret_cast<const uint16_t*>(data.wstr().c_str()),
                                buffer_count);
+    // (Hunt v1.4.6, ronda 28, A3-R28-01.) Same -1-on-truncation
+    // contract as __vsnprintf above (MS Learn: _vsnwprintf
+    // returns -1 when it runs out of buffer); mirrors the
+    // __snwprintf sibling, which already returns -1 here.
+    count = -1;
   }
   ctx.r3.u64 = count;
 }
