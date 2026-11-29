@@ -1037,6 +1037,17 @@ jobs:
           $r27Total = @(Select-String -Path "$gen\childoflight_recomp.*.cpp" -Pattern "GUARD_R27").Count
           if ($r27Total -lt 28) { Write-Host "::error::R27 guard did not land: $r27Total GUARD_R27 markers (expected >= 28: A2-R27)"; exit 1 }
           Write-Host "R27 guard verified: $r27Total GUARD_R27 markers (A2-R27)"
+          # (Hunt v1.4.6, ronda 28, R28-GUARD-01.) Tripwire R28:
+          # 13 marcadores GUARD_R28 (A2-R28) en el arbol
+          # generado. Si la guardia R28 no aterriza, el run falla aqui
+          # aunque el script saliera exit 0. (A2 entrego el conteo
+          # final, 13, y el placeholder quedo sustituido por 13 en
+          # este bloque y en el diff A2-R28-tripwire-workflow.diff.)
+          # Con 13 el paso exige >= 13 marcadores GUARD_R28 en el arbol.
+          # (Familia crash-(i) sub_82459F10 arg-+152/+172 y SIB base+0; detalle en evidence-a2.md de R28.)
+          $r28Total = @(Select-String -Path "$gen\childoflight_recomp.*.cpp" -Pattern "GUARD_R28").Count
+          if ($r28Total -lt 13) { Write-Host "::error::R28 guard did not land: $r28Total GUARD_R28 markers (expected >= 13: A2-R28)"; exit 1 }
+          Write-Host "R28 guard verified: $r28Total GUARD_R28 markers (A2-R28)"
 
       - name: Title metadata (name, Title ID, cover)
         id: meta
