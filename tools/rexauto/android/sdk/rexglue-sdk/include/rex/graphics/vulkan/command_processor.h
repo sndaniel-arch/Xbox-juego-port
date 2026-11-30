@@ -135,6 +135,11 @@ class VulkanCommandProcessor : public CommandProcessor {
   void InvalidateGpuMemory() override;
   void InitializeShaderStorage(const std::filesystem::path& cache_root, uint32_t title_id,
                                bool blocking) override;
+  // (Caza v1.4.6 ronda 29, A3-R29-01.) Forwards the T2 "al salir" save
+  // request to the pipeline cache (null-checked: pipeline_cache_ only
+  // exists after SetupContext, same race as InitializeShaderStorage
+  // above, A1-R24-01).
+  void RequestDriverPipelineCacheSave() override;
 
   ui::vulkan::VulkanDevice* GetVulkanDevice() const {
     return static_cast<const ui::vulkan::VulkanProvider*>(graphics_system_->provider())
