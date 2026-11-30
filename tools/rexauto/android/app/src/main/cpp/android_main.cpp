@@ -1761,6 +1761,15 @@ Java_com_rexauto_port_MainActivity_nativeResumeEmulation(JNIEnv* /*env*/, jclass
 JNIEXPORT void JNICALL
 Java_com_rexauto_port_MainActivity_nativeRequestPipelineCacheSave(JNIEnv* /*env*/,
                                                                  jclass /*clazz*/) {
+  // (Hunt v1.4.6 ronda 30, A4-R30-02.) Log the request: the save itself
+  // is silent (an atomic flag, honoured later on the CP thread) and the
+  // pipeline cache keeps no log line of its own (R29 §3.4), so without
+  // this there is no way to tell from logcat whether the onPause /
+  // onDestroy hook fired at all. Logged at entry, before the
+  // runtime null check, so a request with no runtime behind it is
+  // visible too. ALOGI, not REXLOG: this can fire before the rex log
+  // file exists. One line per pause/destroy; no behaviour change.
+  ALOGI("android_main: pipeline cache save requested (MainActivity onPause/onDestroy)");
   rex::Runtime* runtime = rex::Runtime::instance();
   if (!runtime) return;
   if (auto* graphics_system = runtime->graphics_system()) {
