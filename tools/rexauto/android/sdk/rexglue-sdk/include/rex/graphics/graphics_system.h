@@ -83,6 +83,11 @@ class GraphicsSystem : public system::IGraphicsSystem {
 
   void InitializeShaderStorage(const std::filesystem::path& cache_root, uint32_t title_id,
                                bool blocking) override;
+  // (Caza v1.4.6 ronda 29, A3-R29-01.) T2 "al salir" save: forwards to
+  // the command processor (null-checked like every other path here,
+  // A1-R3-05). The pipeline cache itself only records the request; the
+  // write runs on the next quiescent EndSubmission.
+  void RequestDriverPipelineCacheSave() override;
 
   bool is_paused() const { return paused_; }
   void Pause() override;

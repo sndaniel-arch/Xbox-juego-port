@@ -115,6 +115,13 @@ class CommandProcessor {
   virtual void InitializeShaderStorage(const std::filesystem::path& cache_root, uint32_t title_id,
                                        bool blocking);
 
+  // (Caza v1.4.6 ronda 29, A3-R29-01.) T2 "al salir" save request: the
+  // base implementation is a no-op (D3D12 has no driver blob to persist);
+  // Vulkan overrides it to forward to the pipeline cache. May be called
+  // from any thread: implementations must only record the request, never
+  // write the blob here.
+  virtual void RequestDriverPipelineCacheSave();
+
   void InitializeRingBuffer(uint32_t ptr, uint32_t size_log2);
   void EnableReadPointerWriteBack(uint32_t ptr, uint32_t block_size_log2);
 
