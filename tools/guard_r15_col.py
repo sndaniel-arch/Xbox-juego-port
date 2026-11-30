@@ -112,6 +112,25 @@
 #     limpios deja el cr fresco (5E538: 15 falsos positivos stale-cond).
 #   - Refutaciones R28: ver evidence-a2.md (MT-DOMINATED, SIB-MISSING
 #     resueltos, grupo +156, getters 3A728/3A7C0, 86E78 bypass de bucle).
+# RONDA 30 (A2): 16 sitios crash-(i) nuevos, familia GET-CHAIN (ver evidence-a2.md R30):
+#   - 13 GET-CHAIN-A (53538 -> 38A80): ret-guard tras la llamada a 53538;
+#     salto a la etiqueta EXISTENTE de camino-nulo del bucle (misma
+#     semantica que el chequeo del singleton); el epilogo NO se usa
+#     (abortaria el bucle entero). 545C0 verificada verbatim.
+#   - 2 GET-CHAIN-B (139B0 -> 36630): C8940 con etiqueta nueva en el
+#     epilogo-leaf; C9A60 con custom que replica `mr r3,r30` (devuelve
+#     `this`) y salta a loc_824C9C18.
+#   - 1 59F10-RET (7B6D0): ret-guard tras la llamada a 59F10; custom que
+#     replica `mr r3,r31` (devuelve `this`) y salta a la etiqueta nueva
+#     en el epilogo-leaf (resuelve el diferido 74328:10343).
+#   - Re-run 108 sitios R24/R25: reproduce R28 exacto (86 GUARDABLE /
+#     22 NEEDS-MANUAL, 0 cambios de veredicto por funcion). Censo SIB
+#     generalizado (80 sitios): 4 sitios 61508 nuevos, los 4 refutados.
+#   - Censo de lazy getters: 20 candidatos; 15 sitios de cadena (arriba);
+#     C54D0 diferido (falta procedencia del array).
+#   - Leccion del analizador: `function_returns_value` (a) no ve el
+#     `mr r3,rXX` tras `__restgprlr_` (54EB8 devuelve r31).
+#   - Simple-B2: NO SE TOCA.
 # Post-codegen guard pass for the deterministic R14 crash (hunt v1.4.6, ronda 15,
 # A2-R15-01). Runs on the GENERATED tree, after tools/localize_fix_col.py and
 # before the pack step, like the localize pass (same CLI: a glob of
@@ -1629,6 +1648,88 @@ def _r28_snippet(tag, reg, skip):
             % (R28_MARKER, tag, _r28_comment(tag), reg, skip))
 
 
+R30_MARKER = "GUARD_R30"
+
+# RONDA 30 (A2): 16 sitios crash-(i) nuevos, familia GET-CHAIN: el retorno
+# de un lazy getter (0 si su Alloc fallo) se pasa sin chequear como `this`
+# al siguiente getter, que lee [r3+0]/[r3+4] con r3==0 -> SIGSEGV
+# (func, file_no, tag, anchor_lines, insert_after, check_reg, skip,
+# new_label, custom). Mismo formato y misma semantica que
+# TARGETS_R24/R25/R26/R27/R28 (Fase 2d/2e/2f/2g/2h). Guardia de retorno
+# (ret-guard, forma R26): se inserta tras el ancla de 3 lineas de la
+# llamada al getter (insert_after=3, check r3).
+# 13 GET-CHAIN-A (53538 -> 38A80): 53538 devuelve 0 si su Alloc(8) fallo;
+# 38A80 lee [r3+0] -> SIGSEGV en base+0. Salto a la etiqueta EXISTENTE
+# de camino-nulo del bucle (la misma a la que salta el chequeo del
+# singleton antes de la llamada): misma semantica que el camino-nulo
+# original (saltar este item y seguir el bucle con los items restantes).
+# La etiqueta del epilogo NO se usa aqui: abortaria el bucle entero.
+# 545C0 verificada verbatim (r3==0, r31==0 identicos en ambos caminos);
+# las otras 12, por auditoria del analizador + mismo idioma.
+# 2 GET-CHAIN-B (139B0 -> 36630): 139B0 devuelve 0 si su Alloc(16)
+# fallo; 36630 lee [r3+4] -> SIGSEGV en base+4.
+#   - C8940: funcion void, sin `mr r3,rXX` antes del ancla del epilogo;
+#     etiqueta nueva `loc_824C8940_r30_skip` en el epilogo-leaf auditado.
+#   - C9A60: custom (ningun candidato ok: return-zero -- C9A60 devuelve
+#     `this` = r30 y el `mr r3,r30` esta en la region saltada). El custom
+#     replica `mr r3,r30` y salta a loc_824C9C18 (etiqueta de fallo del
+#     propio codigo, usada por 4+ caminos); r30 es `this` desde la entrada
+#     (@11521) y no se reescribe antes del corte.
+# Leaks de slots en el camino de skip: de una sola vez, documentados por
+# sitio en evidence-a2.md R30 (misma semantica que R26/R27/R28; en
+# cadena A son los mismos que el camino-nulo original ya salta).
+# OJO (leccion del analizador, R30): `function_returns_value` (a) rompe
+# ante una CALL entre `mr r3,rXX` y `return;` -- pero `__restgprlr_` es
+# justo esa CALL en toda funcion no-leaf: 54EB8 devuelve r31 (`mr r3,r31`
+# antes del epilogo) y el analizador lo marco void, eligiendo el
+# epilogo-leaf que saltaba el `mr`. Para 54EB8 se usa la etiqueta
+# existente loc_82454F5C (que incluye el `mr r3,r31`), no el epilogo.
+# Simple-B2: NO SE TOCA (R27, ya correcto en el WC).
+TARGETS_R30 = [
+    ('sub_824545C0', 1, 'sub_824545C0+GET-CHAIN-A', ('\t// bl 0x82453538', '\tctx.lr = 0x824545E8;', '\tsub_82453538(ctx, base);'), 3, 'r3', 'loc_824546C8', None, None),
+    ('sub_82454200', 115, 'sub_82454200+GET-CHAIN-A', ('\t// bl 0x82453538', '\tctx.lr = 0x8245422C;', '\tsub_82453538(ctx, base);'), 3, 'r3', 'loc_8245427C', None, None),
+    ('sub_82454F78', 122, 'sub_82454F78+GET-CHAIN-A', ('\t// bl 0x82453538', '\tctx.lr = 0x82454F98;', '\tsub_82453538(ctx, base);'), 3, 'r3', 'loc_82454FA0', None, None),
+    ('sub_82453650', 126, 'sub_82453650+GET-CHAIN-A', ('\t// bl 0x82453538', '\tctx.lr = 0x82453718;', '\tsub_82453538(ctx, base);'), 3, 'r3', 'loc_82453778', None, None),
+    ('sub_82455448', 134, 'sub_82455448+GET-CHAIN-A', ('\t// bl 0x82453538', '\tctx.lr = 0x82455478;', '\tsub_82453538(ctx, base);'), 3, 'r3', 'loc_824554A0', None, None),
+    ('sub_824555B0', 16, 'sub_824555B0+GET-CHAIN-A', ('\t// bl 0x82453538', '\tctx.lr = 0x824555E0;', '\tsub_82453538(ctx, base);'), 3, 'r3', 'loc_82455608', None, None),
+    ('sub_82454EB8', 161, 'sub_82454EB8+GET-CHAIN-A', ('\t// bl 0x82453538', '\tctx.lr = 0x82454F28;', '\tsub_82453538(ctx, base);'), 3, 'r3', 'loc_82454F5C', None, None),
+    ('sub_82455870', 173, 'sub_82455870+GET-CHAIN-A', ('\t// bl 0x82453538', '\tctx.lr = 0x8245589C;', '\tsub_82453538(ctx, base);'), 3, 'r3', 'loc_824558D0', None, None),
+    ('sub_82455708', 183, 'sub_82455708+GET-CHAIN-A', ('\t// bl 0x82453538', '\tctx.lr = 0x82455734;', '\tsub_82453538(ctx, base);'), 3, 'r3', 'loc_82455768', None, None),
+    ('sub_82454450', 27, 'sub_82454450+GET-CHAIN-A', ('\t// bl 0x82453538', '\tctx.lr = 0x8245447C;', '\tsub_82453538(ctx, base);'), 3, 'r3', 'loc_824544CC', None, None),
+    ('sub_824549F0', 6, 'sub_824549F0+GET-CHAIN-A', ('\t// bl 0x82453538', '\tctx.lr = 0x82454A98;', '\tsub_82453538(ctx, base);'), 3, 'r3', 'loc_82454AF8', None, None),
+    ('sub_824539D8', 64, 'sub_824539D8+GET-CHAIN-A', ('\t// bl 0x82453538', '\tctx.lr = 0x82453A9C;', '\tsub_82453538(ctx, base);'), 3, 'r3', 'loc_82453AFC', None, None),
+    ('sub_824548A8', 72, 'sub_824548A8+GET-CHAIN-A', ('\t// bl 0x82453538', '\tctx.lr = 0x824548CC;', '\tsub_82453538(ctx, base);'), 3, 'r3', 'loc_8245491C', None, None),
+    ('sub_824C8940', 129, 'sub_824C8940+GET-CHAIN-B', ('\t// bl 0x824139b0', '\tctx.lr = 0x824C89F4;', '\tsub_824139B0(ctx, base);'), 3, 'r3', None, ('loc_824C8940_r30_skip:\n', ('\t// addi r1,r1,128', '\tctx.r1.s64 = ctx.r1.s64 + 128;', '\t// lwz r12,-8(r1)', '\tr12.u64 = REX_LOAD_U32(ctx.r1.u32 + -8);', '\t// mtlr r12', '\tctx.lr = r12.u64;', '\t// ld r30,-24(r1)', '\tctx.r30.u64 = REX_LOAD_U64(ctx.r1.u32 + -24);', '\t// ld r31,-16(r1)', '\tctx.r31.u64 = REX_LOAD_U64(ctx.r1.u32 + -16);', '\t// blr ', '\treturn;', '}'), 0), None),
+    ('sub_824C9A60', 136, 'sub_824C9A60+GET-CHAIN-B', ('\t// bl 0x824139b0', '\tctx.lr = 0x824C9B58;', '\tsub_824139B0(ctx, base);'), 3, 'r3', 'loc_824C9C18', None, '\t// GUARD_R30 sub_824C9A60+GET-CHAIN-B: sub_824139B0 devuelve 0 si su Alloc(16) fallo; sub_82436630 lee [r3+4] -> SIGSEGV en base+4 (crash-(i)); C9A60 devuelve `this` (r30): se replica `mr r3,r30` antes de saltar a loc_824C9C18 (etiqueta de fallo del propio codigo).\n\tif (ctx.r3.u32 == 0) {\n\t\tctx.r3.u64 = ctx.r30.u64;\n\t\tgoto loc_824C9C18;\n\t}\n'),
+    ('sub_8247B6D0', 21, 'sub_8247B6D0+59F10-RET', ('\t// bl 0x82459f10', '\tctx.lr = 0x8247B6EC;', '\tsub_82459F10(ctx, base);'), 3, 'r3', None, ('loc_8247B6D0_r30_skip:\n', ('\t// addi r1,r1,96', '\tctx.r1.s64 = ctx.r1.s64 + 96;', '\t// lwz r12,-8(r1)', '\tr12.u64 = REX_LOAD_U32(ctx.r1.u32 + -8);', '\t// mtlr r12', '\tctx.lr = r12.u64;', '\t// ld r31,-16(r1)', '\tctx.r31.u64 = REX_LOAD_U64(ctx.r1.u32 + -16);', '\t// blr ', '\treturn;', '}'), 0), '\t// GUARD_R30 sub_8247B6D0+59F10-RET: sub_82459F10 devuelve 0 si su Alloc(56) fallo; el uso de r3 aguas abajo (r4=r3 -> sub_82474328 lee [r3+52]) leeria [0+52] -> SIGSEGV en base+52 (crash-(i)); 7B6D0 devuelve `this` (r31): se replica `mr r3,r31` antes de saltar al epilogo.\n\tif (ctx.r3.u32 == 0) {\n\t\tctx.r3.u64 = ctx.r31.u64;\n\t\tgoto loc_8247B6D0_r30_skip;\n\t}\n'),
+]
+
+R30_IDS = {t[2] for t in TARGETS_R30}
+
+
+def _r30_comment(tag):
+    """Comentario de una linea para el bloque R30 (por familia)."""
+    if "+59F10-RET" in tag:
+        return ("sub_82459F10 devuelve 0 si su Alloc(56) fallo; "
+                "el uso de r3 aguas abajo (r4=r3 -> sub_82474328 "
+                "lee [r3+52]) leeria [0+52] -> SIGSEGV en base+52 "
+                "(crash-(i))")
+    if "+GET-CHAIN-A" in tag:
+        return ("sub_82453538 devuelve 0 si su Alloc(8) fallo; "
+                "sub_82438A80 lee [r3+0] -> SIGSEGV en base+0 "
+                "(crash-(i)); se salta a la etiqueta de camino-nulo "
+                "del propio bucle (misma semantica que su chequeo del "
+                "singleton)")
+    return ("sub_824139B0 devuelve 0 si su Alloc(16) fallo; "
+            "sub_82436630 lee [r3+4] -> SIGSEGV en base+4 (crash-(i))")
+
+
+def _r30_snippet(tag, reg, skip):
+    return ("\t// %s %s: %s\n"
+            "\tif (ctx.%s.u32 == 0) goto %s;\n"
+            % (R30_MARKER, tag, _r30_comment(tag), reg, skip))
+
+
 def _migrate_711b0(path, lines):
     """Migracion R21 -> R22 de sub_824711B0+168 (SKIP-ONLY -> RECOVER).
 
@@ -1948,13 +2049,14 @@ def guard_file(path, dry_run):
     found_r26 = set()
     found_r27 = set()
     found_r28 = set()
+    found_r30 = set()
     changed = False
     # --- Fase 0: migracion R17 -> R18 (solo si MARKER presente) ---
     if MARKER in text:
         migrated, _already, error, new_text = migrate_guard_file(
             path, text, eol, lines)
         if error:
-            return (set(), set(), set(), set(), set(), set(), set(), set(), set(), error, None)
+            return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(), error, None)
         if new_text is not None:
             lines = new_text.split(eol)
             text = new_text
@@ -1964,14 +2066,14 @@ def guard_file(path, dry_run):
     if MT_MARKER in text:
         migrated, error = _migrate_711b0(path, lines)
         if error:
-            return (set(), set(), set(), set(), set(), set(), set(), set(), set(), error, None)
+            return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(), error, None)
         if migrated:
             changed = True
     # --- Fase 0c: migracion R24 -> R26 del custom B2 (recarga -> simple) ---
     if R24_MARKER in text:
         migrated, error = _migrate_b2_simple(path, lines)
         if error:
-            return (set(), set(), set(), set(), set(), set(), set(), set(), set(), error, None)
+            return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(), error, None)
         if migrated:
             changed = True
     # --- Fase 1: targets viejos (por target, no por fichero) ---
@@ -1983,7 +2085,7 @@ def guard_file(path, dry_run):
         body = lines[start:end + 1]
         body_text = "\n".join(body)
         if MARKER in body_text and not _recovery_present(body, spec):
-            return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+            return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                     f"{path}: {name}: marcador viejo presente pero el "
                     "recovery no esta integro (estado corrupto, no se "
                     "adivina)",
@@ -1992,7 +2094,7 @@ def guard_file(path, dry_run):
             if spec.get("label") is not None:
                 label = spec["label"].rstrip("\n")
                 if not any(l.strip() == label for l in body):
-                    return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                    return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                             f"{path}: {name}: recovery presente pero falta "
                             f"la etiqueta {label} (estado corrupto)",
                             None)
@@ -2013,7 +2115,7 @@ def guard_file(path, dry_run):
                     idx = i
                     break
             if idx is None:
-                return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                         f"{path}: {name}: anchor not found verbatim -- "
                         "codegen output changed, refusing to guess",
                         None)
@@ -2035,7 +2137,7 @@ def guard_file(path, dry_run):
                     lidx = i
                     break
             if lidx is None:
-                return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                         f"{path}: {name}: label anchor not found verbatim",
                         None)
             label_at = start + lidx + 1  # before `// addi r1,r1,128`
@@ -2054,7 +2156,7 @@ def guard_file(path, dry_run):
             if mt[11] is not None:
                 label = mt[11][0].rstrip("\n")
                 if not any(l.strip() == label for l in body):
-                    return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                    return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                             f"{path}: {func} ({mt[3]}): tag MT presente "
                             f"pero falta la etiqueta {label}",
                             None)
@@ -2064,13 +2166,13 @@ def guard_file(path, dry_run):
         a_lines, a_insert = mt_anchor_a(mt)
         b_lines = mt_anchor_b(mt)
         if len(_find_block(body, a_lines)) != 1:
-            return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+            return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                     f"{path}: {func} ({mt[3]}): ancla-A MT no casa "
                     "exactamente una vez -- codegen output changed, "
                     "refusing to guess",
                     None)
         if len(_find_block(body, b_lines)) != 1:
-            return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+            return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                     f"{path}: {func} ({mt[3]}): ancla-B MT no casa "
                     "exactamente una vez -- codegen output changed, "
                     "refusing to guess",
@@ -2080,20 +2182,20 @@ def guard_file(path, dry_run):
         if mt[11] is not None:
             label, anchor_lines, label_after = mt[11]
             if any(l.strip() == label.rstrip("\n") for l in body):
-                return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                         f"{path}: {func} ({mt[3]}): etiqueta nueva "
                         f"{label.strip()} ya existe sin tag MT (estado "
                         "corrupto)",
                         None)
             if len(_find_block(body, list(anchor_lines))) != 1:
-                return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                         f"{path}: {func} ({mt[3]}): label_anchor no casa "
                         "exactamente una vez",
                         None)
         else:
             skip = mt[10]
             if not any(l.strip() == skip + ":" for l in body):
-                return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                         f"{path}: {func} ({mt[3]}): skip label {skip} "
                         "not found in function",
                         None)
@@ -2113,7 +2215,7 @@ def guard_file(path, dry_run):
         idx = _find_block(body, b_lines)[0]
         after_call = start + idx + len(b_lines)
         if after_call < len(lines) and MT_MARKER in lines[after_call]:
-            return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+            return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                     f"{path}: {func} ({mt[3]}): hay un bloque MT tras la "
                     "llamada sin este tag (estado corrupto)",
                     None)
@@ -2144,7 +2246,7 @@ def guard_file(path, dry_run):
             if new_label is not None:
                 label = new_label[0].rstrip("\n")
                 if not any(l.strip() == label for l in body):
-                    return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                    return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                             f"{path}: {func} ({tag}): tag R22 presente "
                             f"pero falta la etiqueta {label}",
                             None)
@@ -2152,7 +2254,7 @@ def guard_file(path, dry_run):
             continue
         # Ancla: exactamente una vez en la funcion.
         if len(_find_block(body, list(anchor_lines))) != 1:
-            return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+            return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                     f"{path}: {func} ({tag}): ancla R22 no casa "
                     "exactamente una vez -- codegen output changed, "
                     "refusing to guess",
@@ -2174,21 +2276,21 @@ def guard_file(path, dry_run):
                             and t[2] != tag]
                 if not any(R22_MARKER + " " + st in "\n".join(body)
                            for st in sib_tags):
-                    return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                    return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                             f"{path}: {func} ({tag}): etiqueta nueva "
                             f"{label.strip()} ya existe sin tag R22 (estado "
                             "corrupto)",
                             None)
                 label_exists = True
             elif len(_find_block(body, list(la_lines))) != 1:
-                return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                         f"{path}: {func} ({tag}): label_anchor R22 no casa "
                         "exactamente una vez",
                         None)
             skip = label_stripped.rstrip(":")
         else:
             if not any(l.strip() == skip + ":" for l in body):
-                return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                         f"{path}: {func} ({tag}): skip label {skip} "
                         "not found in function",
                         None)
@@ -2200,7 +2302,7 @@ def guard_file(path, dry_run):
         idx = _find_block(body, list(anchor_lines))[0]
         insert_at = start + idx + insert_after
         if insert_at < len(lines) and R22_MARKER in lines[insert_at]:
-            return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+            return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                     f"{path}: {func} ({tag}): hay un bloque R22 en el "
                     "punto de insercion sin este tag (estado corrupto)",
                     None)
@@ -2232,7 +2334,7 @@ def guard_file(path, dry_run):
             if new_label is not None:
                 label = new_label[0].rstrip("\n")
                 if not any(l.strip() == label for l in body):
-                    return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                    return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                             f"{path}: {func} ({tag}): tag R23 presente "
                             f"pero falta la etiqueta {label}",
                             None)
@@ -2240,7 +2342,7 @@ def guard_file(path, dry_run):
             continue
         # Ancla: exactamente una vez en la funcion.
         if len(_find_block(body, list(anchor_lines))) != 1:
-            return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+            return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                     f"{path}: {func} ({tag}): ancla R23 no casa "
                     "exactamente una vez -- codegen output changed, "
                     "refusing to guess",
@@ -2262,21 +2364,21 @@ def guard_file(path, dry_run):
                             and t[2] != tag]
                 if not any(R23_MARKER + " " + st in "\n".join(body)
                            for st in sib_tags):
-                    return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                    return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                             f"{path}: {func} ({tag}): etiqueta nueva "
                             f"{label.strip()} ya existe sin tag R23 (estado "
                             "corrupto)",
                             None)
                 label_exists = True
             elif len(_find_block(body, list(la_lines))) != 1:
-                return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                         f"{path}: {func} ({tag}): label_anchor R23 no casa "
                         "exactamente una vez",
                         None)
             skip = label_stripped.rstrip(":")
         else:
             if not any(l.strip() == skip + ":" for l in body):
-                return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                         f"{path}: {func} ({tag}): skip label {skip} "
                         "not found in function",
                         None)
@@ -2288,7 +2390,7 @@ def guard_file(path, dry_run):
         idx = _find_block(body, list(anchor_lines))[0]
         insert_at = start + idx + insert_after
         if insert_at < len(lines) and R23_MARKER in lines[insert_at]:
-            return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+            return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                     f"{path}: {func} ({tag}): hay un bloque R23 en el "
                     "punto de insercion sin este tag (estado corrupto)",
                     None)
@@ -2320,7 +2422,7 @@ def guard_file(path, dry_run):
             if new_label is not None:
                 label = new_label[0].rstrip("\n")
                 if not any(l.strip() == label for l in body):
-                    return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                    return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                             f"{path}: {func} ({tag}): tag R24 presente "
                             f"pero falta la etiqueta {label}",
                             None)
@@ -2328,7 +2430,7 @@ def guard_file(path, dry_run):
             continue
         # Ancla: exactamente una vez en la funcion.
         if len(_find_block(body, list(anchor_lines))) != 1:
-            return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+            return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                     f"{path}: {func} ({tag}): ancla R24 no casa "
                     "exactamente una vez -- codegen output changed, "
                     "refusing to guess",
@@ -2350,21 +2452,21 @@ def guard_file(path, dry_run):
                             and t[2] != tag]
                 if not any(R24_MARKER + " " + st in "\n".join(body)
                            for st in sib_tags):
-                    return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                    return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                             f"{path}: {func} ({tag}): etiqueta nueva "
                             f"{label.strip()} ya existe sin tag R24 (estado "
                             "corrupto)",
                             None)
                 label_exists = True
             elif len(_find_block(body, list(la_lines))) != 1:
-                return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                         f"{path}: {func} ({tag}): label_anchor R24 no casa "
                         "exactamente una vez",
                         None)
             skip = label_stripped.rstrip(":")
         else:
             if not any(l.strip() == skip + ":" for l in body):
-                return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                         f"{path}: {func} ({tag}): skip label {skip} "
                         "not found in function",
                         None)
@@ -2376,7 +2478,7 @@ def guard_file(path, dry_run):
         idx = _find_block(body, list(anchor_lines))[0]
         insert_at = start + idx + insert_after
         if insert_at < len(lines) and R24_MARKER in lines[insert_at]:
-            return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+            return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                     f"{path}: {func} ({tag}): hay un bloque R24 en el "
                     "punto de insercion sin este tag (estado corrupto)",
                     None)
@@ -2408,7 +2510,7 @@ def guard_file(path, dry_run):
             if new_label is not None:
                 label = new_label[0].rstrip("\n")
                 if not any(l.strip() == label for l in body):
-                    return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                    return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                             f"{path}: {func} ({tag}): tag R25 presente "
                             f"pero falta la etiqueta {label}",
                             None)
@@ -2416,7 +2518,7 @@ def guard_file(path, dry_run):
             continue
         # Ancla: exactamente una vez en la funcion.
         if len(_find_block(body, list(anchor_lines))) != 1:
-            return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+            return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                     f"{path}: {func} ({tag}): ancla R25 no casa "
                     "exactamente una vez -- codegen output changed, "
                     "refusing to guess",
@@ -2438,21 +2540,21 @@ def guard_file(path, dry_run):
                             and t[2] != tag]
                 if not any(R25_MARKER + " " + st in "\n".join(body)
                            for st in sib_tags):
-                    return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                    return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                             f"{path}: {func} ({tag}): etiqueta nueva "
                             f"{label.strip()} ya existe sin tag R25 (estado "
                             "corrupto)",
                             None)
                 label_exists = True
             elif len(_find_block(body, list(la_lines))) != 1:
-                return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                         f"{path}: {func} ({tag}): label_anchor R25 no casa "
                         "exactamente una vez",
                         None)
             skip = label_stripped.rstrip(":")
         else:
             if not any(l.strip() == skip + ":" for l in body):
-                return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                         f"{path}: {func} ({tag}): skip label {skip} "
                         "not found in function",
                         None)
@@ -2464,7 +2566,7 @@ def guard_file(path, dry_run):
         idx = _find_block(body, list(anchor_lines))[0]
         insert_at = start + idx + insert_after
         if insert_at < len(lines) and R25_MARKER in lines[insert_at]:
-            return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+            return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                     f"{path}: {func} ({tag}): hay un bloque R25 en el "
                     "punto de insercion sin este tag (estado corrupto)",
                     None)
@@ -2496,7 +2598,7 @@ def guard_file(path, dry_run):
             if new_label is not None:
                 label = new_label[0].rstrip("\n")
                 if not any(l.strip() == label for l in body):
-                    return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                    return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                             f"{path}: {func} ({tag}): tag R26 presente "
                             f"pero falta la etiqueta {label}",
                             None)
@@ -2504,7 +2606,7 @@ def guard_file(path, dry_run):
             continue
         # Ancla: exactamente una vez en la funcion.
         if len(_find_block(body, list(anchor_lines))) != 1:
-            return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+            return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                     f"{path}: {func} ({tag}): ancla R26 no casa "
                     "exactamente una vez -- codegen output changed, "
                     "refusing to guess",
@@ -2526,21 +2628,21 @@ def guard_file(path, dry_run):
                             and t[2] != tag]
                 if not any(R26_MARKER + " " + st in "\n".join(body)
                            for st in sib_tags):
-                    return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                    return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                             f"{path}: {func} ({tag}): etiqueta nueva "
                             f"{label.strip()} ya existe sin tag R26 (estado "
                             "corrupto)",
                             None)
                 label_exists = True
             elif len(_find_block(body, list(la_lines))) != 1:
-                return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                         f"{path}: {func} ({tag}): label_anchor R26 no casa "
                         "exactamente una vez",
                         None)
             skip = label_stripped.rstrip(":")
         else:
             if not any(l.strip() == skip + ":" for l in body):
-                return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                         f"{path}: {func} ({tag}): skip label {skip} "
                         "not found in function",
                         None)
@@ -2552,7 +2654,7 @@ def guard_file(path, dry_run):
         idx = _find_block(body, list(anchor_lines))[0]
         insert_at = start + idx + insert_after
         if insert_at < len(lines) and R26_MARKER in lines[insert_at]:
-            return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+            return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                     f"{path}: {func} ({tag}): hay un bloque R26 en el "
                     "punto de insercion sin este tag (estado corrupto)",
                     None)
@@ -2584,7 +2686,7 @@ def guard_file(path, dry_run):
             if new_label is not None:
                 label = new_label[0].rstrip("\n")
                 if not any(l.strip() == label for l in body):
-                    return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                    return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                             f"{path}: {func} ({tag}): tag R27 presente "
                             f"pero falta la etiqueta {label}",
                             None)
@@ -2592,7 +2694,7 @@ def guard_file(path, dry_run):
             continue
         # Ancla: exactamente una vez en la funcion.
         if len(_find_block(body, list(anchor_lines))) != 1:
-            return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+            return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                     f"{path}: {func} ({tag}): ancla R27 no casa "
                     "exactamente una vez -- codegen output changed, "
                     "refusing to guess",
@@ -2614,21 +2716,21 @@ def guard_file(path, dry_run):
                             and t[2] != tag]
                 if not any(R27_MARKER + " " + st in "\n".join(body)
                            for st in sib_tags):
-                    return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                    return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                             f"{path}: {func} ({tag}): etiqueta nueva "
                             f"{label.strip()} ya existe sin tag R27 (estado "
                             "corrupto)",
                             None)
                 label_exists = True
             elif len(_find_block(body, list(la_lines))) != 1:
-                return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                         f"{path}: {func} ({tag}): label_anchor R27 no casa "
                         "exactamente una vez",
                         None)
             skip = label_stripped.rstrip(":")
         else:
             if not any(l.strip() == skip + ":" for l in body):
-                return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                         f"{path}: {func} ({tag}): skip label {skip} "
                         "not found in function",
                         None)
@@ -2640,7 +2742,7 @@ def guard_file(path, dry_run):
         idx = _find_block(body, list(anchor_lines))[0]
         insert_at = start + idx + insert_after
         if insert_at < len(lines) and R27_MARKER in lines[insert_at]:
-            return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+            return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                     f"{path}: {func} ({tag}): hay un bloque R27 en el "
                     "punto de insercion sin este tag (estado corrupto)",
                     None)
@@ -2672,7 +2774,7 @@ def guard_file(path, dry_run):
             if new_label is not None:
                 label = new_label[0].rstrip("\n")
                 if not any(l.strip() == label for l in body):
-                    return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                    return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                             f"{path}: {func} ({tag}): tag R28 presente "
                             f"pero falta la etiqueta {label}",
                             None)
@@ -2680,7 +2782,7 @@ def guard_file(path, dry_run):
             continue
         # Ancla: exactamente una vez en la funcion.
         if len(_find_block(body, list(anchor_lines))) != 1:
-            return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+            return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                     f"{path}: {func} ({tag}): ancla R28 no casa "
                     "exactamente una vez -- codegen output changed, "
                     "refusing to guess",
@@ -2702,21 +2804,21 @@ def guard_file(path, dry_run):
                             and t[2] != tag]
                 if not any(R28_MARKER + " " + st in "\n".join(body)
                            for st in sib_tags):
-                    return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                    return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                             f"{path}: {func} ({tag}): etiqueta nueva "
                             f"{label.strip()} ya existe sin tag R28 (estado "
                             "corrupto)",
                             None)
                 label_exists = True
             elif len(_find_block(body, list(la_lines))) != 1:
-                return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                         f"{path}: {func} ({tag}): label_anchor R28 no casa "
                         "exactamente una vez",
                         None)
             skip = label_stripped.rstrip(":")
         else:
             if not any(l.strip() == skip + ":" for l in body):
-                return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                         f"{path}: {func} ({tag}): skip label {skip} "
                         "not found in function",
                         None)
@@ -2728,7 +2830,7 @@ def guard_file(path, dry_run):
         idx = _find_block(body, list(anchor_lines))[0]
         insert_at = start + idx + insert_after
         if insert_at < len(lines) and R28_MARKER in lines[insert_at]:
-            return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+            return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                     f"{path}: {func} ({tag}): hay un bloque R28 en el "
                     "punto de insercion sin este tag (estado corrupto)",
                     None)
@@ -2747,6 +2849,94 @@ def guard_file(path, dry_run):
                 label.rstrip("\n")]
             changed = True
         found_r28.add(tag)
+    # --- Fase 2i: targets R30 (insercion unica por sitio) ---
+    for r30 in TARGETS_R30:
+        func, _fno, tag, anchor_lines, insert_after, reg, skip, new_label, custom = r30
+        span = find_function_span(lines, func)
+        if span is None:
+            continue  # el target vive en otro fichero del glob
+        start, end = span
+        body = lines[start:end + 1]
+        if R30_MARKER + " " + tag in "\n".join(body):
+            # Ya aplicado: verificar la etiqueta nueva si la hay.
+            if new_label is not None:
+                label = new_label[0].rstrip("\n")
+                if not any(l.strip() == label for l in body):
+                    return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                            f"{path}: {func} ({tag}): tag R30 presente "
+                            f"pero falta la etiqueta {label}",
+                            None)
+            found_r30.add(tag)
+            continue
+        # Ancla: exactamente una vez en la funcion.
+        if len(_find_block(body, list(anchor_lines))) != 1:
+            return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                    f"{path}: {func} ({tag}): ancla R30 no casa "
+                    "exactamente una vez -- codegen output changed, "
+                    "refusing to guess",
+                    None)
+        # Skip label: existente (debe estar en la funcion) o nueva
+        # (su label_anchor exactamente una vez, la etiqueta aun no existe).
+        label_exists = False
+        if new_label is not None:
+            label, la_lines, label_after = new_label
+            label_stripped = label.rstrip("\n")
+            if any(l.strip() == label_stripped for l in body):
+                # La etiqueta puede venir de un target hermano R30 de la
+                # misma funcion que comparte skip (p. ej. SIB1/SIB2, o las
+                # dos llamadas de 77740): solo es legitima si el tag de
+                # ese hermano ya esta en el cuerpo.
+                sib_tags = [t[2] for t in TARGETS_R30
+                            if t[0] == func and t[7] is not None
+                            and t[7][0].rstrip("\n") == label_stripped
+                            and t[2] != tag]
+                if not any(R30_MARKER + " " + st in "\n".join(body)
+                           for st in sib_tags):
+                    return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                            f"{path}: {func} ({tag}): etiqueta nueva "
+                            f"{label.strip()} ya existe sin tag R30 (estado "
+                            "corrupto)",
+                            None)
+                label_exists = True
+            elif len(_find_block(body, list(la_lines))) != 1:
+                return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                        f"{path}: {func} ({tag}): label_anchor R30 no casa "
+                        "exactamente una vez",
+                        None)
+            skip = label_stripped.rstrip(":")
+        else:
+            if not any(l.strip() == skip + ":" for l in body):
+                return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                        f"{path}: {func} ({tag}): skip label {skip} "
+                        "not found in function",
+                        None)
+        # Insercion (tras `insert_after` lineas del ancla). Si la linea
+        # siguiente ya lleva un bloque R30, es estado corrupto.
+        span = find_function_span(lines, func)
+        start, end = span
+        body = lines[start:end + 1]
+        idx = _find_block(body, list(anchor_lines))[0]
+        insert_at = start + idx + insert_after
+        if insert_at < len(lines) and R30_MARKER in lines[insert_at]:
+            return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                    f"{path}: {func} ({tag}): hay un bloque R30 en el "
+                    "punto de insercion sin este tag (estado corrupto)",
+                    None)
+        snippet = (custom if custom is not None else _r30_snippet(tag, reg, skip)).rstrip("\n").split("\n")
+        lines[insert_at:insert_at] = snippet
+        changed = True
+        # Etiqueta nueva si la hay y no la puso ya un hermano (tras
+        # label_after lineas del ancla).
+        if new_label is not None and not label_exists:
+            label, la_lines, label_after = new_label
+            span = find_function_span(lines, func)
+            start, end = span
+            body = lines[start:end + 1]
+            lidx = _find_block(body, list(la_lines))[0]
+            lines[start + lidx + label_after:start + lidx + label_after] = [
+                label.rstrip("\n")]
+            changed = True
+        found_r30.add(tag)
     # --- Fase 3: DECLAREs ---
     if found_old:
         # sub_8242EAC8 no esta declarado en los headers de los ficheros
@@ -2756,7 +2946,7 @@ def guard_file(path, dry_run):
                     lines, f"DECLARE_REX_FUNC(sub_8242EAC8);  // {MARKER}"):
                 changed = True
         except ValueError as e:
-            return (set(), set(), set(), set(), set(), set(), set(), set(), set(), f"{path}: {e}", None)
+            return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(), f"{path}: {e}", None)
     mt_recover_here = [mt for mt in TARGETS_MT
                        if _mt_tag(mt) in found_mt and mt[9] == "RECOVER"]
     if mt_recover_here:
@@ -2765,7 +2955,7 @@ def guard_file(path, dry_run):
         m = re.match(r"childoflight_recomp\.(\d+)\.cpp$",
                      path.replace("\\", "/").split("/")[-1])
         if m is None:
-            return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+            return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                     f"{path}: no se pudo derivar el numero de fichero para "
                     "el header hermano",
                     None)
@@ -2777,7 +2967,7 @@ def guard_file(path, dry_run):
                       errors="surrogateescape") as f:
                 htext = f.read()
         except OSError:
-            return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+            return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                     f"{path}: no se pudo leer el header hermano {hdr}",
                     None)
         decl_mt = f"DECLARE_REX_FUNC(sub_82434368);  // {MT_MARKER}"
@@ -2787,7 +2977,7 @@ def guard_file(path, dry_run):
                 if _insert_declare(lines, decl_mt):
                     changed = True
             except ValueError as e:
-                return (set(), set(), set(), set(), set(), set(), set(), set(), set(), f"{path}: {e}", None)
+                return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(), f"{path}: {e}", None)
     # Ronda 24-fix (run #46 rojo): ninguna linea de guardia puede llevar
     # un backslash literal. El custom B2 de R24 se escribio con \\n/\\t
     # dobles y el bloque entero colapso en una sola linea fisica
@@ -2798,12 +2988,12 @@ def guard_file(path, dry_run):
     if changed:
         for _l in lines:
             if "GUARD_" in _l and "\\" in _l:
-                return (set(), set(), set(), set(), set(), set(), set(), set(), set(),
+                return (set(), set(), set(), set(), set(), set(), set(), set(), set(), set(),
                         f"{path}: linea de guardia con backslash literal "
                         f"(escape doble, colapsaria el bloque): {_l.strip()[:80]!r}",
                         None)
     new_text = eol.join(lines) if changed else None
-    return (found_old, found_mt, found_r22, found_r23, found_r24, found_r25, found_r26, found_r27, found_r28, None, new_text)
+    return (found_old, found_mt, found_r22, found_r23, found_r24, found_r25, found_r26, found_r27, found_r28, found_r30, None, new_text)
 
 
 def main():
@@ -2840,9 +3030,10 @@ def main():
     found_r26 = set()
     found_r27 = set()
     found_r28 = set()
+    found_r30 = set()
     pending = []  # (path, new_text): written only after all files pass
     for path in paths:
-        fo, fm, fr, fr23, fr24, fr25, fr26, fr27, fr28, error, new_text = guard_file(path, dry_run)
+        fo, fm, fr, fr23, fr24, fr25, fr26, fr27, fr28, fr30, error, new_text = guard_file(path, dry_run)
         if error:
             print(f"guard_r15_col: ERROR: {error}", file=sys.stderr)
             return 1
@@ -2855,6 +3046,7 @@ def main():
         found_r26 |= fr26
         found_r27 |= fr27
         found_r28 |= fr28
+        found_r30 |= fr30
         if new_text is not None:
             pending.append((path, new_text))
         elif fo or fm or fr:
@@ -2862,7 +3054,7 @@ def main():
             print(f"guard_r15_col: already applied, skipped {path}")
     # Todos los targets deben estar presentes (guardados ahora o ya
     # aplicados): los 11 viejos, los 62 MT, los 57 R22, los 26 R23, los
-    # 75 R24, los 58 R25, los 34 R26, los 28 R27 y los 13 R28.
+    # 75 R24, los 58 R25, los 34 R26, los 28 R27, los 13 R28 y los 16 R30.
     missing_old = sorted(set(TARGETS) - found_old)
     if missing_old:
         print(f"guard_r15_col: ERROR: old target(s) not guarded: "
@@ -2917,6 +3109,12 @@ def main():
               f"{', '.join(missing_r28)} -- the generated tree does not "
               "contain them (glob or codegen changed)", file=sys.stderr)
         return 1
+    missing_r30 = sorted(R30_IDS - found_r30)
+    if missing_r30:
+        print(f"guard_r15_col: ERROR: R30 target(s) not guarded: "
+              f"{', '.join(missing_r30)} -- the generated tree does not "
+              "contain them (glob or codegen changed)", file=sys.stderr)
+        return 1
     # (Ronda 17, A2-R17-04.) Write only now: every file transformed
     # cleanly and every target was found, so a failed run above modified
     # zero files. In dry-run mode nothing is written, same as before.
@@ -2937,7 +3135,8 @@ def main():
           f"{len(found_r25)}/{len(R25_IDS)}, R26 targets: "
           f"{len(found_r26)}/{len(R26_IDS)}, R27 targets: "
           f"{len(found_r27)}/{len(R27_IDS)}, R28 targets: "
-          f"{len(found_r28)}/{len(R28_IDS)}")
+          f"{len(found_r28)}/{len(R28_IDS)}, R30 targets: "
+          f"{len(found_r30)}/{len(R30_IDS)}")
     return 0
 
 if __name__ == "__main__":
