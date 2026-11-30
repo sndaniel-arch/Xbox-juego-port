@@ -670,7 +670,19 @@ REX_EXPORT_STUB(__imp__XamGetSingleModernPresence);
 REX_EXPORT_STUB(__imp__XamGetStagingMode);
 REX_EXPORT_STUB(__imp__XamGetTLSConfig);
 REX_EXPORT_STUB(__imp__XamGetTitleGlobalStorageValue);
-REX_EXPORT_STUB(__imp__XamGetToken);
+// (Hunt v1.4.6, ronda 30, A3-R30-01.) A bare stub only logs and leaves
+// r3 holding the caller's argument, but the game's wrapper
+// sub_828F9630 treats r3 as an HRESULT (negative = return as-is,
+// positive = HRESULT_FROM_WIN32(low16)) and the caller sub_8242EC18
+// loads r3 from a struct field before the call, so the "result" was
+// whatever that field held -- with arg 0 the game took the success
+// path even though the stub never wrote any token data. There is no
+// Live session in the emulator, so return the honest failure:
+// X_E_NOTFOUND (0x80070490) is negative, low16 0x0490 != 997
+// (X_ERROR_IO_PENDING), so the game takes its existing completion-
+// with-error path (state 4). Same precedent as XamGetLanguage etc.
+// in xam_locale.cpp.
+REX_EXPORT_STUB_RETURN(__imp__XamGetToken, X_E_NOTFOUND);
 REX_EXPORT_STUB(__imp__XamGetUserBalance);
 REX_EXPORT_STUB(__imp__XamGetUserInMemoryWindowsLiveCreds);
 REX_EXPORT_STUB(__imp__XamGetUserNeedTFA);
@@ -1005,7 +1017,19 @@ REX_EXPORT_STUB(__imp__XampSetOmnitureCallbackFunction);
 REX_EXPORT_STUB(__imp__XampSetSamplingRandomValue);
 REX_EXPORT_STUB(__imp__XampSystemInput);
 REX_EXPORT_STUB(__imp__XampWebInstrumentationSetProfileCounts);
-REX_EXPORT_STUB(__imp__XampXAuthGetTitleBuffer);
+// (Hunt v1.4.6, ronda 30, A3-R30-01.) Same class as XamGetToken
+// above: a bare stub leaves r3 holding the argument (here the stack
+// address r1+80 the Shutdown wrapper passed in), but the caller
+// sub_828F95E0 treats r3 as the title-buffer POINTER: non-null means
+// "free it" via the guarded free helper sub_82176310. With the stub
+// the game could free a stack address when the stale [r1+80] residue
+// is 0. There is no Live session and no title buffer in the
+// emulator, so return NULL (0): the game takes its existing
+// "no buffer" skip path. XampXAuthShutdown is left a bare stub: the
+// game reads [r1+80] from MEMORY (not r3) after it, so no return
+// value can make that branch deterministic; the observed phone
+// behaviour (title reached) shows the taken path is benign.
+REX_EXPORT_STUB_RETURN(__imp__XampXAuthGetTitleBuffer, 0);
 REX_EXPORT_STUB(__imp__XampXAuthIsLocalSocketAllowed);
 REX_EXPORT_STUB(__imp__XampXAuthShutdown);
 REX_EXPORT_STUB(__imp__XampXAuthStartup);
