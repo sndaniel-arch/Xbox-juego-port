@@ -75,8 +75,30 @@ class VulkanPipelineCache {
   // previous run; SaveDriverPipelineCache writes it back. Both are
   // fail-open: any failure leaves pipeline_cache_ null and pipeline
   // creation behaves exactly as before.
+  // (Caza v1.4.6 ronda 29, A3-R29-01.) T2 — persistent pipeline cache
+  // with startup warm-up (technique, not code, from ALMR-Liddell):
+  //  - Warm-up entry point: InitializeShaderStorage(cache_root, title_id,
+  //    blocking). With blocking=true the stored pipelines are created
+  //    before it returns (previous behaviour, kept); with blocking=false
+  //    they are enqueued on the persistent creation queue in priority
+  //    order and built in the background while the game runs — draws for
+  //    a pipeline still warming up are skipped for that submission (see
+  //    Pipeline::creation_queued) instead of stalling startup.
+  //  - Save entry points: SaveDriverPipelineCache() writes the blob now
+  //    (callers: EndSubmission periodic gate, ShutdownShaderStorage);
+  //    RequestDriverPipelineCacheSave() only records the request — the
+  //    next quiescent EndSubmission performs the write, so it is safe to
+  //    call from any thread (e.g. the Android lifecycle hook A4 wires).
+  //    The periodic gate itself stays: at most once a minute, only when
+  //    new pipelines were created since the last save, plus on shutdown.
   void LoadDriverPipelineCache(const std::filesystem::path& shareable_root, uint32_t title_id);
   void SaveDriverPipelineCache();
+  void RequestDriverPipelineCacheSave();
+  // (Caza v1.4.6 ronda 29, A3-R29-01.) True while a non-blocking warm-up
+  // is still draining (startup_loading_ set, queue not yet empty). The
+  // render target cache gates deferred render pass destruction on
+  // IsCreatingPipelines(), which already covers this flag.
+  bool IsWarmingUp() const;
   void EndSubmission();
 
   // (Ronda 29, T1.) Embedded known-shader table preload: installs the
@@ -285,6 +307,26 @@ class VulkanPipelineCache {
     // The layouts are owned by the VulkanCommandProcessor, and must not be
     // destroyed by it while the pipeline cache is active.
     std::atomic<const PipelineLayoutProvider*> pipeline_layout{nullptr};
+    // (Caza v1.4.6 ronda 29, A3-R29-01.) Set while a real creation for
+    // this entry is owned by the creation queue (non-blocking warm-up
+    // enqueue in InitializeShaderStorage): the entry has no resident
+    // pipeline yet (pipeline == VK_NULL_HANDLE, is_placeholder false),
+    // so without this flag ConfigurePipeline's null-handle path would
+    // run a second, synchronous vkCreateGraphicsPipelines for the same
+    // description while the worker is already creating it — the loser's
+    // VkPipeline would leak (EnsurePipelineCreated only destroys the
+    // exchanged-out pipeline when replacing a placeholder). While set,
+    // ConfigurePipeline returns false with creation_failure_throttled_out
+    // set, i.e. the draw is skipped for this submission exactly like a
+    // cooldown-throttled draw, and retried on a later one. Set under
+    // creation_request_lock_ at enqueue time; cleared (release) by the
+    // queue consumer (CreationThread /
+    // CreateQueuedPipelinesOnProcessorThread) after EnsurePipelineCreated
+    // returns, so a reader that sees it cleared also sees the final
+    // pipeline / failure state. Never set for entries created
+    // synchronously (blocking warm-up, ConfigurePipeline null path):
+    // those creators own the entry on the calling thread already.
+    std::atomic<bool> creation_queued{false};
     std::atomic<bool> is_placeholder{false};
     // (Caza ronda 9, auditor C, R9-C1.) Set when a real creation failed
     // while a placeholder was resident (CreationThread or
@@ -357,6 +399,7 @@ class VulkanPipelineCache {
     Pipeline(const Pipeline& other)
         : pipeline(other.pipeline.load(std::memory_order_acquire)),
           pipeline_layout(other.pipeline_layout.load(std::memory_order_acquire)),
+          creation_queued(other.creation_queued.load(std::memory_order_acquire)),
           is_placeholder(other.is_placeholder.load(std::memory_order_acquire)),
           placeholder_creation_failed(
               other.placeholder_creation_failed.load(std::memory_order_acquire)),
@@ -371,6 +414,8 @@ class VulkanPipelineCache {
       }
       pipeline.store(other.pipeline.load(std::memory_order_acquire), std::memory_order_release);
       pipeline_layout.store(other.pipeline_layout.load(std::memory_order_acquire),
+                            std::memory_order_release);
+      creation_queued.store(other.creation_queued.load(std::memory_order_acquire),
                             std::memory_order_release);
       is_placeholder.store(other.is_placeholder.load(std::memory_order_acquire),
                            std::memory_order_release);
@@ -669,6 +714,21 @@ class VulkanPipelineCache {
   // ShutdownShaderStorage().
   std::chrono::steady_clock::time_point last_driver_cache_save_time_{};
   size_t last_driver_cache_save_pipeline_count_ = 0;
+  // (Caza v1.4.6 ronda 29, A3-R29-01.) Set by
+  // RequestDriverPipelineCacheSave() from any thread (the "al salir"
+  // save A4 wires to the Android lifecycle): the next quiescent
+  // EndSubmission writes the blob even if 60 s have not elapsed since
+  // the last save. Only ever cleared by EndSubmission after a save (or
+  // when there is nothing new to save), so a request made while creation
+  // is busy is not lost. Read with relaxed ordering: it only ever
+  // triggers a save that the quiescence + new-pipelines gates already
+  // bound, and a stale read only delays the save by one submission.
+  std::atomic<bool> driver_cache_save_requested_{false};
+  // (Caza v1.4.6 ronda 29, A3-R29-01.) pipelines_created_count_ at the
+  // moment a non-blocking warm-up is enqueued: EndSubmission logs how
+  // many pipelines the warm-up created when the queue drains. CP thread
+  // only (written in InitializeShaderStorage, read in EndSubmission).
+  size_t warmup_created_baseline_ = 0;
   // (Caza ronda 9, auditor C, R9-C2.) Number of pipelines successfully
   // created (placeholder and real alike: both are real
   // vkCreateGraphicsPipelines calls, so both land in the driver cache
@@ -698,10 +758,12 @@ class VulkanPipelineCache {
 
   mutable std::mutex creation_request_lock_;
   std::condition_variable creation_request_cond_;
-  // (Caza v1.4.6 ronda 24, A1-R24-02.) Monotonic insertion sequence for
-  // the creation queue (see PipelineCreationArguments::sequence):
-  // assigned under creation_request_lock_ at the single push site in
-  // ConfigurePipeline, so (priority, sequence) pairs are consistent.
+  // (Caza v1.4.6 ronda 24, A1-R24-02, ampliado en ronda 29, A3-R29-01.)
+  // Monotonic insertion sequence for the creation queue (see
+  // PipelineCreationArguments::sequence): assigned under
+  // creation_request_lock_ at the push sites in ConfigurePipeline and in
+  // the non-blocking warm-up enqueue in InitializeShaderStorage, so
+  // (priority, sequence) pairs are consistent.
   std::atomic<uint64_t> creation_sequence_counter_{0};
   std::priority_queue<PipelineCreationArguments, std::vector<PipelineCreationArguments>,
                       PipelineCreationArgumentsPriorityComparator>
