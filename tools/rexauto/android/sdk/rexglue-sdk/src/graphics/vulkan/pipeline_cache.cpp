@@ -596,6 +596,26 @@ void VulkanPipelineCache::SaveDriverPipelineCache() {
   }
 }
 
+// (Caza v1.4.6 ronda 29, A3-R29-01.) "Save on exit" request for the T2
+// cycle: records only the request, performs no I/O here.
+// vkGetPipelineCacheData must not run while a creation thread is inside
+// vkCreateGraphicsPipelines on the same cache object, so the write itself
+// stays on the command processor thread, in EndSubmission's quiescent
+// gate (see there). That is what makes this safe to call from any thread
+// — the Android onPause/onDestroy hook A4 wires calls this, never
+// SaveDriverPipelineCache() directly. If the process is killed before the
+// next EndSubmission, the request is lost with it, exactly like an
+// unsaved minute of the periodic gate: the pipelines are re-derived from
+// the .xpso descriptions next launch, never a crash.
+void VulkanPipelineCache::RequestDriverPipelineCacheSave() {
+  driver_cache_save_requested_.store(true, std::memory_order_relaxed);
+}
+
+bool VulkanPipelineCache::IsWarmingUp() const {
+  std::lock_guard<std::mutex> lock(creation_request_lock_);
+  return startup_loading_;
+}
+
 void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& cache_root,
                                                   uint32_t title_id, bool blocking) {
   ShutdownShaderStorage();
@@ -866,78 +886,135 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
     pipeline_creations.push_back(creation_arguments);
   }
 
+  // (Caza v1.4.6 ronda 29, A3-R29-01.) Whether the preload below created
+  // the pipelines synchronously (blocking path, or the no-creation-threads
+  // fallback): only then does the R5-C1 save right after this block have
+  // anything new to write. Starts true so the historical behaviour (save
+  // the seeded blob even with zero stored pipelines) is kept when there
+  // is nothing to warm up; the non-blocking enqueue below clears it.
+  bool preload_created_synchronously = true;
   if (!pipeline_creations.empty()) {
+    // (Caza v1.4.6 ronda 29, A3-R29-01.) Warm-up order: highest priority
+    // first (RT0 writes, then visible RTs, then depth-only, then
+    // unbound — pipeline_util::CalculatePipelinePriority), stable so
+    // pipelines sharing a level keep their discovery (file) order.
+    // Before this the preload ran in raw file order, so the title
+    // screen's own pipelines could be created last. The sort applies to
+    // both paths below: the blocking workers take the lowest index
+    // first, and the queue comparator pops the highest priority first
+    // (sequence breaks ties FIFO, A1-R24-02).
+    std::stable_sort(pipeline_creations.begin(), pipeline_creations.end(),
+                     [](const PipelineCreationArguments& a,
+                        const PipelineCreationArguments& b) {
+                       return a.priority > b.priority;
+                     });
     {
       std::lock_guard<std::mutex> lock(creation_request_lock_);
       startup_loading_ = true;
     }
-    uint32_t logical_processor_count = rex::thread::logical_processor_count();
-    if (!logical_processor_count) {
-      // Pick some reasonable amount if couldn't determine the number of cores.
-      logical_processor_count = 6;
-    }
-    size_t creation_thread_count;
-    if (REXCVAR_GET(vulkan_pipeline_creation_threads) == 0) {
-      creation_thread_count = 1;
-    } else if (REXCVAR_GET(vulkan_pipeline_creation_threads) < 0) {
-      creation_thread_count = std::max(logical_processor_count * 3 / 4, uint32_t(1));
-    } else {
-      creation_thread_count = std::min(uint32_t(REXCVAR_GET(vulkan_pipeline_creation_threads)),
-                                       logical_processor_count);
-    }
-    if (!blocking) {
-      // Vulkan currently doesn't support deferred pipeline handles at draw time,
-      // so complete preload creation regardless of blocking mode.
-      creation_thread_count = std::max(creation_thread_count, size_t(1));
-    }
-    creation_thread_count = std::min(creation_thread_count, pipeline_creations.size());
-
-    std::atomic<size_t> next_creation_index(0);
-    std::atomic<size_t> created_pipeline_count(0);
-    auto creation_worker = [this, &pipeline_creations, &next_creation_index,
-                            &created_pipeline_count]() {
-      while (true) {
-        size_t creation_index = next_creation_index.fetch_add(1);
-        if (creation_index >= pipeline_creations.size()) {
-          break;
+    // (Caza v1.4.6 ronda 29, A3-R29-01.) Non-blocking warm-up (T2):
+    // with blocking=false the stored pipelines are enqueued on the
+    // persistent creation queue instead of being created here. The old
+    // code ignored `blocking` for pipelines ("complete preload creation
+    // regardless of blocking mode") and joined temporary threads before
+    // returning, so startup stalled for one vkCreateGraphicsPipelines
+    // per stored pipeline before the title appeared. Now the game
+    // resumes immediately and the creation threads (plus the bounded
+    // CP-thread drain in EndSubmission, R6-C1) build the queue in the
+    // background; draws for a pipeline still queued are skipped for
+    // that submission (Pipeline::creation_queued) instead of paying a
+    // second synchronous creation. EndSubmission clears startup_loading_
+    // and logs once the queue drains. Fallback: with no creation
+    // threads at all (vulkan_pipeline_creation_threads=0) nothing would
+    // ever drain the queue, so the blocking path below runs instead — a
+    // queued entry must always have an owner.
+    if (!blocking && !creation_threads_.empty()) {
+      preload_created_synchronously = false;
+      warmup_created_baseline_ =
+          pipelines_created_count_.load(std::memory_order_relaxed);
+      {
+        std::lock_guard<std::mutex> lock(creation_request_lock_);
+        for (auto& creation_arguments : pipeline_creations) {
+          creation_arguments.pipeline->second.creation_queued.store(
+              true, std::memory_order_release);
+          // Same (priority, sequence) stamping as ConfigurePipeline's
+          // async push (A1-R24-02): the vector is already sorted by
+          // priority, so the sequence preserves that order inside each
+          // level.
+          creation_arguments.sequence =
+              creation_sequence_counter_.fetch_add(1, std::memory_order_relaxed);
+          creation_queue_.push(creation_arguments);
         }
-        if (EnsurePipelineCreated(pipeline_creations[creation_index])) {
-          created_pipeline_count.fetch_add(1);
+      }
+      creation_request_cond_.notify_all();
+      REXGPU_INFO(
+          "Warming up {} stored graphics pipelines in the background "
+          "(highest priority first); the title renders while they build",
+          pipeline_creations.size());
+    } else {
+      uint32_t logical_processor_count = rex::thread::logical_processor_count();
+      if (!logical_processor_count) {
+        // Pick some reasonable amount if couldn't determine the number of cores.
+        logical_processor_count = 6;
+      }
+      size_t creation_thread_count;
+      if (REXCVAR_GET(vulkan_pipeline_creation_threads) == 0) {
+        creation_thread_count = 1;
+      } else if (REXCVAR_GET(vulkan_pipeline_creation_threads) < 0) {
+        creation_thread_count = std::max(logical_processor_count * 3 / 4, uint32_t(1));
+      } else {
+        creation_thread_count = std::min(uint32_t(REXCVAR_GET(vulkan_pipeline_creation_threads)),
+                                         logical_processor_count);
+      }
+      creation_thread_count = std::min(creation_thread_count, pipeline_creations.size());
+
+      std::atomic<size_t> next_creation_index(0);
+      std::atomic<size_t> created_pipeline_count(0);
+      auto creation_worker = [this, &pipeline_creations, &next_creation_index,
+                              &created_pipeline_count]() {
+        while (true) {
+          size_t creation_index = next_creation_index.fetch_add(1);
+          if (creation_index >= pipeline_creations.size()) {
+            break;
+          }
+          if (EnsurePipelineCreated(pipeline_creations[creation_index])) {
+            created_pipeline_count.fetch_add(1);
+          }
+        }
+      };
+
+      if (creation_thread_count <= 1) {
+        creation_worker();
+      } else {
+        std::vector<std::unique_ptr<rex::thread::Thread>> creation_threads;
+        creation_threads.reserve(creation_thread_count);
+        for (size_t i = 0; i < creation_thread_count; ++i) {
+          // (Run #11, F1.) Same big-core pin as the persistent creation pool
+          // above; the preload workers do the same vkCreateGraphicsPipelines
+          // work at startup. Wrapped in a lambda (not inside creation_worker
+          // itself) so the inline path below (count <= 1) does not pin the
+          // calling thread.
+          std::unique_ptr<rex::thread::Thread> creation_thread =
+              rex::thread::Thread::Create({}, [&creation_worker]() {
+                rex::big_core::PinCurrentThreadToBigCores(
+                    rex::big_core::ResolveBigCoreMask(0), "Vulkan Pipelines");
+                creation_worker();
+              });
+          assert_not_null(creation_thread);
+          creation_thread->set_name("Vulkan Pipelines");
+          creation_threads.push_back(std::move(creation_thread));
+        }
+        for (const auto& creation_thread : creation_threads) {
+          rex::thread::Wait(creation_thread.get(), false);
         }
       }
-    };
 
-    if (creation_thread_count <= 1) {
-      creation_worker();
-    } else {
-      std::vector<std::unique_ptr<rex::thread::Thread>> creation_threads;
-      creation_threads.reserve(creation_thread_count);
-      for (size_t i = 0; i < creation_thread_count; ++i) {
-        // (Run #11, F1.) Same big-core pin as the persistent creation pool
-        // above; the preload workers do the same vkCreateGraphicsPipelines
-        // work at startup. Wrapped in a lambda (not inside creation_worker
-        // itself) so the inline path below (count <= 1) does not pin the
-        // calling thread.
-        std::unique_ptr<rex::thread::Thread> creation_thread =
-            rex::thread::Thread::Create({}, [&creation_worker]() {
-              rex::big_core::PinCurrentThreadToBigCores(
-                  rex::big_core::ResolveBigCoreMask(0), "Vulkan Pipelines");
-              creation_worker();
-            });
-        assert_not_null(creation_thread);
-        creation_thread->set_name("Vulkan Pipelines");
-        creation_threads.push_back(std::move(creation_thread));
+      REXGPU_INFO("Created {} graphics pipelines from Vulkan storage ({} requested)",
+                  created_pipeline_count.load(), pipeline_creations.size());
+      {
+        std::lock_guard<std::mutex> lock(creation_request_lock_);
+        startup_loading_ = false;
       }
-      for (const auto& creation_thread : creation_threads) {
-        rex::thread::Wait(creation_thread.get(), false);
-      }
-    }
-
-    REXGPU_INFO("Created {} graphics pipelines from Vulkan storage ({} requested)",
-                created_pipeline_count.load(), pipeline_creations.size());
-    {
-      std::lock_guard<std::mutex> lock(creation_request_lock_);
-      startup_loading_ = false;
     }
   }
 
@@ -979,7 +1056,16 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
   // during loading, once per launch. The save is fail-open and atomic
   // (.tmp + rename, header-validated on load), and the creation threads are
   // already joined at this point, so the blob is complete.
-  SaveDriverPipelineCache();
+  // (Caza v1.4.6 ronda 29, A3-R29-01.) Only when the preload actually
+  // created the pipelines synchronously: in the non-blocking path
+  // nothing is created yet -- the blob on disk already holds the previous
+  // run, and rewriting it now would only burn a flash write at startup.
+  // The warmed-up pipelines reach the blob through the periodic
+  // EndSubmission save (once the queue drains and 60 s have passed, or
+  // sooner on a RequestDriverPipelineCacheSave) or the shutdown save.
+  if (preload_created_synchronously) {
+    SaveDriverPipelineCache();
+  }
   // (Caza ronda 6, auditor C, R6-C2.) Baseline for the periodic save in
   // EndSubmission(): the clock starts here and the count is the preloaded
   // pipeline set, so only pipelines created mid-session trigger a later
@@ -1060,9 +1146,36 @@ void VulkanPipelineCache::EndSubmission() {
 
   if (!creation_threads_.empty()) {
     bool startup_loading = false;
+    bool warmup_just_completed = false;
+    size_t warmup_created_pipeline_count = 0;
     {
       std::lock_guard<std::mutex> lock(creation_request_lock_);
       startup_loading = startup_loading_;
+      // (Caza v1.4.6 ronda 29, A3-R29-01.) Non-blocking warm-up
+      // completion: the queue drained and no worker is busy, so every
+      // enqueued stored pipeline is now installed (or failed and left
+      // due for the normal retry path). Clear the flag here, on the CP
+      // thread, under the same lock that guards the queue — the same
+      // observation that makes the periodic save below eligible. The
+      // count is measured against the baseline taken at enqueue time.
+      // Until this transition IsCreatingPipelines() keeps reporting
+      // busy, which is also what gates deferred render pass destruction
+      // (IsPipelineCreationIdle), so no pass is destroyed while a
+      // warm-up creation may still hold it.
+      if (startup_loading_ && creation_queue_.empty() && creation_threads_busy_ == 0) {
+        startup_loading_ = false;
+        startup_loading = false;
+        warmup_just_completed = true;
+        warmup_created_pipeline_count =
+            pipelines_created_count_.load(std::memory_order_relaxed) -
+            warmup_created_baseline_;
+      }
+    }
+    if (warmup_just_completed) {
+      REXGPU_INFO(
+          "VulkanPipelineCache: Warm-up complete: {} stored pipelines created "
+          "in the background (the title rendered while they built)",
+          warmup_created_pipeline_count);
     }
     if (startup_loading) {
       creation_request_cond_.notify_one();
@@ -1145,12 +1258,25 @@ void VulkanPipelineCache::EndSubmission() {
         // creations, not on pipelines_.size(): since R8-C1, entries
         // whose creation failed stay in the map, so size() also grows
         // for pipelines that never entered the driver cache blob.
+        // (Caza v1.4.6 ronda 29, A3-R29-01.) Plus the "al salir" save:
+        // a RequestDriverPipelineCacheSave() (any thread, e.g. the
+        // Android lifecycle hook A4 wires) bypasses the 60 s interval
+        // but NOT the quiescence gate or the new-pipelines gate — the
+        // write still only runs with no creation in flight, and with
+        // nothing new to write the request is simply consumed. The flag
+        // is only cleared on a save, so a request made while creation
+        // is busy survives to the next quiescent submission instead of
+        // being lost.
+        const bool driver_cache_save_requested =
+            driver_cache_save_requested_.load(std::memory_order_relaxed);
         if (pipeline_cache_ != VK_NULL_HANDLE &&
             !shader_storage_cache_root_.empty() && creation_quiescent &&
             pipelines_created_count_.load(std::memory_order_relaxed) >
                 last_driver_cache_save_pipeline_count_ &&
-            now - last_driver_cache_save_time_ >= kDriverCacheSaveInterval) {
+            (driver_cache_save_requested ||
+             now - last_driver_cache_save_time_ >= kDriverCacheSaveInterval)) {
           SaveDriverPipelineCache();
+          driver_cache_save_requested_.store(false, std::memory_order_relaxed);
           last_driver_cache_save_time_ = now;
           last_driver_cache_save_pipeline_count_ =
               pipelines_created_count_.load(std::memory_order_relaxed);
@@ -1661,6 +1787,21 @@ bool VulkanPipelineCache::ConfigurePipeline(
     VkPipeline found_pipeline = it->second.pipeline.load(std::memory_order_acquire);
     if (found_pipeline == VK_NULL_HANDLE) {
       const uint64_t current_submission = command_processor_.GetCurrentSubmission();
+      // (Caza v1.4.6 ronda 29, A3-R29-01.) A creation for this entry is
+      // already owned by the creation queue (non-blocking warm-up): do
+      // NOT run a second synchronous vkCreateGraphicsPipelines for it
+      // here (see Pipeline::creation_queued — the loser's VkPipeline
+      // would leak). Fail the draw silently for this submission, exactly
+      // like the cooldown gate below: IssueDraw (R9-C3) returns true
+      // without logging when creation_failure_throttled_out is set, and
+      // the next submission retries once the worker has installed the
+      // real pipeline.
+      if (it->second.creation_queued.load(std::memory_order_acquire)) {
+        if (creation_failure_throttled_out) {
+          *creation_failure_throttled_out = true;
+        }
+        return false;
+      }
       if (it->second.last_creation_failure_submission_ != Pipeline::kNoCreationFailure &&
           current_submission - it->second.last_creation_failure_submission_ <=
               kFailedPipelineCreationRetryCooldownSubmissions) {
@@ -4683,6 +4824,16 @@ void VulkanPipelineCache::CreationThread(size_t thread_index) {
                                                            std::memory_order_release);
       }
     }
+    // (Caza v1.4.6 ronda 29, A3-R29-01.) Release the warm-up queue's
+    // ownership of this entry (see Pipeline::creation_queued): cleared
+    // AFTER the failure handling above, with release ordering, so a
+    // ConfigurePipeline that observes it cleared also observes the
+    // installed pipeline (or the stored VK_NULL_HANDLE on failure) and
+    // takes the normal path instead of the queued gate. A successful
+    // creation already installed the pipeline via exchange, so clearing
+    // unconditionally here is correct for both outcomes; entries never
+    // queued keep the flag false, so this store is a no-op for them.
+    creation_arguments.pipeline->second.creation_queued.store(false, std::memory_order_release);
 
     {
       std::lock_guard<std::mutex> lock(creation_request_lock_);
@@ -4736,6 +4887,12 @@ void VulkanPipelineCache::CreateQueuedPipelinesOnProcessorThread() {
                                                            std::memory_order_release);
       }
     }
+    // (Caza v1.4.6 ronda 29, A3-R29-01.) Same release as in
+    // CreationThread above: the CP-thread drain is the other queue
+    // consumer, so it must also clear creation_queued after the creation
+    // (or its failure handling), or a warm-up entry drained here would
+    // stay "queued" forever and every draw for it would keep skipping.
+    creation_arguments.pipeline->second.creation_queued.store(false, std::memory_order_release);
   }
 }
 
