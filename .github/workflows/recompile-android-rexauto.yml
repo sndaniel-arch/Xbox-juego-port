@@ -1488,6 +1488,51 @@ jobs:
           check src/filesystem/devices/xbmovie_device.cpp 'REXCVAR_DEFINE_BOOL(xbmovie_probe, false,' 'tracked-only (probe default; the flip step below depends on it)'
           echo "M-5 guard OK: 6 patched files + xbmovie_device.cpp carry their hunks"
 
+      - name: Tripwire T1+T2 (R29 shader table + pipeline warm-up)
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          # (Hunt v1.4.6, ronda 29, A5-R29-03.) Tripwire T1+T2 en el arbol
+          # que Gradle va a compilar (tras el re-overlay): si un fichero
+          # o un marcador de A2/A3 no llego al arbol, el run falla aqui
+          # en vez de compilar sin T1/T2. Conteos entregados por A2/A3
+          # (ver evidence-a2.md S8 y evidence-a3.md S6; verificados en
+          # staging-a2/staging-a3 y en el pipeline_cache.cpp fusionado
+          # por A5 en work-a5/merge-r29/): PreloadEmbeddedShaderTable 3,
+          # entradas de la tabla 17 (censo del titulo), col_shader_table
+          # en CMakeLists 2, RequestDriverPipelineCacheSave 3 en
+          # pipeline_cache.cpp y 1 en interfaces/graphics.h,
+          # 'Warm-up complete: ' 1. En el .h fusionado (A2-R29-02 +
+          # A3-R29-01, hunk 1 a mano en work-a5/merge-r29/test2/):
+          # PreloadEmbeddedShaderTable 1, RequestDriverPipelineCacheSave
+          # 3, IsWarmingUp 1; los umbrales del .h son >= 1 para que una
+          # fusion con otro comentario siga pasando mientras la
+          # declaracion este. El .h fusionado lo hace el coordinador a
+          # mano (A2-R29-02 y A3-R29-01 chocan en pipeline_cache.h:
+          # el hunk 1 de A3-01 FALLA sobre A2-02, verificado por A5);
+          # si la fusion pierde una declaracion, este paso va en rojo.
+          SDK=rexauto/android/sdk/rexglue-sdk
+          check_count() { # check_count <file> <marker> <min> <label>
+            n="$(grep -c -F "$2" "$SDK/$1" || true)"
+            if [ "$n" -lt "$3" ]; then
+              echo "::error::R29 tripwire: $SDK/$1 tiene $n marcadores '$2' (esperados >= $3: $4) -- el build saldria sin T1/T2"
+              exit 1
+            fi
+            echo "R29 tripwire OK: $4: $n marcadores '$2' en $1"
+          }
+          # T1 (A2-R29): precarga de la tabla embebida.
+          check_count src/graphics/vulkan/pipeline_cache.cpp 'PreloadEmbeddedShaderTable' 3 'T1 preload (A2-R29)'
+          check_count include/rex/graphics/vulkan/pipeline_cache.h 'PreloadEmbeddedShaderTable' 1 'T1 preload en el .h fusionado (A2-R29-02)'
+          check_count src/graphics/vulkan/col_shader_table_data.cpp '{0x' 17 'T1 tabla, entradas del censo del titulo (A2-R29)'
+          check_count src/graphics/CMakeLists.txt 'col_shader_table' 2 'T1 tabla en el build (A2-R29-10)'
+          # T2 (A3-R29): warm-up no bloqueante + guardado al salir.
+          check_count src/graphics/vulkan/pipeline_cache.cpp 'RequestDriverPipelineCacheSave' 3 'T2 guardado al salir (A3-R29-01)'
+          check_count src/graphics/vulkan/pipeline_cache.cpp 'Warm-up complete: ' 1 'T2 warm-up (A3-R29-01)'
+          check_count include/rex/graphics/vulkan/pipeline_cache.h 'RequestDriverPipelineCacheSave' 1 'T2 guardado en el .h fusionado (A3-R29-01)'
+          check_count include/rex/graphics/vulkan/pipeline_cache.h 'IsWarmingUp' 1 'T2 warm-up en el .h fusionado (A3-R29-01)'
+          check_count include/rex/system/interfaces/graphics.h 'RequestDriverPipelineCacheSave' 1 'T2 cadena pass-through (A3-R29-02)'
+          echo "R29 tripwire OK: T1 + T2 presentes en el arbol del build"
+
       - name: Enable xbmovie_probe for this run (if requested)
         timeout-minutes: 5
         if: inputs.xbmovie_probe
