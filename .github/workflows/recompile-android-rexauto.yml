@@ -1427,6 +1427,35 @@ jobs:
           grep -q "Hunt v1.4.6 ronda 12, A4-R12-02" rexauto/android/app/src/main/java/org/libsdl/app/SDLAudioManager.java || { echo "::error::SDLAudioManager.java lost the getProductName null-guard (A4-R12-02) -- the tracked file no longer carries it"; exit 1; }
           grep -q "Hunt v1.4.6 ronda 20, A4-R20-04" rexauto/android/app/src/main/java/org/libsdl/app/HIDDeviceUSB.java || { echo "::error::HIDDeviceUSB.java lost the null/empty guard (A4-R20-04) -- the tracked file no longer carries it"; exit 1; }
 
+      - name: Check embedded shader table is up to date (R29 T1 drift check)
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          # (Hunt v1.4.6 ronda 29, A4-R29-01.) T1 drift check: the embedded
+          # known-shader table is a CHECKED-IN generated file
+          # (tools/rexauto/.../col_shader_table_data.cpp, compiled into
+          # librexgpu-xenos.so and preloaded at startup by
+          # VulkanPipelineCache::PreloadEmbeddedShaderTable, A2-R29). The
+          # build never needs the dump at build time, but a hand-edited or
+          # stale table must fail LOUDLY here instead of shipping a table
+          # that does not match its generator (a silent stale table would
+          # preload wrong or census-only entries and look green).
+          # Census-only mode today: no dump/ exists yet (the real SPIR-V
+          # dump needs JUGAR to work, still blocked by the SIGSEGV), so
+          # the step regenerates from the title census alone and the
+          # shipped skeleton must match it byte for byte. When the dump
+          # exists, add `--dump-dir tools/col_shader_table/dump` before
+          # --census (dump entries win over census entries for the same
+          # hash). The generator is deterministic (sorted entries, no
+          # timestamps) and exits 2 on invalid input, so cmp is a real
+          # drift check, not a formatting check.
+          python3 tools/col_shader_table/generate_col_shader_table.py \
+            --census tools/col_shader_table/censo-hashes-titulo.txt \
+            --out /tmp/col_shader_table_data.cpp
+          cmp /tmp/col_shader_table_data.cpp \
+            tools/rexauto/android/sdk/rexglue-sdk/src/graphics/vulkan/col_shader_table_data.cpp
+          echo "Embedded shader table is up to date (matches the generator output)"
+
       - name: Guard tracked SDK files carry their patch hunks (M-5)
         timeout-minutes: 10
         run: |
