@@ -546,7 +546,18 @@ void ReXApp::LaunchModule() {  app_context().CallInUIThreadDeferred([this]() {
       uint32_t title_id = runtime_->kernel_state()->title_id();
       if (title_id != 0) {
         REXLOG_INFO("Initializing shader storage for title {:08X}...", title_id);
-        graphics_system->InitializeShaderStorage(runtime_->cache_root(), title_id, true);
+        // (Caza v1.4.6 ronda 29, A3-R29-01.) Non-blocking warm-up (T2):
+        // `false` enqueues the stored pipelines on the persistent
+        // creation queue in priority order instead of creating them all
+        // before the title appears — the old `true` stalled startup for
+        // one vkCreateGraphicsPipelines per stored pipeline (the
+        // "Cargando..." the user sees). The title now renders while the
+        // queue drains in the background; draws for a pipeline still
+        // queued are skipped for that submission and retried on a later
+        // one. The blocking path is kept for callers that need the
+        // storage ready before the first draw (tools / tests), and as
+        // the fallback when there are no creation threads at all.
+        graphics_system->InitializeShaderStorage(runtime_->cache_root(), title_id, false);
       }
     }
 
