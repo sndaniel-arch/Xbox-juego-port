@@ -1745,6 +1745,29 @@ Java_com_rexauto_port_MainActivity_nativeResumeEmulation(JNIEnv* /*env*/, jclass
   if (auto* graphics_system = runtime->graphics_system()) graphics_system->Resume();
 }
 
+// (Hunt v1.4.6 ronda 29, A4-R29-02.) T2 save-on-exit: MainActivity
+// (onPause/onDestroy) calls this via JNI. It reaches the runtime the
+// same way nativePauseEmulation does above (Runtime::instance(), null
+// before OnInitialize / after teardown -> no-op) and then the graphics
+// system through the IGraphicsSystem interface only -- the app never
+// touches the command processor directly (run #13). The call only sets
+// an atomic flag (VulkanPipelineCache::RequestDriverPipelineCacheSave,
+// A3-R29-01/02); the CP thread does the actual write at the next
+// EndSubmission in quietud, skipping the 60 s interval but never the
+// quietud or the "new pipelines" gate. No-op on D3D12 (the base
+// IGraphicsSystem implementation) and before SetupGuestGpu creates the
+// command processor (GraphicsSystem null-checks it). Safe from any
+// thread, including the UI thread here: no I/O, no lock, no wait.
+JNIEXPORT void JNICALL
+Java_com_rexauto_port_MainActivity_nativeRequestPipelineCacheSave(JNIEnv* /*env*/,
+                                                                 jclass /*clazz*/) {
+  rex::Runtime* runtime = rex::Runtime::instance();
+  if (!runtime) return;
+  if (auto* graphics_system = runtime->graphics_system()) {
+    graphics_system->RequestDriverPipelineCacheSave();
+  }
+}
+
 // (Hunt v1.4.6 ronda 23, A4-R23-01.) Audio-focus ducking, from
 // MainActivity (see requestAudioFocus() there). The SDL audio callback
 // snapshots rex::audio::GetOutputGain() once per frame
