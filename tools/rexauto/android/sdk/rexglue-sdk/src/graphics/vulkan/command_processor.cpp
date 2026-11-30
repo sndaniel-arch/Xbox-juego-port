@@ -689,6 +689,18 @@ void VulkanCommandProcessor::InitializeShaderStorage(const std::filesystem::path
   pipeline_cache_->InitializeShaderStorage(cache_root, title_id, blocking);
 }
 
+void VulkanCommandProcessor::RequestDriverPipelineCacheSave() {
+  // (Caza v1.4.6 ronda 29, A3-R29-01.) Same null gate as
+  // InitializeShaderStorage above (A1-R24-01): before SetupContext the
+  // cache does not exist yet, so there is nothing to save — and this is
+  // only a request, so dropping it is fail-open (the periodic save
+  // covers the session once the cache exists).
+  if (!pipeline_cache_) {
+    return;
+  }
+  pipeline_cache_->RequestDriverPipelineCacheSave();
+}
+
 bool VulkanCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* reader,
                                                                 uint32_t packet, uint32_t count) {
   if (!REXCVAR_GET(occlusion_query_enable) || !occlusion_query_resources_available_) {
