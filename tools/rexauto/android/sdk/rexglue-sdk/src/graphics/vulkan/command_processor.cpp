@@ -3868,6 +3868,14 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   static std::atomic<uint64_t> memexport_global_path_draws{0};
   static std::atomic<uint64_t> memexport_global_request_count{0};
   static std::atomic<uint64_t> memexport_global_request_us{0};
+  // (Ronda 30, memexport.) Dropped-draw counters for the two feature
+  // gates below: how many draws per second die for lack of
+  // vertexPipelineStoresAndAtomics / fragmentStoresAndAtomics. The
+  // per-draw ERROR lines stay unthrottled (they are the grep signature
+  // for the post-JUGAR log); this window line is the quantification the
+  // R16-04 follow-up asked for, in the same one-line-per-second shape.
+  static std::atomic<uint64_t> memexport_vertex_dropped_draws{0};
+  static std::atomic<uint64_t> memexport_pixel_dropped_draws{0};
   static std::chrono::steady_clock::time_point memexport_stats_window_start =
       std::chrono::steady_clock::now();
   memexport_total_draws.fetch_add(1, std::memory_order_relaxed);
@@ -3882,6 +3890,10 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
         memexport_global_request_count.exchange(0, std::memory_order_relaxed);
     const uint64_t memexport_window_request_us =
         memexport_global_request_us.exchange(0, std::memory_order_relaxed);
+    const uint64_t memexport_window_vertex_dropped_draws =
+        memexport_vertex_dropped_draws.exchange(0, std::memory_order_relaxed);
+    const uint64_t memexport_window_pixel_dropped_draws =
+        memexport_pixel_dropped_draws.exchange(0, std::memory_order_relaxed);
     const uint64_t memexport_global_percent =
         memexport_window_total_draws
             ? (memexport_window_global_draws * 100 / memexport_window_total_draws)
@@ -3892,10 +3904,12 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
             : 0;
     REXGPU_INFO(
         "Memexport global path: {} / {} draws in the last second ({}%), full "
-        "shared memory requests: {} ({} ms total, {} us avg)",
+        "shared memory requests: {} ({} ms total, {} us avg), memexport draws "
+        "dropped without device support: {} vertex, {} pixel",
         memexport_window_global_draws, memexport_window_total_draws,
         memexport_global_percent, memexport_window_request_count,
-        memexport_window_request_us / 1000, memexport_request_avg_us);
+        memexport_window_request_us / 1000, memexport_request_avg_us,
+        memexport_window_vertex_dropped_draws, memexport_window_pixel_dropped_draws);
   }
 
   const RegisterFile& regs = *register_file_;
@@ -3939,6 +3953,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       REXGPU_ERROR(
           "Vertex shader memexport draw encountered without "
           "vertexPipelineStoresAndAtomics support");
+      memexport_vertex_dropped_draws.fetch_add(1, std::memory_order_relaxed);
       return false;
     }
     draw_util::AddMemExportRanges(regs, *vertex_shader, memexport_ranges_);
@@ -3996,6 +4011,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       REXGPU_ERROR(
           "Pixel shader memexport draw encountered without "
           "fragmentStoresAndAtomics support");
+      memexport_pixel_dropped_draws.fetch_add(1, std::memory_order_relaxed);
       return false;
     }
     draw_util::AddMemExportRanges(regs, *pixel_shader, memexport_ranges_);

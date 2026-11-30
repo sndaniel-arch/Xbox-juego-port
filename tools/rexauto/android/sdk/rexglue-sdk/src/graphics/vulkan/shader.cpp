@@ -67,7 +67,8 @@ VkShaderModule VulkanShader::VulkanTranslation::GetOrCreateShaderModule() {
         translated_binary().size() / sizeof(uint32_t));
     // (Audit run #16, J-19; corregido en ronda 5, S-R5-01.)
     // GetOrCreateShaderModule only runs on the command processor thread
-    // today (sole caller: VulkanPipelineCache::TranslateAnalyzedShader),
+    // today (callers: VulkanPipelineCache::TranslateAnalyzedShader and,
+    // since ronda 29 T1, VulkanPipelineCache::TryInstallPretranslatedShader),
     // so no second thread can race on the plain static — the atomic
     // below is kept as cheap defense in depth for the log-once flag, not
     // because a live race exists. The check-then-set below can still log

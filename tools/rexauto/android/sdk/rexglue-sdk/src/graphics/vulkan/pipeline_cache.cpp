@@ -303,6 +303,62 @@ void main() {
   return source;
 }
 
+// (Ronda 30, T1.) Writes the .bindings.txt sidecar for one translated
+// shader, next to the Translation::Dump .bin file it belongs to (same
+// directory, same (hash, modification) key):
+//   shader_{hash:016X}_{mod:016X}.bindings.txt
+// Format (tools/col_shader_table/README.md; parsed by
+// generate_col_shader_table.py parse_bindings, decimal or 0x-hex):
+//   tex <fetch_constant> <dimension> <is_signed>
+//   sam <fetch_constant> <mag> <min> <mip> <aniso>
+//   mask <used_texture_mask hex>
+// The bindings are the live post-translation lists (PostTranslation has
+// already filled them when the caller runs). Best-effort and fail-open
+// like Translation::Dump: a bad path only loses the dump, never the draw.
+// The caller writes the sidecar only when Translation::Dump actually
+// landed the .bin, so the generator never sees an orphan sidecar (it
+// rejects those with exit 2).
+void DumpShaderBindingsSidecar(const VulkanShader& shader, uint64_t modification,
+                               const std::filesystem::path& dump_base_path) {
+  std::filesystem::path target_path = dump_base_path;
+  if (!target_path.empty()) {
+    // Same non-throwing absolute()/create_directories() as
+    // Shader::Translation::Dump (hunt A2-R3-16): on error keep the path as
+    // given instead of terminating the process.
+    std::error_code abs_ec;
+    auto abs_target = std::filesystem::absolute(target_path, abs_ec);
+    if (!abs_ec) {
+      target_path = abs_target;
+    }
+    std::error_code mkdir_ec;
+    std::filesystem::create_directories(target_path, mkdir_ec);
+  }
+  std::string sidecar_contents;
+  for (const SpirvShader::TextureBinding& binding :
+       shader.GetTextureBindingsAfterTranslation()) {
+    sidecar_contents += fmt::format("tex {} {} {}\n", uint32_t(binding.fetch_constant),
+                                    uint32_t(binding.dimension), uint32_t(binding.is_signed));
+  }
+  for (const SpirvShader::SamplerBinding& binding :
+       shader.GetSamplerBindingsAfterTranslation()) {
+    sidecar_contents += fmt::format("sam {} {} {} {} {}\n", uint32_t(binding.fetch_constant),
+                                    uint32_t(binding.mag_filter), uint32_t(binding.min_filter),
+                                    uint32_t(binding.mip_filter), uint32_t(binding.aniso_filter));
+  }
+  sidecar_contents +=
+      fmt::format("mask 0x{:08X}\n", shader.GetUsedTextureMaskAfterTranslation());
+  std::filesystem::path sidecar_path =
+      target_path / fmt::format("shader_{:016X}_{:016X}.bindings.txt", shader.ucode_data_hash(),
+                                modification);
+  FILE* sidecar_file = rex::filesystem::OpenFile(sidecar_path, "w");
+  if (!sidecar_file) {
+    return;
+  }
+  fwrite(sidecar_contents.data(), sizeof(*sidecar_contents.data()), sidecar_contents.size(),
+         sidecar_file);
+  fclose(sidecar_file);
+}
+
 }  // namespace
 
 VulkanPipelineCache::VulkanPipelineCache(VulkanCommandProcessor& command_processor,
@@ -593,7 +649,18 @@ void VulkanPipelineCache::SaveDriverPipelineCache() {
   std::filesystem::rename(tmp_path, cache_path, ec);
   if (ec) {
     std::filesystem::remove(tmp_path, ec);
+    // (Coordinador R30.) Sin este return el log de abajo se disparaba
+    // tambien cuando el rename fallaba, mintiendo un guardado exitoso.
+    return;
   }
+  // (Ronda 30, T2.) Log the save: until now a successful save was silent,
+  // so the phone log could not tell whether the preload save, the periodic
+  // EndSubmission save or the on-pause save actually ran — the T2 cycle
+  // needs that line to prove the warmed-up pipelines reached the disk.
+  // Saves run at most once a minute (plus preload / shutdown / on-pause),
+  // so one INFO line per save cannot spam.
+  REXGPU_INFO("VulkanPipelineCache: Saved {} bytes of driver pipeline cache to {}",
+              cache_data_size, rex::path_to_utf8(cache_path));
 }
 
 // (Caza v1.4.6 ronda 29, A3-R29-01.) "Save on exit" request for the T2
@@ -842,7 +909,15 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
     bool translation_is_new = false;
     auto* translation = static_cast<VulkanShader::VulkanTranslation*>(
         shader->GetOrCreateTranslation(translation_needed.second, &translation_is_new));
+    // (Ronda 30, T1.) Try the embedded table first: the preload above may
+    // have skipped this entry (2 s budget) or failed it transiently
+    // (module creation), and translating from scratch here would pay the
+    // full translator cost for a shader the table already knows.
+    // TryInstall is fail-open and honors the same master switch / version
+    // gate as the preload and the lazy path, so a miss just falls through
+    // to the normal translation below.
     if (!translation->is_translated() &&
+        !TryInstallPretranslatedShader(*translation) &&
         !TranslateAnalyzedShader(*shader_translator_, *translation)) {
       if (translation_is_new) {
         shader->DestroyTranslation(translation_needed.second);
@@ -2361,6 +2436,30 @@ bool VulkanPipelineCache::TranslateAnalyzedShader(SpirvShaderTranslator& transla
                   "Empty layout UID is assumed to be 0 because for bindful samplers, the "
                   "UID is their count");
     shader.SetSamplerBindingLayoutUserUID(shader.GetSamplerBindingsAfterTranslation().size());
+  }
+
+  // (Ronda 30, T1.) Dump the translated SPIR-V — the Vulkan twin of the
+  // D3D12 block at the end of d3d12/pipeline_cache.cpp
+  // TranslateAnalyzedShader. The ucode dump already runs for Vulkan
+  // inside ShaderTranslator::TranslateAnalyzedShader; only the translation
+  // dump had no Vulkan caller, so no shader_*.bin.* file ever existed to
+  // feed the table generator. Prefix "vulkan": the generator accepts any
+  // prefix. The sidecar is written only when the .bin landed (Dump returns
+  // an empty path when the translation is invalid), so the generator never
+  // sees an orphan sidecar. Both writes are best-effort and fail-open: a
+  // bad dump path only loses the dump, never the draw.
+  static bool dump_shaders_checked = false;
+  if (!dump_shaders_checked) {
+    dump_shaders_checked = true;
+    REXGPU_INFO("dump_shaders cvar value: '{}'", REXCVAR_GET(dump_shaders));
+  }
+  if (!REXCVAR_GET(dump_shaders).empty()) {
+    const std::pair<std::filesystem::path, std::filesystem::path> dumped_paths =
+        translation.Dump(REXCVAR_GET(dump_shaders), "vulkan");
+    if (!dumped_paths.first.empty()) {
+      DumpShaderBindingsSidecar(shader, translation.modification(),
+                                REXCVAR_GET(dump_shaders));
+    }
   }
 
   return true;
