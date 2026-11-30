@@ -391,6 +391,15 @@ public class MainActivity extends SDLActivity {
         // gone: it is (SDK_INT >= 24) and minSdk is 28, so it was true on
         // every device and this pause never ran. Pause on every onPause.
         pauseEmulation();
+        // (Hunt v1.4.6 ronda 29, A4-R29-03.) T2: ask the native side to
+        // save the driver pipeline cache before the app goes to the
+        // background. onPause (not pauseEmulation()) is the hook: focus
+        // loss alone (notification shade, in-game dialog) also pauses
+        // the guest but is not leaving the app, and a save request there
+        // would be noise. The request only sets an atomic flag; the
+        // actual write happens on the CP thread at the next EndSubmission
+        // in quietud, so this can never block onPause or write mid-frame.
+        requestPipelineCacheSave();
         super.onPause();
     }
 
@@ -480,6 +489,16 @@ public class MainActivity extends SDLActivity {
         // (Hunt v1.4.6 ronda 23, A4-R23-01.) Release audio focus (and
         // restore full gain) before the activity goes away.
         abandonAudioFocus();
+        // (Hunt v1.4.6 ronda 29, A4-R29-03.) T2: last-chance save request
+        // before the activity goes away. Asked BEFORE super.onDestroy():
+        // the SDL thread teardown runs inside super.onDestroy(), so the
+        // flag must be set while the CP thread can still honour it at an
+        // EndSubmission. If the runtime is already gone the native side
+        // no-ops (Runtime::instance() null); if the process dies before
+        // the next quiet submission the request is lost like one unsaved
+        // minute of the periodic gate -- the .xpso list still rebuilds
+        // those pipelines on the next launch.
+        requestPipelineCacheSave();
         PadSettingsDialog.clearStale();
         GraphicsDialog.clearStale();
         LogsDialog.clearStale();
@@ -542,6 +561,20 @@ public class MainActivity extends SDLActivity {
      */
     private static native void nativePauseEmulation();
     private static native void nativeResumeEmulation();
+    private static native void nativeRequestPipelineCacheSave();
+
+    /**
+     * (Hunt v1.4.6 ronda 29, A4-R29-03.) T2: request a driver pipeline
+     * cache save ("al salir"). Same fail-open shape as pauseEmulation():
+     * the native side only sets an atomic flag (no I/O on this thread),
+     * and a call before the runtime exists or after teardown is a no-op
+     * there; the try/catch here covers a missing/stale native symbol all
+     * the same. Idempotent: repeated requests collapse to one flag until
+     * the CP thread actually saves and clears it.
+     */
+    private void requestPipelineCacheSave() {
+        try { nativeRequestPipelineCacheSave(); } catch (Throwable t) { Log.w("MainActivity", "request pipeline cache save failed", t); }
+    }
 
     private void pauseEmulation() {
         if (mEmulationPaused) return;
