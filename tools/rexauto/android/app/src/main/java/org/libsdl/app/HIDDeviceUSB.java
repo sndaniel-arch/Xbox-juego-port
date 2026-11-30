@@ -18,9 +18,20 @@ class HIDDeviceUSB implements HIDDevice {
     protected UsbDeviceConnection mConnection;
     protected UsbEndpoint mInputEndpoint;
     protected UsbEndpoint mOutputEndpoint;
-    protected InputThread mInputThread;
-    protected boolean mRunning;
-    protected boolean mFrozen;
+    protected volatile InputThread mInputThread;
+    // (Hunt v1.4.6 ronda 30, A4-R30-01.) Volatile: close() (UI thread)
+    // signals the input thread through these, and the run loop reads
+    // them every iteration -- including the identity check below, which
+    // must see a close() that nulled mInputThread even when the thread
+    // is not inside a JNI call at that moment. Before this the signal
+    // was only visible because the loop always crossed the JNI
+    // bulkTransfer call; that was an implicit barrier, not a guarantee.
+    // (Coordinador R30.) mInputThread es volatile tambien: el chequeo
+    // de identidad del run loop lo lee entre hilos tras un re-open, y
+    // open() escribe mRunning antes que mInputThread, asi que el
+    // volatile de mRunning solo no ordena esa lectura.
+    protected volatile boolean mRunning;
+    protected volatile boolean mFrozen;
 
     public HIDDeviceUSB(HIDDeviceManager manager, UsbDevice usbDevice, int interface_index) {
         mManager = manager;
@@ -261,17 +272,44 @@ class HIDDeviceUSB implements HIDDevice {
 
     @Override
     public void close() {
+        // (Hunt v1.4.6 ronda 30, A4-R30-01.) Bounded join: the old code
+        // joined the input thread with no timeout, on the UI thread
+        // (handleUsbDeviceDetached, and HIDDeviceManager.close() under
+        // the manager lock from SDLActivity.onDestroy), so a
+        // bulkTransfer that never returns hung the UI forever -- the
+        // only bound was the 1000 ms transfer timeout below, which is
+        // a property of the USB stack, not a guarantee in this code.
+        // 3000 ms is 3x that timeout (a transfer that started just
+        // before close() returns within ~1 s, plus margin for one
+        // queued report and scheduling jitter on a loaded phone), and
+        // stays under the 5 s input-dispatch ANR threshold. On timeout
+        // the thread is left behind as a zombie: it exits on its own
+        // when the transfer finally returns (mRunning is false, and
+        // the run loop also checks it is still the current input
+        // thread, so a later open() can never resurrect it), and the
+        // connection is released anyway -- the in-flight transfer
+        // then fails and the thread's catch breaks the loop. Only
+        // clear mInputThread if it is still the thread we waited for,
+        // so a concurrent re-open is never unlinked. An
+        // InterruptedException on the caller used to be swallowed (the
+        // catch cleared the interrupt status and the loop retried the
+        // join, so the caller could never be interrupted out of the
+        // wait); now the flag is restored and the wait ends.
         mRunning = false;
-        if (mInputThread != null) {
-            while (mInputThread.isAlive()) {
-                mInputThread.interrupt();
-                try {
-                    mInputThread.join();
-                } catch (InterruptedException e) {
-                    // Keep trying until we're done
-                }
+        InputThread thread = mInputThread;
+        if (thread != null) {
+            thread.interrupt();
+            try {
+                thread.join(3000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
             }
-            mInputThread = null;
+            if (thread.isAlive()) {
+                Log.w(TAG, "Input thread for " + getDeviceName() + " did not stop within 3000 ms; leaving it to exit on its own");
+            }
+            if (mInputThread == thread) {
+                mInputThread = null;
+            }
         }
         if (mConnection != null) {
             UsbInterface iface = mDevice.getInterface(mInterfaceIndex);
@@ -297,7 +335,13 @@ class HIDDeviceUSB implements HIDDevice {
         public void run() {
             int packetSize = mInputEndpoint.getMaxPacketSize();
             byte[] packet = new byte[packetSize];
-            while (mRunning) {
+            // (Hunt v1.4.6 ronda 30, A4-R30-01.) Also stop if this
+            // thread is no longer the device's input thread: close()
+            // with a join timeout can leave a zombie behind, and a
+            // later open() sets mRunning true again -- without the
+            // identity check the zombie would resume delivering
+            // reports alongside the new thread.
+            while (mRunning && mInputThread == this) {
                 int r;
                 try
                 {
@@ -319,7 +363,14 @@ class HIDDeviceUSB implements HIDDevice {
                         data = Arrays.copyOfRange(packet, 0, r);
                     }
 
-                    if (!mFrozen) {
+                    // (Hunt v1.4.6 ronda 30, A4-R30-01.) Do not deliver
+                    // a report that arrived after close(): the loop
+                    // condition above is only re-checked after this
+                    // delivery, so without this a zombie thread whose
+                    // transfer returns with data post-close would
+                    // deliver one stale report. In normal operation
+                    // both are true here, so this changes nothing else.
+                    if (!mFrozen && mRunning && mInputThread == this) {
                         mManager.HIDDeviceInputReport(mDeviceId, data);
                     }
                 }
