@@ -1533,6 +1533,29 @@ jobs:
           check_count include/rex/system/interfaces/graphics.h 'RequestDriverPipelineCacheSave' 1 'T2 cadena pass-through (A3-R29-02)'
           echo "R29 tripwire OK: T1 + T2 presentes en el arbol del build"
 
+      - name: Tripwire R30 guard (A2-R30)
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          # (Hunt v1.4.6, ronda 30, R30-GUARD-01.) Tripwire R30 en el
+          # arbol que Gradle va a compilar (tras el unpack del port):
+          # 16 marcadores GUARD_R30 (A2-R30) en el arbol generado. Si
+          # la guardia R30 no aterrizo, el run falla aqui en vez de
+          # compilar sin ella. Conteos entregados por A2 (ver
+          # evidence-a2.md S5; verificados por A5 corriendo el script
+          # R30 stageado sobre una copia del arbol): 16 GUARD_R30
+          # (13x GET-CHAIN-A + 2x GET-CHAIN-B + 1x 59F10-RET), total
+          # 479. El paso va en el job apk, tras M-5 y tras el tripwire
+          # T1+T2 (NO en el paso de guardia del job recompile: ese
+          # paso construye contra el bundle SDK de stock).
+          PORT="autoports/${{ env.REX_PROJECT }}/port"
+          r30Total="$(grep -rho "GUARD_R30" "$PORT/generated/default/childoflight_recomp."*.cpp 2>/dev/null | wc -l)"
+          if [ "$r30Total" -lt 16 ]; then
+            echo "::error::R30 guard did not land: $r30Total GUARD_R30 markers (expected >= 16: A2-R30) -- the build would ship without the GET-CHAIN guards"
+            exit 1
+          fi
+          echo "R30 guard verified: $r30Total GUARD_R30 markers (A2-R30)"
+
       - name: Enable xbmovie_probe for this run (if requested)
         timeout-minutes: 5
         if: inputs.xbmovie_probe
