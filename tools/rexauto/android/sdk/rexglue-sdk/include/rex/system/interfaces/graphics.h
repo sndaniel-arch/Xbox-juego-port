@@ -104,6 +104,12 @@ class IGraphicsSystem {
     (void)blocking;
   }
 
+  // (Caza v1.4.6 ronda 29, A3-R29-01.) Request a driver pipeline cache
+  // save on the next quiescent submission (T2 "al salir" save, wired by
+  // A4 to the Android lifecycle). Only records the request; the write
+  // itself stays on the GPU command processor thread. Default: none.
+  virtual void RequestDriverPipelineCacheSave() {}
+
   // One-shot convenience for callers that don't care about the split.
   X_STATUS Setup(runtime::FunctionDispatcher* function_dispatcher, KernelState* kernel_state,
                  ui::WindowedAppContext* app_context, bool with_presentation) {
