@@ -79,6 +79,32 @@ class VulkanPipelineCache {
   void SaveDriverPipelineCache();
   void EndSubmission();
 
+  // (Ronda 29, T1.) Embedded known-shader table preload: installs the
+  // SPIR-V + bindings + VkShaderModules of the shaders censused by playing
+  // the game (see col_shader_table.h) before the title screen, so their
+  // first use does not translate in the middle of a frame. Called from
+  // InitializeShaderStorage, after the .xsh load (which populates shaders_
+  // with the ucode of shaders used in previous runs) and before the stored
+  // pipeline descriptions are translated. FINAL entry point: the build
+  // wiring (A4) regenerates the table data file; it must not rename this.
+  // Fail-open: a missing/corrupt table, a version mismatch, a disabled
+  // cvar, or a per-entry install failure only logs; startup continues
+  // exactly as before and the lazy path in EnsureShadersTranslated covers
+  // whatever the preload skipped.
+  struct EmbeddedShaderPreloadStats {
+    uint32_t table_entries = 0;
+    uint32_t shaders_installed = 0;
+    uint32_t modules_created = 0;
+    uint32_t skipped_no_shader = 0;  // Entry whose ucode is not known yet.
+    uint32_t skipped_empty_blob = 0;  // Census-only entry, no SPIR-V yet.
+    uint32_t skipped_no_bindings = 0;  // Bindings unknown and the shader fetches textures.
+    uint32_t skipped_already_translated = 0;
+    uint32_t failed = 0;
+    bool budget_hit = false;  // 2 s budget exceeded; the rest stays for the lazy path.
+    uint64_t elapsed_ms = 0;
+  };
+  EmbeddedShaderPreloadStats PreloadEmbeddedShaderTable();
+
   VulkanShader* LoadShader(xenos::ShaderType shader_type, const uint32_t* host_address,
                            uint32_t dword_count);
   // Analyze shader microcode on the translator thread.
@@ -449,6 +475,16 @@ class VulkanPipelineCache {
   // Can be called from multiple threads.
   bool TranslateAnalyzedShader(SpirvShaderTranslator& translator,
                                VulkanShader::VulkanTranslation& translation);
+
+  // (Ronda 29, T1.) Tries to install the embedded-table SPIR-V for one
+  // not-yet-translated translation (lookup by (ucode_data_hash,
+  // modification), bindings from the table or provably empty, then
+  // VkShaderModule creation). Returns false on any miss or failure; the
+  // caller then translates normally, so a table miss changes nothing.
+  // Never leaves a half-installed state behind: a translation whose module
+  // creation failed stays valid and module-less (same as S-R5-02), and a
+  // bindings mismatch leaves the real bindings untouched.
+  bool TryInstallPretranslatedShader(VulkanShader::VulkanTranslation& translation);
 
   void WritePipelineRenderTargetDescription(reg::RB_BLENDCONTROL blend_control, uint32_t write_mask,
                                             PipelineRenderTarget& render_target_out) const;
