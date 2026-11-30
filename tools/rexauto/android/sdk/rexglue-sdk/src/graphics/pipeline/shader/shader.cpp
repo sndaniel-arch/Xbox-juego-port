@@ -102,6 +102,27 @@ std::pair<std::filesystem::path, std::filesystem::path> Shader::Translation::Dum
   return std::make_pair(std::move(binary_path), std::move(disasm_path));
 }
 
+// (Ronda 29, T1.) See shader.h.
+bool Shader::Translation::SetPretranslatedBinary(std::vector<uint8_t> spirv_binary) {
+  if (is_translated_) {
+    return false;
+  }
+  if (spirv_binary.size() < 5 * sizeof(uint32_t) ||
+      (spirv_binary.size() % sizeof(uint32_t)) != 0) {
+    return false;
+  }
+  uint32_t magic = 0;
+  std::memcpy(&magic, spirv_binary.data(), sizeof(magic));
+  // SPIR-V magic (0x07230203).
+  if (magic != 0x07230203) {
+    return false;
+  }
+  translated_binary_ = std::move(spirv_binary);
+  is_translated_ = true;
+  is_valid_ = true;
+  return true;
+}
+
 Shader::Translation* Shader::GetOrCreateTranslation(uint64_t modification, bool* is_new) {
   auto it = translations_.find(modification);
   if (it != translations_.end()) {
