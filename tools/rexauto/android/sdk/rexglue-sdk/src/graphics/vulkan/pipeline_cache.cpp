@@ -41,6 +41,7 @@
 #include <rex/graphics/register_file.h>
 #include <rex/graphics/registers.h>
 #include <rex/graphics/util/draw.h>
+#include <rex/graphics/vulkan/col_shader_table.h>
 #include <rex/graphics/vulkan/command_processor.h>
 #include <rex/graphics/vulkan/pipeline_cache.h>
 #include <rex/graphics/vulkan/shader.h>
@@ -60,6 +61,18 @@ REXCVAR_DEFINE_INT32(
 REXCVAR_DEFINE_BOOL(vulkan_tessellation_wireframe, false, "GPU/Vulkan",
                     "Render tessellation as wireframe")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+// (Ronda 29, T1.) Master switch for the embedded known-shader table
+// preload (PreloadEmbeddedShaderTable). Default true: with it off, the
+// table is never read and startup behaves exactly as before (the lazy
+// install in EnsureShadersTranslated is skipped too, since it is the same
+// table). Requires a restart: the preload runs once, in
+// InitializeShaderStorage.
+REXCVAR_DEFINE_BOOL(vulkan_preload_embedded_shader_table, true, "GPU/Vulkan",
+                    "Preload the embedded known-shader table (T1) at startup: create the "
+                    "VkShaderModules for shaders censused by playing the game, before the "
+                    "title screen, instead of translating them on first use.")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 namespace rex::graphics::vulkan {
 
@@ -788,6 +801,14 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
            shader_storage_file_);
   }
 
+  // (Ronda 29, T1.) Preload the embedded known-shader table. The .xsh load
+  // above populated shaders_ with the ucode of shaders used in previous
+  // runs, so table entries for those shaders can be installed now (SPIR-V +
+  // bindings + VkShaderModule). Entries whose ucode is not known yet stay
+  // for the lazy path in EnsureShadersTranslated. Fail-open: a missing or
+  // corrupt table only logs, startup continues exactly as before.
+  PreloadEmbeddedShaderTable();
+
   // Translate shader modifications needed for stored pipelines.
   for (const std::pair<uint64_t, uint64_t>& translation_needed : shader_translations_needed) {
     auto shader_it = shaders_.find(translation_needed.first);
@@ -1401,7 +1422,14 @@ bool VulkanPipelineCache::EnsureShadersTranslated(VulkanShader::VulkanTranslatio
   if (!vertex_shader->is_translated() ||
       (vertex_shader->is_valid() && vertex_shader->shader_module() == VK_NULL_HANDLE)) {
     vertex_shader->shader().AnalyzeUcode(ucode_disasm_buffer_);
-    if (!TranslateAnalyzedShader(*shader_translator_, *vertex_shader)) {
+    // (Ronda 29, T1.) Lazy path: a shader the embedded table knows is
+    // installed from its captured SPIR-V instead of re-running the
+    // translator. Only attempted for not-yet-translated shaders; any miss
+    // or failure falls through to the normal translation below, so behavior
+    // is identical when the table has no entry for this shader.
+    const bool installed_from_table =
+        !vertex_shader->is_translated() && TryInstallPretranslatedShader(*vertex_shader);
+    if (!installed_from_table && !TranslateAnalyzedShader(*shader_translator_, *vertex_shader)) {
       REXGPU_ERROR("Failed to translate the vertex shader!");
       return false;
     }
@@ -1414,7 +1442,10 @@ bool VulkanPipelineCache::EnsureShadersTranslated(VulkanShader::VulkanTranslatio
     if (!pixel_shader->is_translated() ||
         (pixel_shader->is_valid() && pixel_shader->shader_module() == VK_NULL_HANDLE)) {
       pixel_shader->shader().AnalyzeUcode(ucode_disasm_buffer_);
-      if (!TranslateAnalyzedShader(*shader_translator_, *pixel_shader)) {
+      // (Ronda 29, T1.) Lazy path, same as the vertex shader above.
+      const bool installed_from_table =
+          !pixel_shader->is_translated() && TryInstallPretranslatedShader(*pixel_shader);
+      if (!installed_from_table && !TranslateAnalyzedShader(*shader_translator_, *pixel_shader)) {
         REXGPU_ERROR("Failed to translate the pixel shader!");
         return false;
       }
@@ -1894,6 +1925,218 @@ uint32_t VulkanPipelineCache::CountSkippedPlaceholderDraw(void* handle) const {
   }
   const auto* pipeline = reinterpret_cast<const Pipeline*>(handle);
   return pipeline->skipped_placeholder_draw_count.fetch_add(1, std::memory_order_relaxed);
+}
+
+// (Ronda 29, T1.) See pipeline_cache.h. Installs one embedded-table entry
+// into a not-yet-translated translation.
+//
+// Why the bindings matter: the SPIR-V alone is not enough. The Vulkan
+// command processor picks pipeline layouts from the shader's texture /
+// sampler binding counts (TryGetPipelineCreationArgumentsForDescription)
+// and uploads textures from the binding lists (UpdateTexturesAndSamplers),
+// which the translator normally fills in PostTranslation. Installing
+// SPIR-V with empty or wrong bindings would pick the wrong pipeline layout
+// and drop the shader's textures. So an install is only valid when the
+// bindings are known, in one of two ways:
+//  - the entry carries them (bindings_known == 1, captured at dump time);
+//  - or they are provably empty: the analyzed ucode has no texture fetches,
+//    so the translator would produce empty lists too. (The converse is not
+//    assumed: a fetch the analysis sees but the translator skips — e.g.
+//    kGetTextureWeights — only makes this check conservative, never wrong,
+//    because then the install is skipped and the shader translates
+//    normally.)
+bool VulkanPipelineCache::TryInstallPretranslatedShader(
+    VulkanShader::VulkanTranslation& translation) {
+  // (Captura del padre, ronda 29, A2-R29-01b.) El interruptor maestro y la
+  // versión del traductor cubrían solo la precarga: el camino lazy
+  // (EnsureShadersTranslated) instalaba de la tabla aunque el cvar
+  // estuviera apagado y aunque la tabla fuera de otra kVersion (la
+  // precarga la rechaza, el lazy no). Ambos guardas van aquí, el único
+  // llamador de ColFindEmbeddedShader en producción.
+  if (!REXCVAR_GET(vulkan_preload_embedded_shader_table)) {
+    return false;
+  }
+  const ColShaderTable* table = ColEmbeddedShaderTable();
+  if (table == nullptr ||
+      table->modification_version != SpirvShaderTranslator::Modification::kVersion) {
+    return false;
+  }
+  if (translation.is_translated()) {
+    return false;
+  }
+  VulkanShader& shader = static_cast<VulkanShader&>(translation.shader());
+  const ColShaderTableEntry* entry =
+      ColFindEmbeddedShader(shader.ucode_data_hash(), translation.modification());
+  if (entry == nullptr) {
+    return false;
+  }
+  // The table is keyed by hash, and shaders_ is keyed by hash only, so a
+  // vertex and a pixel shader could in principle share one hash: the type
+  // must match the entry.
+  if ((entry->shader_type == kColShaderTableShaderTypeVertex &&
+       shader.type() != xenos::ShaderType::kVertex) ||
+      (entry->shader_type == kColShaderTableShaderTypePixel &&
+       shader.type() != xenos::ShaderType::kPixel)) {
+    REXGPU_WARN(
+        "VulkanPipelineCache: Embedded shader table entry {:016X} is a {} shader but the "
+        "loaded shader is a {} shader; ignoring the entry",
+        entry->ucode_data_hash,
+        entry->shader_type == kColShaderTableShaderTypeVertex ? "vertex" : "pixel",
+        shader.type() == xenos::ShaderType::kVertex ? "vertex" : "pixel");
+    return false;
+  }
+  if (!shader.is_ucode_analyzed()) {
+    shader.AnalyzeUcode(ucode_disasm_buffer_);
+  }
+  std::vector<SpirvShader::TextureBinding> texture_bindings;
+  std::vector<SpirvShader::SamplerBinding> sampler_bindings;
+  uint32_t used_texture_mask = 0;
+  if (entry->bindings_known) {
+    texture_bindings.reserve(entry->texture_binding_count);
+    for (uint32_t i = 0; i < entry->texture_binding_count; ++i) {
+      SpirvShader::TextureBinding binding{};
+      binding.fetch_constant = entry->texture_bindings[i].fetch_constant;
+      binding.dimension =
+          static_cast<xenos::FetchOpDimension>(entry->texture_bindings[i].dimension);
+      binding.is_signed = entry->texture_bindings[i].is_signed;
+      texture_bindings.push_back(binding);
+    }
+    sampler_bindings.reserve(entry->sampler_binding_count);
+    for (uint32_t i = 0; i < entry->sampler_binding_count; ++i) {
+      SpirvShader::SamplerBinding binding{};
+      binding.fetch_constant = entry->sampler_bindings[i].fetch_constant;
+      binding.mag_filter =
+          static_cast<xenos::TextureFilter>(entry->sampler_bindings[i].mag_filter);
+      binding.min_filter =
+          static_cast<xenos::TextureFilter>(entry->sampler_bindings[i].min_filter);
+      binding.mip_filter =
+          static_cast<xenos::TextureFilter>(entry->sampler_bindings[i].mip_filter);
+      binding.aniso_filter =
+          static_cast<xenos::AnisoFilter>(entry->sampler_bindings[i].aniso_filter);
+      sampler_bindings.push_back(binding);
+    }
+    used_texture_mask = entry->used_texture_mask;
+  } else if (!shader.texture_bindings().empty()) {
+    // Bindings unknown and the shader does fetch textures: installing the
+    // SPIR-V with empty bindings would pick the wrong pipeline layout.
+    // Fall back to normal translation (correct, just slower).
+    return false;
+  }
+  // Bindings first: if they were already installed by a real translation of
+  // another modification and differ, the table is stale for this shader.
+  if (!shader.SetPretranslatedBindings(std::move(texture_bindings), std::move(sampler_bindings),
+                                       used_texture_mask)) {
+    return false;
+  }
+  std::vector<uint8_t> spirv_bytes(
+      reinterpret_cast<const uint8_t*>(entry->spirv_words),
+      reinterpret_cast<const uint8_t*>(entry->spirv_words + entry->spirv_word_count));
+  if (!translation.SetPretranslatedBinary(std::move(spirv_bytes))) {
+    return false;
+  }
+  if (translation.GetOrCreateShaderModule() == VK_NULL_HANDLE) {
+    // Transient (e.g. driver OOM): the translation stays valid and
+    // module-less, and EnsureShadersTranslated retries the module creation
+    // (S-R5-02). Returning false here lets the caller fall back to a full
+    // re-translation, which is also correct.
+    return false;
+  }
+  return true;
+}
+
+// (Ronda 29, T1.) See pipeline_cache.h.
+VulkanPipelineCache::EmbeddedShaderPreloadStats VulkanPipelineCache::PreloadEmbeddedShaderTable() {
+  EmbeddedShaderPreloadStats stats;
+  const auto preload_start = std::chrono::steady_clock::now();
+  const auto elapsed_ms = [&preload_start]() {
+    return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - preload_start)
+                        .count());
+  };
+  if (!REXCVAR_GET(vulkan_preload_embedded_shader_table)) {
+    REXGPU_INFO("VulkanPipelineCache: Embedded shader table preload disabled by cvar");
+    return stats;
+  }
+  const ColShaderTable* table = ColEmbeddedShaderTable();
+  if (table == nullptr) {
+    REXGPU_WARN("VulkanPipelineCache: No embedded shader table linked; skipping preload");
+    return stats;
+  }
+  stats.table_entries = table->entry_count;
+  if (table->modification_version != SpirvShaderTranslator::Modification::kVersion) {
+    REXGPU_ERROR(
+        "VulkanPipelineCache: Embedded shader table built for Modification kVersion {}, current "
+        "translator is kVersion {}; ignoring the table (regenerate it)",
+        table->modification_version, SpirvShaderTranslator::Modification::kVersion);
+    return stats;
+  }
+  if (!ColValidateEmbeddedShaderTable(table)) {
+    REXGPU_ERROR("VulkanPipelineCache: Embedded shader table failed validation; ignoring it");
+    return stats;
+  }
+  // Budget: the title census costs well under 1 s on the phone (A1-R29
+  // §2.4: 9 ms median / 163 ms max per pipeline creation, 14 ms to preload
+  // 5 stored pipelines). If the table ever grows past the budget, stop
+  // installing — the lazy path in EnsureShadersTranslated still installs
+  // the rest on first use, so nothing is lost, only deferred.
+  constexpr uint64_t kEmbeddedShaderPreloadBudgetMs = 2000;
+  for (uint32_t i = 0; i < table->entry_count; ++i) {
+    const ColShaderTableEntry& entry = table->entries[i];
+    if ((i & 31) == 0 && elapsed_ms() > kEmbeddedShaderPreloadBudgetMs) {
+      stats.budget_hit = true;
+      break;
+    }
+    if (entry.spirv_word_count == 0 || entry.spirv_words == nullptr) {
+      ++stats.skipped_empty_blob;
+      continue;
+    }
+    auto shader_it = shaders_.find(entry.ucode_data_hash);
+    if (shader_it == shaders_.end()) {
+      // The ucode for this shader is not known yet (fresh install: the
+      // .xsh is empty and the guest has not loaded the shader). The lazy
+      // path installs it when IM_LOAD brings the ucode.
+      ++stats.skipped_no_shader;
+      continue;
+    }
+    VulkanShader* shader = shader_it->second;
+    if (!shader->is_ucode_analyzed()) {
+      shader->AnalyzeUcode(ucode_disasm_buffer_);
+    }
+    // Keep the stats truthful: the bindings-unknown case is a skip, not a
+    // failure (the shader will translate normally on first use).
+    if (!entry.bindings_known && !shader->texture_bindings().empty()) {
+      ++stats.skipped_no_bindings;
+      continue;
+    }
+    bool translation_is_new = false;
+    auto* translation = static_cast<VulkanShader::VulkanTranslation*>(
+        shader->GetOrCreateTranslation(entry.modification, &translation_is_new));
+    if (translation->is_translated()) {
+      ++stats.skipped_already_translated;
+      continue;
+    }
+    if (TryInstallPretranslatedShader(*translation)) {
+      ++stats.shaders_installed;
+      if (translation->shader_module() != VK_NULL_HANDLE) {
+        ++stats.modules_created;
+      }
+    } else {
+      ++stats.failed;
+      if (translation_is_new) {
+        shader->DestroyTranslation(entry.modification);
+      }
+    }
+  }
+  stats.elapsed_ms = elapsed_ms();
+  REXGPU_INFO(
+      "VulkanPipelineCache: Preloaded embedded shader table in {} ms: {} installed ({} "
+      "modules created), {} skipped (no ucode yet), {} skipped (census-only, no SPIR-V), "
+      "{} skipped (bindings unknown, shader fetches textures), {} skipped (already "
+      "translated), {} failed ({} entries, budget hit: {})",
+      stats.elapsed_ms, stats.shaders_installed, stats.modules_created, stats.skipped_no_shader,
+      stats.skipped_empty_blob, stats.skipped_no_bindings, stats.skipped_already_translated,
+      stats.failed, stats.table_entries, stats.budget_hit ? "yes" : "no");
+  return stats;
 }
 
 bool VulkanPipelineCache::TranslateAnalyzedShader(SpirvShaderTranslator& translator,
