@@ -167,6 +167,8 @@ void CommandProcessor::Shutdown() {
 void CommandProcessor::InitializeShaderStorage(const std::filesystem::path& cache_root,
                                                uint32_t title_id, bool blocking) {}
 
+void CommandProcessor::RequestDriverPipelineCacheSave() {}
+
 void CommandProcessor::CallInThread(std::function<void()> fn) {
   // (Audit BL-1.) pending_fns_ is written here (any thread) and drained in
   // WorkerThreadMain: guard the empty()+push with pending_fns_mutex_. The

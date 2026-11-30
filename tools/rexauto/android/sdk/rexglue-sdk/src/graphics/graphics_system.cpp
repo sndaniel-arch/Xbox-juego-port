@@ -564,6 +564,18 @@ void GraphicsSystem::InitializeShaderStorage(const std::filesystem::path& cache_
   }
 }
 
+void GraphicsSystem::RequestDriverPipelineCacheSave() {
+  // (Caza v1.4.6 ronda 29, A3-R29-01; null check A1-R3-05, same class as
+  // the InitializeShaderStorage guard above.) No-op before SetupGuestGpu
+  // creates the command processor, or after Shutdown resets it: a save
+  // request that early/late has no cache to write, and the periodic +
+  // shutdown saves already cover the sessions that do.
+  if (!command_processor_) {
+    return;
+  }
+  command_processor_->RequestDriverPipelineCacheSave();
+}
+
 void GraphicsSystem::Pause() {
   // (Hunt v1.4.6 ronda 3, A4-R3-01.) command_processor_ is only created in
   // SetupGuestGpu (graphics_system.cpp:137), long after Runtime::Setup
