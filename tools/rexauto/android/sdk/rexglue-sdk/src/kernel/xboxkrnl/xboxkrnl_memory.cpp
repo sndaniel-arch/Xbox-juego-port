@@ -941,7 +941,26 @@ u32 NtFreeEncryptedMemory_entry(u32 region_type, mapped_u32 base_address_ptr) {
   if (!heap) {
     return X_STATUS_INVALID_PARAMETER;
   }
-  const uint32_t encrypt_address = heap->heap_base() + heap->page_size() * (*base_address_ptr);
+  // (Hunt v1.4.6, ronda 32, A3-R32-04.) *base_address_ptr is a
+  // guest-controlled page index and heap->page_size() is 64 KiB, so
+  // the old u32 product wrapped past 4 GiB: index 0x1000 already
+  // lands at 0x90000000 -- the other kGuestXex heap -- and passes
+  // the heap-type check below, so SystemHeapFree freed whatever
+  // live XEX region starts there; index 0x10000 wraps back to
+  // 0x80000000 and frees an encrypted page that is not the caller's.
+  // NtAllocateEncryptedMemory only ever hands out 0x8C000000 -
+  // 0x8FFFFFFF (its AllocRange bounds just above), so compute in
+  // 64 bits and reject anything outside that range. (With 0 live
+  // sites in this title the input domain is the alloc range, not
+  // observed calls; if the argument were ever an address instead
+  // of an index, no bound could fix the free -- but freeing outside
+  // the allocated range is wrong under either reading.)
+  const uint64_t encrypt_address64 = uint64_t(heap->heap_base()) +
+                                     uint64_t(heap->page_size()) * (*base_address_ptr);
+  if (encrypt_address64 < 0x8C000000u || encrypt_address64 > 0x8FFFFFFFu) {
+    return X_STATUS_INVALID_PARAMETER;
+  }
+  const uint32_t encrypt_address = static_cast<uint32_t>(encrypt_address64);
 
   auto encrypt_heap = REX_KERNEL_MEMORY()->LookupHeap(encrypt_address);
   if (!encrypt_heap || encrypt_heap->heap_type() != memory::HeapType::kGuestXex) {

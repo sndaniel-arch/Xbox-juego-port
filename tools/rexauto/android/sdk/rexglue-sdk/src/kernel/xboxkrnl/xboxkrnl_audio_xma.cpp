@@ -178,12 +178,41 @@ u32 XMAReleaseContext_entry(mapped_void context_ptr) {
 
 void StoreXmaContextIndexedRegister(system::KernelState* kernel_state, uint32_t base_reg,
                                     uint32_t context_ptr) {
-  uint32_t context_physical_address = REX_KERNEL_MEMORY()->GetPhysicalAddress(context_ptr);
-  assert_true(context_physical_address != UINT32_MAX);
   auto xma_decoder =
       static_cast<audio::AudioSystem*>(kernel_state->emulator()->audio_system())->xma_decoder();
-  uint32_t hw_index =
-      (context_physical_address - xma_decoder->context_array_ptr()) / sizeof(XMA_CONTEXT_DATA);
+  // (Hunt v1.4.6, ronda 32, A3-R32-03.) Every other XMA entry
+  // validates its context (R8-07), but XMAEnableContext /
+  // XMADisableContext call this with the guest-controlled
+  // context_ptr unchecked, and XMAInitializeContext only checks
+  // the range is writable -- a virtual (non-physical) address
+  // passes that, too. A bad pointer made GetPhysicalAddress return
+  // UINT32_MAX (or a physical address below the context array),
+  // so hw_index wrapped to a huge value and WriteRegister -- which
+  // masks its address to 16 bits -- set one stray bit in some
+  // register, kicking or locking an arbitrary real context. The
+  // decoder's context array holds 320 contexts (10 kick/lock
+  // register groups x 32; XmaDecoder::kContextCount, private, so
+  // the bound is spelled out here); reject anything outside it,
+  // and anything with no physical address at all. Legitimate
+  // contexts come from XMACreateContext (AllocateContext), so
+  // this changes no live behaviour. (ReleaseContext /
+  // BlockOnContext already guard the same way via GetContextId,
+  // R4-07; GetContextId is protected, hence the arithmetic guard
+  // here instead of calling it.)
+  uint32_t context_physical_address = REX_KERNEL_MEMORY()->GetPhysicalAddress(context_ptr);
+  if (context_physical_address == UINT32_MAX) {
+    return;
+  }
+  uint32_t context_array_physical_address = xma_decoder->context_array_ptr();
+  if (context_physical_address < context_array_physical_address) {
+    return;
+  }
+  uint32_t hw_index = (context_physical_address - context_array_physical_address) /
+                      sizeof(XMA_CONTEXT_DATA);
+  constexpr uint32_t kXmaContextCount = 320;
+  if (hw_index >= kXmaContextCount) {
+    return;
+  }
   uint32_t reg_num = base_reg + (hw_index >> 5) * 4;
   uint32_t reg_value = 1 << (hw_index & 0x1F);
   xma_decoder->WriteRegister(reg_num, rex::byte_swap(reg_value));
