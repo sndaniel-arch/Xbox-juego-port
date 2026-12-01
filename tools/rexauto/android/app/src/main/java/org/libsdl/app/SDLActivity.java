@@ -1650,7 +1650,15 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
         // null array. No caller reaches this from the game today (no
         // SDL_ShowMessageBox caller; XamShowMessageBoxUI is an ImGui
         // stub); this is defence in depth.
+        // (Hunt v1.4.6 ronda 31, A4-R31-02.) Same family as R10-04 /
+        // R25-01: equal-length arrays of length ZERO pass this guard,
+        // and messageboxCreateAndShow then builds a setCancelable(false)
+        // dialog with no buttons and no other dismiss path -- the JNI
+        // caller waits on messageboxSelection.wait() with no timeout,
+        // forever. A zero-button messagebox has no answer to return,
+        // so refuse it here like any other broken implementation.
         if (buttonFlags == null || buttonIds == null || buttonTexts == null
+                || buttonTexts.length == 0
                 || (buttonFlags.length != buttonIds.length)
                 || (buttonIds.length != buttonTexts.length)) {
             return -1; // implementation broken

@@ -1124,7 +1124,20 @@ class HIDDeviceBLESteamController extends BluetoothGattCallback implements HIDDe
 
             // If we're a Triton, we need to find the correct report characteristic.
             if (report.length >= 2) {
-                int reportId = report[0];
+                // (Hunt v1.4.6 ronda 31, A4-R31-01.) report[0] is a
+                // SIGNED Java byte: a Triton output report id >= 0x80
+                // sign-extends to a negative int (-128..-1), while
+                // probeService() stores the map keys as (UUID suffix -
+                // 0x35), kept only when >= 0x80 (128..202). The get()
+                // below never matched, so every Triton output report
+                // fell into "unknown report type" and returned -1 --
+                // including the rumble report (ID_OUT_REPORT_HAPTIC_
+                // RUMBLE = 0x80, the only output report the SDL
+                // Triton driver sends). Mask to unsigned, as the iOS
+                // twin does with its uint8_t data[0] (hid.m
+                // send_report:). No live behaviour changes: this
+                // branch only runs on the dormant BLE path.
+                int reportId = report[0] & 0xFF;
                 BluetoothGattCharacteristic targetedReportCharacteristic = mOutputReportChars.get(reportId);
                 if (targetedReportCharacteristic != null) {
                     byte[] actual_report = Arrays.copyOfRange(report, 1, report.length - 1);
