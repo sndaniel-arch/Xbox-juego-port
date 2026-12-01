@@ -891,6 +891,12 @@ u32 NtQueryFullAttributesFile_entry(ppc_ptr_t<X_OBJECT_ATTRIBUTES> obj_attribs,
   auto entry = REX_KERNEL_FS()->ResolvePath(target_path);
   if (entry) {
     // Found.
+    // (Hunt v1.4.6, ronda 31, A3-R31-03.) Same stale size as the CRT
+    // GetFileSize above: a resolved entry keeps the size from when it
+    // was enumerated, so a file written since then reported its old
+    // length (and stale timestamps). Refresh first, as
+    // NtQueryInformationFile does for the handle path.
+    entry->update();
     file_info->creation_time = entry->create_timestamp();
     file_info->last_access_time = entry->access_timestamp();
     file_info->last_write_time = entry->write_timestamp();

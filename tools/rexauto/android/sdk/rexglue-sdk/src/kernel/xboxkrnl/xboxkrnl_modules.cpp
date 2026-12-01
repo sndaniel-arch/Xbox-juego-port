@@ -200,6 +200,18 @@ u32 XexGetModuleSection_entry(mapped_void hmodule, mapped_string name, mapped_u3
 
   X_STATUS result = X_STATUS_SUCCESS;
 
+  // (Hunt v1.4.6, ronda 31, A3-R31-02.) hmodule is guest-controlled:
+  // GetFromHModule reads the LDR checksum at +0x48 through the raw
+  // host pointer with no range check, so a NULL hmodule (read at
+  // +0x48 of address 0) or a wild one (past the mapping) crashed the
+  // host instead of failing the lookup. Validate the whole LDR entry
+  // readable first (R9-04 whole-struct rule); it is only
+  // sizeof(X_LDR_DATA_TABLE_ENTRY) bytes in the system heap.
+  if (!hmodule || !GuestRangeReadable(hmodule.guest_address(),
+                                      sizeof(X_LDR_DATA_TABLE_ENTRY))) {
+    return X_STATUS_INVALID_HANDLE;
+  }
+
   auto module = XModule::GetFromHModule(REX_KERNEL_STATE(), hmodule);
   if (module) {
     uint32_t section_data = 0;
@@ -284,6 +296,19 @@ u32 XexLoadImage_entry(mapped_string module_name, u32 module_flags, u32 min_vers
 }
 
 u32 XexUnloadImage_entry(mapped_void hmodule) {
+  // (Hunt v1.4.6, ronda 31, A3-R31-02.) As in XexGetModuleSection
+  // above: hmodule is guest-controlled and GetFromHModule reads the
+  // LDR checksum at +0x48 unchecked (NULL hmodule reads at +0x48 of
+  // address 0, wild hmodule past the mapping). The load_count
+  // decrement further down also WRITES at +0x40, so validate the
+  // whole LDR entry WRITABLE here (R9-04 whole-struct rule); an
+  // invalid hmodule fails the unload instead of crashing the host.
+  // The game's own unload path (sub_82947818, via XexLoadImage) always
+  // passes a kernel-issued handle, so this changes no live behaviour.
+  if (!hmodule || !GuestRangeWritable(hmodule.guest_address(),
+                                      sizeof(X_LDR_DATA_TABLE_ENTRY))) {
+    return X_STATUS_INVALID_HANDLE;
+  }
   auto module = XModule::GetFromHModule(REX_KERNEL_STATE(), hmodule);
   if (!module) {
     return X_STATUS_INVALID_HANDLE;
@@ -351,6 +376,13 @@ u32 XexGetProcedureAddress_entry(mapped_void hmodule, u32 ordinal, mapped_u32 ou
   if (!hmodule) {
     module = REX_KERNEL_STATE()->GetExecutableModule();
   } else {
+    // (Hunt v1.4.6, ronda 31, A3-R31-02.) As in XexUnloadImage
+    // above: a wild hmodule would SEGV in GetFromHModule's checksum
+    // read at +0x48. Validate the whole LDR entry readable first
+    // (R9-04); NULL is already the executable-module path above.
+    if (!GuestRangeReadable(hmodule.guest_address(), sizeof(X_LDR_DATA_TABLE_ENTRY))) {
+      return result;
+    }
     module = XModule::GetFromHModule(REX_KERNEL_STATE(), hmodule);
   }
   if (module) {
