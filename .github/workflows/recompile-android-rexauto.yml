@@ -1207,12 +1207,15 @@ jobs:
     # (A5-R8-06, ronda 8; actualizada A5-R23-01, ronda 23.) Same treatment R7-11 gave job 1: every step
     # in this job now carries its own timeout-minutes (the 6 steps that
     # already had one sum to 240; the 19 new ones sum to 350, for 590 in
-    # total; the R23-01 APK-upload retry step adds 60, for 650 in total).
+    # total; the R23-01 APK-upload retry step adds 60, for 650 in total;
+    # the 4 guard steps added after R23 -- drift check T1 (5), Tripwire
+    # T1+T2 (10), Tripwire R30 (10), Tripwire R31 (10) -- add 35, for
+    # 685 in total over 30 steps; ronda 32, A5-R32-08).
     # The three steps with real variance -- the Gradle cache restore
     # (potentially GBs), the ~1.6 GB APK upload and its retry -- get
     # generous caps (60 each); the rest get attribution caps of 5-30 min. Step timeouts
     # are per-step ATTRIBUTION caps, NOT an additive budget: their sum
-    # (650) exceeds the job ceiling (300) by design -- the job timeout is
+    # (685) exceeds the job ceiling (300) by design -- the job timeout is
     # still the hard ceiling, and a step cap only fires when that single
     # step hangs past its own cap, so the failure names the hanging step
     # instead of dying anonymously at the job timeout.
@@ -1419,13 +1422,13 @@ jobs:
           test -f rexauto/android/app/src/main/java/org/libsdl/app/SDLSurface.java
           test -f rexauto/android/app/src/main/java/org/libsdl/app/SDLAudioManager.java
           test -f rexauto/android/app/src/main/java/org/libsdl/app/HIDDeviceUSB.java
-          grep -q "Hunt v1.4.6 ronda 4, A4-R4-01" rexauto/android/app/src/main/java/org/libsdl/app/SDLActivity.java || { echo "::error::SDLActivity.java lost the onDestroy fix (A4-R4-01) -- the tracked file no longer carries it"; exit 1; }
-          grep -q "Hunt v1.4.6 ronda 9, A4-R9-04" rexauto/android/app/src/main/java/org/libsdl/app/HIDDeviceBLESteamController.java || { echo "::error::HIDDeviceBLESteamController.java lost the GATT fixes (A4-R9-03/04/05/06) -- the tracked file no longer carries them"; exit 1; }
-          grep -q "Hunt v1.4.6 ronda 11, A4-R11-02" rexauto/android/app/src/main/java/org/libsdl/app/HIDDeviceManager.java || { echo "::error::HIDDeviceManager.java lost the USB-handler fix (A4-R11-02) -- the tracked file no longer carries it"; exit 1; }
-          grep -q "Hunt v1.4.6 ronda 11, A4-R11-05" rexauto/android/app/src/main/java/org/libsdl/app/SDLControllerManager.java || { echo "::error::SDLControllerManager.java lost the pollInputDevices null-guard (A4-R11-05) -- the tracked file no longer carries it"; exit 1; }
-          grep -q "Hunt v1.4.6 ronda 11, A4-R11-06" rexauto/android/app/src/main/java/org/libsdl/app/SDLSurface.java || { echo "::error::SDLSurface.java lost the enableSensor null-guard (A4-R11-06) -- the tracked file no longer carries it"; exit 1; }
-          grep -q "Hunt v1.4.6 ronda 12, A4-R12-02" rexauto/android/app/src/main/java/org/libsdl/app/SDLAudioManager.java || { echo "::error::SDLAudioManager.java lost the getProductName null-guard (A4-R12-02) -- the tracked file no longer carries it"; exit 1; }
-          grep -q "Hunt v1.4.6 ronda 20, A4-R20-04" rexauto/android/app/src/main/java/org/libsdl/app/HIDDeviceUSB.java || { echo "::error::HIDDeviceUSB.java lost the null/empty guard (A4-R20-04) -- the tracked file no longer carries it"; exit 1; }
+          grep -q -F "Hunt v1.4.6 ronda 4, A4-R4-01" rexauto/android/app/src/main/java/org/libsdl/app/SDLActivity.java || { echo "::error::SDLActivity.java lost the onDestroy fix (A4-R4-01) -- the tracked file no longer carries it"; exit 1; }
+          grep -q -F "Hunt v1.4.6 ronda 9, A4-R9-04" rexauto/android/app/src/main/java/org/libsdl/app/HIDDeviceBLESteamController.java || { echo "::error::HIDDeviceBLESteamController.java lost the GATT fixes (A4-R9-03/04/05/06) -- the tracked file no longer carries them"; exit 1; }
+          grep -q -F "Hunt v1.4.6 ronda 11, A4-R11-02" rexauto/android/app/src/main/java/org/libsdl/app/HIDDeviceManager.java || { echo "::error::HIDDeviceManager.java lost the USB-handler fix (A4-R11-02) -- the tracked file no longer carries it"; exit 1; }
+          grep -q -F "Hunt v1.4.6 ronda 11, A4-R11-05" rexauto/android/app/src/main/java/org/libsdl/app/SDLControllerManager.java || { echo "::error::SDLControllerManager.java lost the pollInputDevices null-guard (A4-R11-05) -- the tracked file no longer carries it"; exit 1; }
+          grep -q -F "Hunt v1.4.6 ronda 11, A4-R11-06" rexauto/android/app/src/main/java/org/libsdl/app/SDLSurface.java || { echo "::error::SDLSurface.java lost the enableSensor null-guard (A4-R11-06) -- the tracked file no longer carries it"; exit 1; }
+          grep -q -F "Hunt v1.4.6 ronda 12, A4-R12-02" rexauto/android/app/src/main/java/org/libsdl/app/SDLAudioManager.java || { echo "::error::SDLAudioManager.java lost the getProductName null-guard (A4-R12-02) -- the tracked file no longer carries it"; exit 1; }
+          grep -q -F "Hunt v1.4.6 ronda 20, A4-R20-04" rexauto/android/app/src/main/java/org/libsdl/app/HIDDeviceUSB.java || { echo "::error::HIDDeviceUSB.java lost the null/empty guard (A4-R20-04) -- the tracked file no longer carries it"; exit 1; }
 
       - name: Check embedded shader table is up to date (R29 T1 drift check)
         timeout-minutes: 5
@@ -1585,6 +1588,30 @@ jobs:
             exit 1
           fi
           echo "R31 guard verified: $r31Total GUARD_R31 markers (A2-R31)"
+
+      - name: Tripwire R32 guard (A2-R32)
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          # (Hunt v1.4.6, ronda 32, R32-GUARD-01.) Tripwire R32 en el
+          # arbol que Gradle va a compilar (tras el unpack del port):
+          # 46 marcadores GUARD_R32 (A2-R32) en el arbol generado. Si
+          # la guardia R32 no aterrizo, el run falla aqui en vez de
+          # compilar sin ella. Conteos entregados por A2 (ver
+          # evidence-a2.md S5; verificados por el coordinador con el
+          # script R32 stageado sobre una copia del arbol): 46
+          # GUARD_R32 (1 arg-guard C54D0 + 37 TLS-DEREF + 2 cadena
+          # 669C90/6AE1D8 + 6 entry-guards SIB), total
+          # 544. El paso va en el job apk, tras M-5 y tras el tripwire
+          # R31 (NO en el paso de guardia del job recompile: ese paso
+          # construye contra el bundle SDK de stock).
+          PORT="autoports/${{ env.REX_PROJECT }}/port"
+          r32Total="$(grep -rho "GUARD_R32" "$PORT/generated/default/childoflight_recomp."*.cpp 2>/dev/null | wc -l || true)"
+          if [ "$r32Total" -lt 46 ]; then
+            echo "::error::R32 guard did not land: $r32Total GUARD_R32 markers (expected >= 46: A2-R32) -- the build would ship without the R32 guards"
+            exit 1
+          fi
+          echo "R32 guard verified: $r32Total GUARD_R32 markers (A2-R32)"
 
       - name: Enable xbmovie_probe for this run (if requested)
         timeout-minutes: 5
