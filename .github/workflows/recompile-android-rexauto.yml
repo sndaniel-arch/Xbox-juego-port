@@ -1549,12 +1549,42 @@ jobs:
           # T1+T2 (NO en el paso de guardia del job recompile: ese
           # paso construye contra el bundle SDK de stock).
           PORT="autoports/${{ env.REX_PROJECT }}/port"
-          r30Total="$(grep -rho "GUARD_R30" "$PORT/generated/default/childoflight_recomp."*.cpp 2>/dev/null | wc -l)"
+          # (Ronda 31, A5-R31-05.) grep -rho sale 1 con 0 coincidencias:
+          # sin `|| true`, set -euo pipefail (arriba) mata el paso en la
+          # asignacion, sin llegar al ::error:: de abajo (misma clase
+          # que A5-R12-03 en _CERT_COUNT/_BADGING y que el FULL R22-R30:
+          # el run fallaba igual, fail-closed, pero sin decir que
+          # guardia faltaba).
+          r30Total="$(grep -rho "GUARD_R30" "$PORT/generated/default/childoflight_recomp."*.cpp 2>/dev/null | wc -l || true)"
           if [ "$r30Total" -lt 16 ]; then
             echo "::error::R30 guard did not land: $r30Total GUARD_R30 markers (expected >= 16: A2-R30) -- the build would ship without the GET-CHAIN guards"
             exit 1
           fi
           echo "R30 guard verified: $r30Total GUARD_R30 markers (A2-R30)"
+
+      - name: Tripwire R31 guard (A2-R31)
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          # (Hunt v1.4.6, ronda 31, R31-GUARD-01.) Tripwire R31 en el
+          # arbol que Gradle va a compilar (tras el unpack del port):
+          # 19 marcadores GUARD_R31 (A2-R31) en el arbol generado. Si
+          # la guardia R31 no aterrizo, el run falla aqui en vez de
+          # compilar sin ella. Conteos entregados por A2 (ver
+          # evidence-a2.md S5; verificados por el coordinador con el
+          # script R31 stageado sobre una copia del arbol): 19
+          # GUARD_R31 (3 entry-guards + 13 arg-guards 59F10 + ALLOC
+          # 12398 + ALLOC-RET 828EC410 + ENTRY pool AA9710), total
+          # 498. El paso va en el job apk, tras M-5 y tras el tripwire
+          # R30 (NO en el paso de guardia del job recompile: ese paso
+          # construye contra el bundle SDK de stock).
+          PORT="autoports/${{ env.REX_PROJECT }}/port"
+          r31Total="$(grep -rho "GUARD_R31" "$PORT/generated/default/childoflight_recomp."*.cpp 2>/dev/null | wc -l || true)"
+          if [ "$r31Total" -lt 19 ]; then
+            echo "::error::R31 guard did not land: $r31Total GUARD_R31 markers (expected >= 19: A2-R31) -- the build would ship without the R31 entry/arg/alloc guards"
+            exit 1
+          fi
+          echo "R31 guard verified: $r31Total GUARD_R31 markers (A2-R31)"
 
       - name: Enable xbmovie_probe for this run (if requested)
         timeout-minutes: 5
