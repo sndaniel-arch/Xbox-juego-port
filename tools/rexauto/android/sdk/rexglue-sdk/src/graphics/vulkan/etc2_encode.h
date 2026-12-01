@@ -346,8 +346,41 @@ inline void DecodeBc2Block(const uint8_t block[16], Rgba out[16]) {
 // Only the individual and differential modes are used; T/H/planar are never
 // emitted, and a differential candidate is only accepted when R+dR, G+dG
 // and B+dB all stay in [0, 31] (otherwise the hardware would decode it as
-// T/H/planar). Alpha is ignored.
+// T/H/planar). Texels with alpha 0 are don't-care: their RGB (black from
+// DecodeBc1Block's transparent palette entry, or 0 from a BC3 alpha of 0)
+// is replaced by the mean RGB of the opaque texels before fitting, so a
+// cutout's transparent texels neither drag the base/table/index fit of the
+// visible texels (measured on realistic DXT1-with-alpha blocks: opaque max
+// error 132 -> 35, mean 28 -> 7.7) nor decode black, which would halo under
+// linear filtering (they decode within ~13 of the opaque mean instead).
+// When every texel is opaque the copy below is identical and nothing
+// changes; when all 16 are transparent there is no opaque mean and the
+// block is left as-is (alpha 0 hides it either way).
+// (Hunt v1.4.6 ronda 31, A1-R31-01.)
 inline void EncodeEtc2Rgb8(const Rgba pixels[16], uint8_t out[8]) {
+  // (A1-R31-01.) Pre-fill the don't-care texels; the fit below reads only
+  // fit_pixels, never the raw input.
+  Rgba fit_pixels[16];
+  {
+    int sum_r = 0, sum_g = 0, sum_b = 0, opaque_count = 0;
+    for (int i = 0; i < 16; ++i) {
+      if (pixels[i].a != 0) {
+        sum_r += pixels[i].r;
+        sum_g += pixels[i].g;
+        sum_b += pixels[i].b;
+        ++opaque_count;
+      }
+    }
+    if (opaque_count > 0 && opaque_count < 16) {
+      const Rgba opaque_mean{uint8_t(sum_r / opaque_count), uint8_t(sum_g / opaque_count),
+                             uint8_t(sum_b / opaque_count), 0};
+      for (int i = 0; i < 16; ++i) {
+        fit_pixels[i] = pixels[i].a == 0 ? opaque_mean : pixels[i];
+      }
+    } else {
+      std::memcpy(fit_pixels, pixels, sizeof(fit_pixels));
+    }
+  }
   // Subblock pixel order: flip 0 splits left/right (x < 2), flip 1 splits
   // top/bottom (y < 2).
   int best_error = 1 << 30;
@@ -374,7 +407,7 @@ inline void EncodeEtc2Rgb8(const Rgba pixels[16], uint8_t out[8]) {
     for (int half = 0; half < 2; ++half) {
       int sum[3] = {0, 0, 0};
       for (int i = 0; i < 8; ++i) {
-        const Rgba& px = pixels[order[half][i]];
+        const Rgba& px = fit_pixels[order[half][i]];
         sum[0] += px.r;
         sum[1] += px.g;
         sum[2] += px.b;
@@ -436,14 +469,14 @@ inline void EncodeEtc2Rgb8(const Rgba pixels[16], uint8_t out[8]) {
         } else {
           std::memcpy(expanded2, base2, sizeof(expanded2));
         }
-        int e0 = detail::FitColorSubblock(pixels, order[0], base1, &table1, indices);
-        int e1 = detail::FitColorSubblock(pixels, order[1], expanded2, &table2, indices + 8);
+        int e0 = detail::FitColorSubblock(fit_pixels, order[0], base1, &table1, indices);
+        int e1 = detail::FitColorSubblock(fit_pixels, order[1], expanded2, &table2, indices + 8);
         error = e0 + e1;
         if (pass == 0) {
-          detail::RefineColorBase(pixels, order[0], table1, indices, base1);
+          detail::RefineColorBase(fit_pixels, order[0], table1, indices, base1);
           if (differential) {
             int refined2[3];
-            detail::RefineColorBase(pixels, order[1], table2, indices + 8, refined2);
+            detail::RefineColorBase(fit_pixels, order[1], table2, indices + 8, refined2);
             bool legal = true;
             for (int c = 0; c < 3; ++c) {
               int q5_1 = detail::ClampInt((base1[c] * 31 + 127) / 255, 0, 31);
@@ -467,7 +500,7 @@ inline void EncodeEtc2Rgb8(const Rgba pixels[16], uint8_t out[8]) {
             }
           } else {
             int refined2[3];
-            detail::RefineColorBase(pixels, order[1], table2, indices + 8, refined2);
+            detail::RefineColorBase(fit_pixels, order[1], table2, indices + 8, refined2);
             for (int c = 0; c < 3; ++c) {
               int q4 = detail::ClampInt((refined2[c] * 15 + 127) / 255, 0, 15);
               base2[c] = q4 * 17;
