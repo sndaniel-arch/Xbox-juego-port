@@ -192,6 +192,14 @@ static bool ComputeSeekPosition(rex::system::XFile* file, int64_t distance, uint
       base = file->position();
       break;
     case kFileEnd:
+      // (Hunt v1.4.6, ronda 31, A3-R31-03.) entry()->size() is a cached
+      // stat: writes through this handle (or another one) extend the
+      // host file without refreshing it, so a FILE_END seek landed at
+      // the stale EOF and the next write overwrote the tail instead of
+      // appending. Refresh first, the same update() that
+      // NtQueryInformationFile does before reading size (and that
+      // NtSetInformationFile does after SetLength).
+      file->entry()->update();
       base = file->entry()->size();
       break;
     default:
@@ -390,6 +398,12 @@ u32 GetFileSize_entry(u32 hFile, mapped_u32 lpFileSizeHigh) {
     return kInvalidHandleValue;
   }
 
+  // (Hunt v1.4.6, ronda 31, A3-R31-03.) Same stale size as the FILE_END
+  // seek in ComputeSeekPosition above: a write through this handle
+  // extends the host file without refreshing the cached entry size,
+  // so GetFileSize reported the old length. Refresh first (only
+  // HostPathEntry stats the host file; every other entry is a no-op).
+  file->entry()->update();
   uint64_t size = file->entry()->size();
   if (lpFileSizeHigh)
     *lpFileSizeHigh = static_cast<uint32_t>(size >> 32);
@@ -407,6 +421,10 @@ u32 GetFileSizeEx_entry(u32 hFile, mapped_void lpFileSize) {
     return 0;
   }
 
+  // (Hunt v1.4.6, ronda 31, A3-R31-03.) Same stale size as
+  // GetFileSize above: refresh the cached entry size before reading
+  // it (only HostPathEntry stats the host file; the rest are no-ops).
+  file->entry()->update();
   uint64_t size = file->entry()->size();
   if (lpFileSize) {
     auto* out =
