@@ -2250,10 +2250,49 @@ def brace_delta(line):
     return line.count("{") - line.count("}")
 
 
+# --- indice de funciones por fichero (ronda 32, fix del timeout #55) ---
+# find_function_span() escaneaba el fichero entero con FUNC_RE.match por
+# cada target: 445 targets x ~200 ficheros x ~38k lineas = miles de
+# millones de matches. Medido en local: 9m59s en dry-run sobre el arbol
+# generado, y el paso de CI (timeout-minutes: 10) lo mato a los 10m00s en
+# el run #55 sin que fallara ninguna revision. El indice se construye en
+# UNA pasada por fichero y las busquedas de funciones ausentes son O(1);
+# se reconstruye cuando cambia la identidad o la longitud de lines (toda
+# insercion la cambia; un rebind en Fase 0 cambia la identidad). Es seguro
+# cachearlo: ninguna insercion ni reemplazo del script anade o quita una
+# linea DEFINE_REX_FUNC (los snippets son bloques de guardia dentro de
+# funciones; verificado por grep: solo FUNC_RE, find_function_span y 5
+# chequeos `in` mencionan DEFINE_REX_FUNC). Solo se guarda el ULTIMO
+# fichero (dos variables, no un dict) para no retener el arbol entero.
+_CACHED_LINES = None
+_CACHED_LEN = -1
+_CACHED_NAMES = frozenset()
+
+
+def _func_names(lines):
+    """Nombres de las funciones DEFINE_REX_FUNC del fichero (cacheado)."""
+    global _CACHED_LINES, _CACHED_LEN, _CACHED_NAMES
+    if lines is not _CACHED_LINES or len(lines) != _CACHED_LEN:
+        names = set()
+        for line in lines:
+            if line.startswith("DEFINE_REX_FUNC("):
+                m = FUNC_RE.match(line)
+                if m:
+                    names.add(m.group(1))
+        _CACHED_LINES = lines
+        _CACHED_LEN = len(lines)
+        _CACHED_NAMES = frozenset(names)
+    return _CACHED_NAMES
+
+
 def find_function_span(lines, name):
     """Return (start, end) line indices of DEFINE_REX_FUNC(name) {...}."""
+    if name not in _func_names(lines):
+        return None
     start = None
     for i, line in enumerate(lines):
+        if not line.startswith("DEFINE_REX_FUNC("):
+            continue
         m = FUNC_RE.match(line)
         if m and m.group(1) == name:
             start = i
@@ -3599,6 +3638,10 @@ def main():
     found_r32 = set()
     pending = []  # (path, new_text): written only after all files pass
     for path in paths:
+        # Progreso por fichero (ronda 32, fix #55): el paso de CI murio
+        # tras 10 minutos sin imprimir nada; la ultima linea impresa dice
+        # donde se quedo. La FULL solo mira el exit code, no esta salida.
+        print(f"guard_r15_col: checking {path}", flush=True)
         fo, fm, fr, fr23, fr24, fr25, fr26, fr27, fr28, fr30, fr31, fr32, error, new_text = guard_file(path, dry_run)
         if error:
             print(f"guard_r15_col: ERROR: {error}", file=sys.stderr)
