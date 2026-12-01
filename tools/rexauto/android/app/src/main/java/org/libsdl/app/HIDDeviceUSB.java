@@ -178,7 +178,21 @@ class HIDDeviceUSB implements HIDDevice {
             int offset = 0;
             int length = report.length;
             boolean skipped_report_id = false;
-            byte report_number = report[0];
+            // (Hunt v1.4.6 ronda 32, A4-R32-01.) report[0] is a SIGNED
+            // Java byte: a feature report id >= 0x80 sign-extends to a
+            // negative int, and (3 << 8) | report_number then yields a
+            // negative wValue (0xFFFFFF80 for id 0x80) instead of
+            // 0x0380 -- the 16-bit wValue the USB stack delivers is
+            // 0xFF80 (report TYPE 0xFF, invalid) instead of 0x0380
+            // (type 3 = feature, id 0x80), so the controlTransfer
+            // fails. Same family as the BLE twin A4-R31-01 (report[0]
+            // & 0xFF there): the readReport() site below has the same
+            // bug, and the PS3 driver reads feature reports 0xF2/0xF5
+            // on USB at init (SDL_hidapi_ps3.c:192/201) -- with this
+            // bug InitDevice fails and a USB PS3 pad never registers.
+            // Mask to unsigned, as StfsAsset/StfsExtractor already do
+            // for their byte reads. The == 0x0 check below is unchanged.
+            int report_number = report[0] & 0xFF;
 
             if (report_number == 0x0) {
                 ++offset;
@@ -226,7 +240,13 @@ class HIDDeviceUSB implements HIDDevice {
         int offset = 0;
         int length = report.length;
         boolean skipped_report_id = false;
-        byte report_number = report[0];
+        // (Hunt v1.4.6 ronda 32, A4-R32-01.) Same signed-byte wValue bug
+        // as writeReport() above: (type << 8) | report_number with a
+        // negative report_number builds an invalid report type
+        // (0xFFF2 for the PS3 feature report 0xF2 instead of 0x01F2),
+        // so the get_report controlTransfer fails and the PS3 init
+        // reads (0xF2/0xF5) fail. Mask to unsigned.
+        int report_number = report[0] & 0xFF;
 
         if (mConnection == null) {
             Log.w(TAG, "readReport() called with no device connection");

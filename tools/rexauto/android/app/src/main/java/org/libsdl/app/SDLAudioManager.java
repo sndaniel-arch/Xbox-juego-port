@@ -26,14 +26,37 @@ class SDLAudioManager {
                 @Override
                 public void onAudioDevicesAdded(AudioDeviceInfo[] addedDevices) {
                     for (AudioDeviceInfo deviceInfo : addedDevices) {
-                        nativeAddAudioDevice(deviceInfo.isSink(), productName(deviceInfo), deviceInfo.getId());
+                        // (Hunt v1.4.6 ronda 32, A4-R32-02.) The native
+                        // parameter is `recording`: SDL_AddAudioDevice
+                        // (recording=true) creates a RECORDING device
+                        // (SDL_audio.c), so a sink (an OUTPUT device)
+                        // must pass false, not isSink() itself -- the
+                        // old call registered every speaker as a
+                        // microphone and every microphone as a speaker.
+                        // Same inversion at the three sites below.
+                        // Inert today: ALLOW_MULTIPLE_ANDROID_AUDIO_DEVICES
+                        // is 0 (SDL_android.h:39), so the JNI bodies are
+                        // empty -- but if the macro is ever enabled, the
+                        // whole enumeration lands in the wrong list, and
+                        // a dual-direction device (one id for input and
+                        // output, e.g. a headset) would appear only as a
+                        // recording device: the second add is skipped by
+                        // the handle-dedup guard in nativeAddAudioDevice.
+                        // The game itself opens the default playback
+                        // device (added natively with recording=false),
+                        // so no behaviour changes today.
+                        nativeAddAudioDevice(!deviceInfo.isSink(), productName(deviceInfo), deviceInfo.getId());
                     }
                 }
 
                 @Override
                 public void onAudioDevicesRemoved(AudioDeviceInfo[] removedDevices) {
                     for (AudioDeviceInfo deviceInfo : removedDevices) {
-                        nativeRemoveAudioDevice(deviceInfo.isSink(), deviceInfo.getId());
+                        // (A4-R32-02.) Same inversion: nativeRemoveAudioDevice
+                        // ignores the flag today (it looks the device up by
+                        // handle only), but the call should still say the
+                        // truth -- a sink is not a recording device.
+                        nativeRemoveAudioDevice(!deviceInfo.isSink(), deviceInfo.getId());
                     }
                 }
             };
@@ -95,10 +118,12 @@ class SDLAudioManager {
                 if (dev.getType() == AudioDeviceInfo.TYPE_TELEPHONY) {
                     continue;  // Device cannot be opened
                 }
-                nativeAddAudioDevice(dev.isSink(), productName(dev), dev.getId());
+                // (A4-R32-02.) Outputs are sinks, i.e. NOT recording.
+                nativeAddAudioDevice(!dev.isSink(), productName(dev), dev.getId());
             }
             for (AudioDeviceInfo dev : audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)) {
-                nativeAddAudioDevice(dev.isSink(), productName(dev), dev.getId());
+                // (A4-R32-02.) Inputs are sources, i.e. recording.
+                nativeAddAudioDevice(!dev.isSink(), productName(dev), dev.getId());
             }
             audioManager.registerAudioDeviceCallback(mAudioDeviceCallback, null);
         }

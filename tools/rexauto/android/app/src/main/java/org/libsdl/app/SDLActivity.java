@@ -1054,7 +1054,26 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
                 }
             }
 
-            if (bShouldWait && (getContext() != null)) {
+            // (Hunt v1.4.6 ronda 32, A4-R32-03.) Capture the context
+            // ONCE: getContext() reads the plain static SDL.mContext,
+            // which the main thread rewrites -- SDL.initialize() sets
+            // it to null in onCreate, and setContext(this) right after
+            // -- while this runs on the SDL thread. The old code read
+            // it three times (null-check, synchronized, wait), so a
+            // null landing between the check and the synchronized()
+            // NPEd in synchronized(null). The notifier
+            // (SDLSurface.surfaceChanged) calls notifyAll() on the
+            // same monitor object -- the Activity instance -- so
+            // holding the same reference keeps the wait/notify pairing. Unreachable in
+            // this build today (activity recreation is off: the
+            // SDL_ANDROID_ALLOW_RECREATE_ACTIVITY hint defaults to
+            // false and nothing sets it, so onCreate's null-write only
+            // runs before the SDL thread exists); defence in depth,
+            // same family as R31-02 -- if recreation is ever enabled,
+            // a window-style change in flight during onCreate would
+            // otherwise kill the SDL thread here.
+            Context context = getContext();
+            if (bShouldWait && (context != null)) {
                 // We'll wait for the surfaceChanged() method, which will notify us
                 // when called.  That way, we know our current size is really the
                 // size we need, instead of grabbing a size that's still got
@@ -1064,9 +1083,9 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
                 // take a surprisingly long time for the surface resize, but
                 // then we'll just give up and return.
                 //
-                synchronized (getContext()) {
+                synchronized (context) {
                     try {
-                        getContext().wait(500);
+                        context.wait(500);
                     } catch (InterruptedException ie) {
                         ie.printStackTrace();
                     }
