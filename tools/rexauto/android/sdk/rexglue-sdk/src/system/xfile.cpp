@@ -422,6 +422,25 @@ X_STATUS XFile::Write(uint32_t buffer_guest_address, uint32_t buffer_length, uin
     // Write from current position.
     byte_offset = position_;
   }
+  // (Hunt v1.4.6, ronda 31, A3-R31-01.) -2 is FILE_WRITE_TO_END_OF_FILE
+  // (NtWriteFile docs: HighPart -1, LowPart FILE_WRITE_TO_END_OF_FILE):
+  // append at the current end of file. The old code passed -2 straight
+  // through to WriteSync, whose pwrite at 2^64-2 fails EINVAL, so every
+  // append write came back UNSUCCESSFUL instead of appending (H-01,
+  // open since the R5-D4 comment in ReadInternal). Resolve it here,
+  // under file_lock_, from the entry size refreshed the same way
+  // NtQueryInformationFile does (entry()->update() stats the host
+  // file, so writes through this handle are included); a device entry
+  // has size 0 and its WriteSync ignores the offset anyway. After the
+  // mapping byte_offset is never -2, so the position_ update below
+  // (which skips -2) now tracks appends too.
+  if (byte_offset == uint64_t(-2)) {
+    auto* entry = file_ ? file_->entry() : nullptr;
+    if (entry) {
+      entry->update();
+      byte_offset = entry->size();
+    }
+  }
 
   size_t bytes_written = 0;
   // (Audit D, ronda 5, R5-D4.) ReadInternal rejects a wrapping guest buffer
@@ -491,10 +510,10 @@ X_STATUS XFile::Write(uint32_t buffer_guest_address, uint32_t buffer_length, uin
     // old `position_ += bytes_written` left position_ at
     // `old_position + written` after an explicit-offset write, so a later
     // position-relative (-1) write landed at the wrong offset (hole or
-    // overwrite). -1 was already mapped to position_ above. -2 is NOT
-    // mapped here: on writes it means append (H-01, still open), and
-    // WriteSync may succeed while ignoring the offset, so assigning
-    // position_ = -2 would poison it for a later -1 read/write.
+    // overwrite). -1 was already mapped to position_ above. -2 is mapped
+    // to the end of file at the top of Write now (A3-R31-01); the
+    // `!= -2` guard below only covers the null-entry fallback, where
+    // the offset was left unmapped and must not poison position_.
     // (Round 2 second sweep, LOW-1.)
     if (byte_offset != uint64_t(-2)) {
       position_ = byte_offset;
