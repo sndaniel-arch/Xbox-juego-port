@@ -203,15 +203,23 @@ u32 ConvertFiberToThread_impl(XThread* thread) {
 
   auto* info = ks->LookupFiber(fiber_addr);
   if (info) {
-    info->host_fiber->Destroy();
+    if (info->host_fiber) {
+      info->host_fiber->Destroy();
+    }
     ks->UnregisterFiber(fiber_addr);
+    // (Hunt v1.4.6, ronda 32, A3-R32-02.) The free below used to run
+    // even when LookupFiber found nothing: fiber_addr comes from
+    // kthread->fiber_ptr, guest-writable KTHREAD state, so a stale or
+    // tampered value freed whatever live system-heap region starts
+    // there (Release only rejects non-region-starts, A3-R10-04). The
+    // registry is the authority: only a registered fiber is freed.
+    mem->SystemHeapFree(fiber_addr);
   }
 
   kthread->fiber_ptr = 0u;
   // Must null main_fiber_ AFTER Destroy() above to avoid double-free
   // in ~XThread, which also calls main_fiber_->Destroy() if non-null.
   thread->set_main_fiber(nullptr);
-  mem->SystemHeapFree(fiber_addr);
 
   return 1;  // TRUE
 }
@@ -321,6 +329,20 @@ u32 CreateFiber_entry(u32 dwStackSize, u32 lpStartAddress, mapped_void lpParamet
 
   // Resolve start address to host function pointer
   PPCFunc* start_fn = ks->function_dispatcher()->GetFunction(lpStartAddress);
+  // (Hunt v1.4.6, ronda 32, A3-R32-02.) GetFunction returns nullptr
+  // for an address with no recompiled function (function_dispatcher.cpp:
+  // table miss -> nullptr); the old code stored the null and
+  // FiberEntryPoint called it on the first switch (host crash through
+  // a guest-controlled start address). Fail the creation instead,
+  // releasing the stack like the buffer-alloc failure below.
+  if (!start_fn) {
+    mem->LookupHeap(0x70000000)->Release(stack_address);
+    GuestThreadPtrs ptrs;
+    if (GetGuestThreadPtrs(thread, &ptrs)) {
+      ptrs.kthread->last_error = 87;  // ERROR_INVALID_PARAMETER
+    }
+    return 0;
+  }
 
   // Allocate guest fiber context buffer
   uint32_t buf_addr = mem->SystemHeapAlloc(sizeof(X_FIBER_CONTEXT));
@@ -396,8 +418,13 @@ void DeleteFiber_entry(mapped_void lpFiber) {
       info->host_fiber->Destroy();
     }
     ks->UnregisterFiber(fiber_addr);
+    // (Hunt v1.4.6, ronda 32, A3-R32-02.) As in
+    // ConvertFiberToThread_impl above: the free used to run even for
+    // an address that was never registered as a fiber, so a
+    // guest-controlled lpFiber naming any live system-heap region
+    // start freed that region. Only a registered fiber is freed.
+    mem->SystemHeapFree(fiber_addr);
   }
-  mem->SystemHeapFree(fiber_addr);
 }
 
 void SwitchToFiber_entry(mapped_void lpFiber) {
@@ -423,7 +450,14 @@ void SwitchToFiber_entry(mapped_void lpFiber) {
 
   // Save outgoing fiber's non-volatile registers and SP
   uint32_t current_addr = static_cast<uint32_t>(kthread->fiber_ptr);
-  if (current_addr) {
+  // (Hunt v1.4.6, ronda 32, A3-R32-02.) fiber_ptr is guest-writable
+  // KTHREAD state: the old code trusted it as a real X_FIBER_CONTEXT
+  // (0xA50 bytes) and SaveNonVolatiles wrote ~2.6 KiB through the
+  // unchecked TranslateVirtual pointer, so a stale or tampered value
+  // corrupted guest memory or SIGSEGVd the host past the mapping.
+  // Only a registered fiber is a real context; the target side
+  // already validates through LookupFiber just above.
+  if (current_addr && ks->LookupFiber(current_addr)) {
     auto* current_fiber = mem->TranslateVirtual<X_FIBER_CONTEXT*>(current_addr);
     ctx->SaveNonVolatiles(current_fiber->register_save_area);
     current_fiber->sp_save = ctx->r1.u64;

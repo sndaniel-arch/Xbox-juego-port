@@ -499,7 +499,19 @@ static int16_t* native_wcsrchr(const int16_t* str, int16_t ch) {
   return (int16_t*)(ch ? res : str);
 }
 
-static int16_t* native_wcscpy(const int16_t* src, int16_t* dst) {
+static int16_t* native_wcscpy(int16_t* dst, const int16_t* src) {
+  // (Hunt v1.4.6, ronda 32, A3-R32-01.) The parameters were reversed:
+  // libc wcscpy(dst, src) takes the destination first, and the
+  // marshaller hands the native function its arguments in PPC order
+  // (r3 -> first parameter, r4 -> second; see HostToGuestFunction in
+  // rex/ppc/function.h), so the old (src, dst) signature copied the
+  // destination's contents INTO the source buffer and returned the
+  // source pointer -- every sibling in this file (wcsncpy, lstrcpyA,
+  // strcpy_s) takes (dst, src). The body already treats its first
+  // named source as the source, so only the signature changes.
+  // 0 live sites in this title (no __imp__wcscpy call in the
+  // generated tree); the hook is reachable through the CRT import
+  // redirection, so a future caller would have hit it.
   auto m = MeasureWString(src, kMaxGuestStringUnits);
   if (!m.ok || !m.terminated) {
     return dst;
