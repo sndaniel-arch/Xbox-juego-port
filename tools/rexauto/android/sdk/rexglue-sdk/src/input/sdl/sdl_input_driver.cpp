@@ -264,6 +264,17 @@ X_RESULT SDLInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
                   (uint32_t)is_active);
     }
   }
+  // (Diagnóstico R33b: ¿sigue preguntando el juego por el mando en el título?
+  // Un latido cada 100 lecturas; si no hay latidos tras el arranque, el juego
+  // no vuelve a preguntar y los eventos se quedan en el búfer sin leer.)
+  {
+    static int diag_heartbeat = 0;
+    if (++diag_heartbeat % 100 == 0) {
+      REXLOG_INFO("SDL HID: GetDeviceState heartbeat: calls={}, buttons=0x{:X}, packet={}",
+                  diag_heartbeat, (uint32_t)out_state->gamepad.buttons,
+                  (uint32_t)controller->state.packet_number);
+    }
+  }
   return X_ERROR_SUCCESS;
 }
 
@@ -448,6 +459,19 @@ void SDLInputDriver::HandleEvent(const SDL_Event& event) {
   // SDL's internal joystick lock that caused deadlocks.
   std::lock_guard<std::mutex> guard(event_queue_mutex_);
   pending_events_.push_back(event);
+  // (Diagnóstico R33b: ¿llega la pulsación a SDL? Se registra al RECIBIR el
+  // evento, ANTES de que el juego lo lea. Si esto no sale, el toque no sale
+  // del overlay/JNI; si sale pero no hay "button event" en el drenado, el
+  // juego no está preguntando por el mando.)
+  if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ||
+      event.type == SDL_EVENT_GAMEPAD_BUTTON_UP) {
+    static std::atomic<int> diag_buffered = 0;
+    if (diag_buffered.fetch_add(1) < 10) {
+      REXLOG_INFO("SDL HID: buffered button event: sdl_button={}, down={}, which={}",
+                  (uint32_t)event.gbutton.button, (uint32_t)event.gbutton.down,
+                  (uint32_t)event.gbutton.which);
+    }
+  }
   // (Hunt v1.4.6 ronda 4, A4-R4-11.) Drop the oldest events past the cap:
   // the latest axis value wins and button state converges from the newest
   // events. The SDL-side queue is still flushed above, so this only bounds
