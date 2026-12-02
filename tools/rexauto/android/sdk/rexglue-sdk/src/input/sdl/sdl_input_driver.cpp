@@ -248,6 +248,22 @@ X_RESULT SDLInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
     // pressed buttons aren't lost and will be visible again.
     std::memset(&out_state->gamepad, 0, sizeof(out_state->gamepad));
   }
+  // (Diagnóstico R33: qué ve el guest en cada lectura del mando.)
+  {
+    static int diag_calls = 0;
+    static int diag_nonzero = 0;
+    diag_calls++;
+    if (diag_calls <= 5 ||
+        (out_state->gamepad.buttons != 0 && diag_nonzero < 20)) {
+      if (out_state->gamepad.buttons != 0) {
+        diag_nonzero++;
+      }
+      REXLOG_INFO("SDL HID: GetDeviceState: buttons=0x{:X}, packet={}, active={}",
+                  (uint32_t)out_state->gamepad.buttons,
+                  (uint32_t)controller->state.packet_number,
+                  (uint32_t)is_active);
+    }
+  }
   return X_ERROR_SUCCESS;
 }
 
@@ -667,6 +683,10 @@ void SDLInputDriver::OnControllerDeviceButtonChangedLocked(const SDL_Event& even
   }
   controller.state.gamepad.buttons = xbuttons;
   controller.state_changed = true;
+  // (Diagnóstico R33: cada pulsación que llega del mando táctil.)
+  REXLOG_INFO("SDL HID: button event: sdl_button={}, down={}, xbutton=0x{:X}, wButtons=0x{:X}",
+              (uint32_t)event.gbutton.button, (uint32_t)event.gbutton.down,
+              (uint32_t)xbutton, (uint32_t)xbuttons);
 }
 
 std::optional<size_t> SDLInputDriver::GetControllerIndexFromInstanceID(SDL_JoystickID instance_id) {
