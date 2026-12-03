@@ -206,7 +206,30 @@ u32 XamInputGetState_entry(u32 user_index, u32 flags, ppc_ptr_t<X_INPUT_STATE> i
     return X_ERROR_BAD_ARGUMENTS;
   }
   auto* is = input_system();
-  return is->GetState(actual_user_index, input_state);
+  u32 result = is->GetState(actual_user_index, input_state);
+  // (Diagnóstico R33c: qué recibe el juego en su XINPUT_STATE. Cierra la
+  // pregunta de si los botones llegan al guest: si aquí sale buttons!=0
+  // cuando pulsa, el juego lo recibe y el título lo ignora; si sale 0
+  // siempre, el estado se pierde entre el driver y el guest.)
+  {
+    static int diag_calls = 0;
+    static int diag_nonzero = 0;
+    diag_calls++;
+    uint32_t buttons = 0;
+    uint32_t packet = 0;
+    if (input_state) {
+      buttons = (uint32_t)input_state->gamepad.buttons;
+      packet = (uint32_t)input_state->packet_number;
+    }
+    if (diag_calls <= 5 || (buttons != 0 && diag_nonzero < 20)) {
+      if (buttons != 0) {
+        diag_nonzero++;
+      }
+      REXLOG_INFO("XAM HID: GetState returned: user={}, result=0x{:X}, buttons=0x{:X}, packet={}",
+                  actual_user_index, result, buttons, packet);
+    }
+  }
+  return result;
 }
 
 // https://msdn.microsoft.com/en-us/library/windows/desktop/microsoft.directx_sdk.reference.xinputsetstate(v=vs.85).aspx
