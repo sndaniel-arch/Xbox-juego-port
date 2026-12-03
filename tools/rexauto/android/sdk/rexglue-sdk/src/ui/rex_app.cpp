@@ -557,7 +557,11 @@ void ReXApp::LaunchModule() {  app_context().CallInUIThreadDeferred([this]() {
         // one. The blocking path is kept for callers that need the
         // storage ready before the first draw (tools / tests), and as
         // the fallback when there are no creation threads at all.
-        graphics_system->InitializeShaderStorage(runtime_->cache_root(), title_id, false);
+        // R34-A DIAG: blocking warm-up (true) = R23 behavior. If the menu
+        // returns, the non-blocking warm-up latched a bad title state; if
+        // not, the warm-up is fully exonerated and the cause is the menu
+        // scene load itself.
+        graphics_system->InitializeShaderStorage(runtime_->cache_root(), title_id, true);
       }
     }
 
