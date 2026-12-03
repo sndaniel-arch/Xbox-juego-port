@@ -677,12 +677,13 @@ REX_EXPORT_STUB(__imp__XamGetTitleGlobalStorageValue);
 // loads r3 from a struct field before the call, so the "result" was
 // whatever that field held -- with arg 0 the game took the success
 // path even though the stub never wrote any token data. There is no
-// Live session in the emulator, so return the honest failure:
-// X_E_NOTFOUND (0x80070490) is negative, low16 0x0490 != 997
-// (X_ERROR_IO_PENDING), so the game takes its existing completion-
-// with-error path (state 4). Same precedent as XamGetLanguage etc.
-// in xam_locale.cpp.
-REX_EXPORT_STUB_RETURN(__imp__XamGetToken, X_E_NOTFOUND);
+// (Diagnóstico R33c, opción B — bisección R23→R32, candidato 2: el R30
+// cambió este stub a devolver X_E_NOTFOUND y el juego toma el camino de
+// error en su flujo Live/token, lo que podría impedir que el menú se cargue.
+// Vuelta temporal a bare stub (comportamiento R23: r3 queda con el argumento
+// del llamador, 0 → S_OK espurio). Si el menú aparece, el candidato 2 es la
+// causa y el arreglo real será devolver un valor que el juego maneje bien.)
+REX_EXPORT_STUB(__imp__XamGetToken);
 REX_EXPORT_STUB(__imp__XamGetUserBalance);
 REX_EXPORT_STUB(__imp__XamGetUserInMemoryWindowsLiveCreds);
 REX_EXPORT_STUB(__imp__XamGetUserNeedTFA);
@@ -1025,11 +1026,9 @@ REX_EXPORT_STUB(__imp__XampWebInstrumentationSetProfileCounts);
 // the game could free a stack address when the stale [r1+80] residue
 // is 0. There is no Live session and no title buffer in the
 // emulator, so return NULL (0): the game takes its existing
-// "no buffer" skip path. XampXAuthShutdown is left a bare stub: the
-// game reads [r1+80] from MEMORY (not r3) after it, so no return
-// value can make that branch deterministic; the observed phone
-// behaviour (title reached) shows the taken path is benign.
-REX_EXPORT_STUB_RETURN(__imp__XampXAuthGetTitleBuffer, 0);
+// (Diagnóstico R33c, opción B: vuelta temporal a bare stub, como en R23.
+// Ver el comentario de XamGetToken arriba.)
+REX_EXPORT_STUB(__imp__XampXAuthGetTitleBuffer);
 REX_EXPORT_STUB(__imp__XampXAuthIsLocalSocketAllowed);
 REX_EXPORT_STUB(__imp__XampXAuthShutdown);
 REX_EXPORT_STUB(__imp__XampXAuthStartup);
