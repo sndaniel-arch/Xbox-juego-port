@@ -277,7 +277,9 @@ X_RESULT SDLInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
     }
   }
 
-  // (Diagnóstico R35-A: ¿qué escena está activa, una vez por segundo?
+  // (Diagnóstico R36: ¿qué escena está activa, una vez por segundo?
+  // R36 añade ipk= (todos los reads del .ipk, sin filtrar por rango) y el
+  // último offset leído; la R35 solo contaba reads dentro de los 6 rangos.
   // La escena activa es la última .isc leída (ver scene_diag.h); si el menú
   // nunca se lee, menu=never para siempre. A/START cuentan los flancos de
   // subida vistos en XamInputGetState (xam_input.cpp). Reloj de pared, no
@@ -296,14 +298,23 @@ X_RESULT SDLInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
       const uint32_t deps =
           (s.read_count[3].load(std::memory_order_relaxed) > 0 ? 1 : 0) +
           (s.read_count[4].load(std::memory_order_relaxed) > 0 ? 1 : 0);
+      const uint32_t ipk_total = s.ipk_reads_total.load(std::memory_order_relaxed);
+      const uint32_t ipk_untracked = s.ipk_reads_untracked.load(std::memory_order_relaxed);
+      const uint64_t ipk_off = s.last_ipk_off.load(std::memory_order_relaxed);
+      const uint32_t ipk_len = s.last_ipk_len.load(std::memory_order_relaxed);
       REXLOG_INFO(
-          "R35 SCENE: last={} {}s ago; menu={}; deps={}/2; A={} START={}",
+          "R36 SCENE: last={} {}s ago; menu={}; deps={}/2; A={} START={}; ipk={} "
+          "({} untracked) last_off={} last_len={}",
           last >= 0 ? rex::diagnostics::kSceneRanges[last].tag : "none",
           last_ms != 0 ? (now_ms - last_ms) / 1000 : 99,
           menu_ms != 0 ? "read" : "never",
           deps,
           s.a_edges.load(std::memory_order_relaxed),
-          s.start_edges.load(std::memory_order_relaxed));
+          s.start_edges.load(std::memory_order_relaxed),
+          ipk_total,
+          ipk_untracked,
+          ipk_off,
+          ipk_len);
     }
   }
   return X_ERROR_SUCCESS;
