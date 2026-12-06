@@ -11,10 +11,20 @@
 // The game has no reachable "current scene name" variable (vtable-driven
 // update, data-driven hashed .isc names), so the scene is tracked by the
 // bytes the guest actually reads from bundle_x360.ipk (see §1.3).
+//
+// (Diagnóstico R36, caza v1.4.6 ronda 36: el medidor R35-A registró CERO
+// lecturas aunque el bosque se ve. La R35 filtraba por nombre exacto
+// ("bundle_x360.ipk", sensible a mayúsculas: el nombre STFS son los bytes
+// crudos del contenedor, sin normalizar) y por los 6 rangos (los reads
+// fuera de rango se descartaban en silencio). La R36 registra TODOS los
+// reads del .ipk, sin filtrar por rango, con el nombre real que ve el
+// runtime, y el primer read de cada otro archivo, para que el próximo
+// test muestre por dónde entran de verdad los bytes de las escenas.)
 
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <string>
 
 namespace rex::diagnostics {
 
@@ -49,6 +59,14 @@ struct SceneDiagState {
   std::atomic<uint64_t> first_menu_read_ms{0};  // first mainmenu read, 0 = never
   std::atomic<uint32_t> a_edges{0};      // Confirm (A) rising edges seen
   std::atomic<uint32_t> start_edges{0};  // START rising edges seen
+  // (R36.) Todos los reads del .ipk, sin filtrar por rango.
+  std::atomic<uint32_t> ipk_reads_total{0};     // reads del .ipk (cualquier rango)
+  std::atomic<uint32_t> ipk_reads_untracked{0}; // reads del .ipk fuera de los 6 rangos
+  std::atomic<uint64_t> last_ipk_off{0};        // offset del último read del .ipk
+  std::atomic<uint32_t> last_ipk_len{0};        // bytes pedidos en ese read
+  std::atomic<uint64_t> last_ipk_ms{0};         // cuándo (steady_clock ms)
+  std::atomic<uint32_t> other_files_seen{0};    // nº de otros archivos con >=1 read
+  std::atomic<uint32_t> other_reads_total{0};   // reads de archivos que no son .ipk
 };
 
 inline SceneDiagState& SceneDiag() {
@@ -86,6 +104,83 @@ inline void NoteSceneRead(int index) {
       s.first_menu_read_ms.load(std::memory_order_relaxed) == 0) {
     s.first_menu_read_ms.store(now, std::memory_order_relaxed);
   }
+}
+
+// (R36.) Comparación de nombres sin distinguir mayúsculas/minúsculas
+// (ASCII). El nombre viene de Entry::name_ (bytes crudos del contenedor
+// STFS o del host, sin normalizar la caja); la R35 comparaba con ==
+// exacto y un "BUNDLE_X360.IPK" habría descartado todos los reads en
+// silencio. Sin locale, sin alocaciones.
+inline bool AsciiFoldEqual(char a, char b) {
+  if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+  if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+  return a == b;
+}
+
+// True cuando `name` termina en ".ipk", sin distinguir la caja.
+inline bool IsIpkFile(const std::string& name) {
+  if (name.size() < 4) return false;
+  const char* tail = name.data() + name.size() - 4;
+  return AsciiFoldEqual(tail[0], '.') && AsciiFoldEqual(tail[1], 'i') &&
+         AsciiFoldEqual(tail[2], 'p') && AsciiFoldEqual(tail[3], 'k');
+}
+
+// True cuando `name` es "bundle_x360.ipk", sin distinguir la caja.
+inline bool IsBundleIpk(const std::string& name) {
+  static const char kBundle[] = "bundle_x360.ipk";
+  if (name.size() != sizeof(kBundle) - 1) return false;
+  for (std::size_t i = 0; i < sizeof(kBundle) - 1; ++i) {
+    if (!AsciiFoldEqual(name[i], kBundle[i])) return false;
+  }
+  return true;
+}
+
+// Record a read on any .ipk handle, sin filtrar por rango. El test de
+// rangos solo clasifica después (range >= 0 -> NoteSceneRead, como antes).
+inline void NoteIpkRead(uint64_t off, uint32_t len, int range) {
+  auto& s = SceneDiag();
+  s.ipk_reads_total.fetch_add(1, std::memory_order_relaxed);
+  if (range < 0) s.ipk_reads_untracked.fetch_add(1, std::memory_order_relaxed);
+  s.last_ipk_off.store(off, std::memory_order_relaxed);
+  s.last_ipk_len.store(len, std::memory_order_relaxed);
+  s.last_ipk_ms.store(SceneDiagNowMs(), std::memory_order_relaxed);
+}
+
+// Tabla de huellas de nombres ya vistos (solo primer read por archivo).
+// 64 huecos, FNV-1a 64 bits, sonda lineal, sin bloqueos: el hook corre en
+// cada read del guest y el camino rápido es una carga atómica. Un choque
+// de hash entre dos nombres distintos escondería el segundo (documentado);
+// la tabla llena deja de registrar nombres nuevos pero sigue contando.
+inline std::atomic<uint64_t> g_other_file_hashes[64]{};
+
+inline uint64_t OtherFileHash(const std::string& name) {
+  uint64_t h = 14695981039346656037ULL;
+  for (char c : name) {
+    h ^= static_cast<uint64_t>(static_cast<unsigned char>(c));
+    h *= 1099511628211ULL;
+  }
+  return h == 0 ? 1 : h;
+}
+
+// True la primera vez que este nombre de archivo se ve con bytes_read > 0.
+// El que llama registra la línea de log; aquí solo se cuenta y se marca.
+inline bool NoteOtherFileRead(const std::string& name) {
+  auto& s = SceneDiag();
+  s.other_reads_total.fetch_add(1, std::memory_order_relaxed);
+  const uint64_t h = OtherFileHash(name);
+  for (std::size_t probe = 0; probe < 64; ++probe) {
+    const std::size_t slot = (h + probe) & 63;
+    uint64_t cur = g_other_file_hashes[slot].load(std::memory_order_relaxed);
+    if (cur == h) return false;  // ya visto
+    if (cur == 0 &&
+        g_other_file_hashes[slot].compare_exchange_strong(
+            cur, h, std::memory_order_relaxed, std::memory_order_relaxed)) {
+      s.other_files_seen.fetch_add(1, std::memory_order_relaxed);
+      return true;
+    }
+    // Otro hilo reclamó el hueco entre la carga y el CAS: reintentar.
+  }
+  return false;  // tabla llena: contado, pero sin línea de log
 }
 
 }  // namespace rex::diagnostics
