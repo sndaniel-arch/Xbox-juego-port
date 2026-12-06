@@ -21,6 +21,7 @@
 #include <rex/input/flags.h>
 #include <rex/input/sdl/sdl_input_driver.h>
 #include <rex/logging.h>
+#include <rex/diagnostics/scene_diag.h>
 #include <rex/ui/virtual_key.h>
 
 REXCVAR_DEFINE_STRING(hid_mappings_file, "gamecontrollerdb.txt", "Input",
@@ -273,6 +274,36 @@ X_RESULT SDLInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
       REXLOG_INFO("SDL HID: GetDeviceState heartbeat: calls={}, buttons=0x{:X}, packet={}",
                   diag_heartbeat, (uint32_t)out_state->gamepad.buttons,
                   (uint32_t)controller->state.packet_number);
+    }
+  }
+
+  // (Diagnóstico R35-A: ¿qué escena está activa, una vez por segundo?
+  // La escena activa es la última .isc leída (ver scene_diag.h); si el menú
+  // nunca se lee, menu=never para siempre. A/START cuentan los flancos de
+  // subida vistos en XamInputGetState (xam_input.cpp). Reloj de pared, no
+  // contador de llamadas: a ~5 fps del guest el latido cada 100 llamadas
+  // no es 1 Hz.)
+  {
+    static auto last_scene_log = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last_scene_log >= std::chrono::seconds(1)) {
+      last_scene_log = now;
+      const auto& s = rex::diagnostics::SceneDiag();
+      const int last = s.last_range.load(std::memory_order_relaxed);
+      const uint64_t last_ms = s.last_read_ms.load(std::memory_order_relaxed);
+      const uint64_t now_ms = rex::diagnostics::SceneDiagNowMs();
+      const uint64_t menu_ms = s.first_menu_read_ms.load(std::memory_order_relaxed);
+      const uint32_t deps =
+          (s.read_count[3].load(std::memory_order_relaxed) > 0 ? 1 : 0) +
+          (s.read_count[4].load(std::memory_order_relaxed) > 0 ? 1 : 0);
+      REXLOG_INFO(
+          "R35 SCENE: last={} {}s ago; menu={}; deps={}/2; A={} START={}",
+          last >= 0 ? rex::diagnostics::kSceneRanges[last].tag : "none",
+          last_ms != 0 ? (now_ms - last_ms) / 1000 : 99,
+          menu_ms != 0 ? "read" : "never",
+          deps,
+          s.a_edges.load(std::memory_order_relaxed),
+          s.start_edges.load(std::memory_order_relaxed));
     }
   }
   return X_ERROR_SUCCESS;
