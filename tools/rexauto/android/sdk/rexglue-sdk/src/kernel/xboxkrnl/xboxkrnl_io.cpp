@@ -17,6 +17,7 @@
 #include <rex/filesystem/devices/xbmovie_file.h>
 #include <rex/kernel/xboxkrnl/private.h>
 #include <rex/logging.h>
+#include <rex/diagnostics/scene_diag.h>
 #include <rex/memory.h>
 #include <rex/hook.h>
 #include <rex/thread.h>
@@ -246,6 +247,18 @@ u32 NtCreateFile_entry(mapped_u32 handle_out, u32 desired_access,
   // Compute path, possibly attrs relative.
   auto target_path = util::TranslateAnsiPath(REX_KERNEL_MEMORY(), object_name);
 
+  // (Diagnóstico R35-A: auto-chequeo del hook de escenas. Si el nombre del
+  // archivo no es el que el hook espera, ningún "R35 SCENE READ" aparecerá
+  // jamás; esta línea muestra la ruta VFS real con la que el juego abre el
+  // .ipk, una sola vez.)
+  {
+    static bool logged_ipk_open = false;
+    if (!logged_ipk_open && target_path.ends_with("bundle_x360.ipk")) {
+      logged_ipk_open = true;
+      REXLOG_INFO("R35 SCENE: opened bundle_x360.ipk path='{}'", target_path);
+    }
+  }
+
   // (Audit C, ronda 2; restricted by audit D, ronda 3, D-X-C-1.) Xbox 360
   // device paths use the NT `\??\` (DosDevices) prefix -- the game opens
   // `\??\xbmovie:` for video playback. TranslateAnsiPath only trims, so
@@ -421,12 +434,35 @@ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, mapped_void apc_routine_
     if (true || file->is_synchronous()) {
       // Synchronous.
       uint32_t bytes_read = 0;
+      // (Diagnóstico R35-A.) File position BEFORE the read: when the guest
+      // passes no offset (byte_offset_ptr == NULL) the read starts here,
+      // and the position advances during Read, so it must be read now.
+      const uint64_t pos_before_read = file ? file->position() : 0;
       result = file->Read(buffer.guest_address(), buffer_length,
                           byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : -1,
                           &bytes_read, apc_context.guest_address());
       if (io_status_block) {
         io_status_block->status = result;
         io_status_block->information = bytes_read;
+      }
+
+      // (Diagnóstico R35-A: ¿qué escena lee el juego? La única forma de
+      // saber qué .isc está activo es ver qué bytes lee el guest de
+      // bundle_x360.ipk. Solo los reads de ese archivo llegan al test de
+      // rangos; el resto del juego paga una comparación de ~15 caracteres
+      // por read y nada más. Solo se registra un read que entrega bytes:
+      // un read con bytes_read == 0 no cargó ninguna escena.)
+      if (file && bytes_read > 0 && file->name() == "bundle_x360.ipk") {
+        const uint64_t eff_off =
+            byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : pos_before_read;
+        const int range =
+            rex::diagnostics::FindSceneRange(eff_off, bytes_read);
+        if (range >= 0) {
+          rex::diagnostics::NoteSceneRead(range);
+          REXLOG_INFO("R35 SCENE READ: {} off={} len={} read={}",
+                      rex::diagnostics::kSceneRanges[range].tag, eff_off,
+                      static_cast<uint32_t>(buffer_length), bytes_read);
+        }
       }
 
       // Queue the APC callback. It must be delivered via the APC mechanism even
@@ -568,12 +604,35 @@ u32 NtReadFileScatter_entry(u32 file_handle, u32 event_handle, mapped_void apc_r
     if (true || file->is_synchronous()) {
       // Synchronous.
       uint32_t bytes_read = 0;
+      // (Diagnóstico R35-A.) File position BEFORE the read: when the guest
+      // passes no offset (byte_offset_ptr == NULL) the read starts here,
+      // and the position advances during ReadScatter, so it must be read now.
+      const uint64_t pos_before_read = file ? file->position() : 0;
       result = file->ReadScatter(segment_array.guest_address(), length,
                                  byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : -1,
                                  &bytes_read, apc_context.guest_address());
       if (io_status_block) {
         io_status_block->status = result;
         io_status_block->information = bytes_read;
+      }
+
+      // (Diagnóstico R35-A: ¿qué escena lee el juego? La única forma de
+      // saber qué .isc está activo es ver qué bytes lee el guest de
+      // bundle_x360.ipk. Solo los reads de ese archivo llegan al test de
+      // rangos; el resto del juego paga una comparación de ~15 caracteres
+      // por read y nada más. Solo se registra un read que entrega bytes:
+      // un read con bytes_read == 0 no cargó ninguna escena.)
+      if (file && bytes_read > 0 && file->name() == "bundle_x360.ipk") {
+        const uint64_t eff_off =
+            byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : pos_before_read;
+        const int range =
+            rex::diagnostics::FindSceneRange(eff_off, bytes_read);
+        if (range >= 0) {
+          rex::diagnostics::NoteSceneRead(range);
+          REXLOG_INFO("R35 SCENE READ: {} off={} len={} read={}",
+                      rex::diagnostics::kSceneRanges[range].tag, eff_off,
+                      static_cast<uint32_t>(length), bytes_read);
+        }
       }
 
       // Queue the APC callback. It must be delivered via the APC mechanism even
