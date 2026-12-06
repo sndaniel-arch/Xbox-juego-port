@@ -13,6 +13,7 @@
 #include <rex/input/input_system.h>
 #include <rex/kernel/xam/private.h>
 #include <rex/logging.h>
+#include <rex/diagnostics/scene_diag.h>
 #include <rex/hook.h>
 #include <rex/types.h>
 #include <rex/runtime.h>
@@ -227,6 +228,31 @@ u32 XamInputGetState_entry(u32 user_index, u32 flags, ppc_ptr_t<X_INPUT_STATE> i
       }
       REXLOG_INFO("XAM HID: GetState returned: user={}, result=0x{:X}, buttons=0x{:X}, packet={}",
                   actual_user_index, result, buttons, packet);
+    }
+
+    // (Diagnóstico R35-A: ¿llega la pulsación a la capa de acciones en la
+    // pantalla del bosque? Flanco de subida de A / START en lo que el
+    // runtime entrega al guest. Es un proxy válido del estado 3 del juego:
+    // el poller copia este GetState en la matriz de 32 estados cada frame
+    // (sub_82B536C0 -> sub_82B53628 -> sub_82B53B48) y el bucle de
+    // transición deriva el estado 3 de los valores crudos
+    // (sub_82B51C58, .49.cpp:32317-32362). Un botón mantenido genera UN
+    // solo flanco; un botón atascado en 1, uno al arrancar.)
+    {
+      static uint32_t prev_buttons[4] = {0, 0, 0, 0};
+      const uint32_t slot = actual_user_index & 3;
+      const uint32_t rising = buttons & ~prev_buttons[slot];
+      prev_buttons[slot] = buttons;
+      if (rising & static_cast<uint32_t>(X_INPUT_GAMEPAD_A)) {
+        rex::diagnostics::SceneDiag().a_edges.fetch_add(1, std::memory_order_relaxed);
+        REXLOG_INFO("XAM HID: Confirm edge: A down (buttons=0x{:X}, packet={})",
+                    buttons, packet);
+      }
+      if (rising & static_cast<uint32_t>(X_INPUT_GAMEPAD_START)) {
+        rex::diagnostics::SceneDiag().start_edges.fetch_add(1, std::memory_order_relaxed);
+        REXLOG_INFO("XAM HID: Confirm edge: START down (buttons=0x{:X}, packet={})",
+                    buttons, packet);
+      }
     }
   }
   return result;
