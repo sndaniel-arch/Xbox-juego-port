@@ -277,6 +277,12 @@ public final class PadSettingsDialog {
         logsBtn.setOnClickListener(v -> LogsDialog.show(activity));
         hidden.addView(logsBtn, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        final Button shareLogBtn = new Button(activity);
+        shareLogBtn.setText(R.string.log_share_zip);
+        shareLogBtn.setOnClickListener(v -> LogsDialog.shareLogZip(activity));
+        hidden.addView(shareLogBtn, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         root.addView(hidden);
 
         final LinearLayout hidden2 = new LinearLayout(activity);
