@@ -2,8 +2,12 @@ package com.rexauto.port;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Context;
 import android.content.Intent;
 import android.graphics.Typeface;
+import android.net.Uri;
+import android.os.Handler;
+import android.os.Looper;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -279,6 +283,102 @@ public final class LogsDialog {
         i.putExtra(Intent.EXTRA_SUBJECT, subject);
         i.putExtra(Intent.EXTRA_TEXT, text);
         try { activity.startActivity(Intent.createChooser(i, subject)); } catch (Exception e) { copyText(activity, text); }
+    }
+
+    /**
+     * R35-B ("Compartir log"): comprime el registro COMPLETO del runtime
+     * (childoflight.log, sin el tope de 200.000 caracteres del visor) en
+     * <cacheDir>/childoflight-log.zip y lo comparte como adjunto
+     * (ACTION_SEND, application/zip) por el provider propio
+     * LogZipProvider. La compresión corre en un hilo worker (mismo idioma
+     * que GraphicsDialog.onDriverPicked: WeakReference + contexto de
+     * aplicación + callback en el looper principal con guard R8-F2), con
+     * diálogo de progreso no cancelable mientras tanto. El invitado está
+     * pausado mientras el menú está abierto (pérdida de foco), así que el
+     * log no crece durante la lectura; si algo falla, el ZIP parcial se
+     * borra y se avisa con Toast, nunca se comparte un ZIP corrupto.
+     * Sin registro (fichero ausente o vacío): Toast y nada más.
+     */
+    public static void shareLogZip(Activity activity) {
+        if (activity.isFinishing() || activity.isDestroyed()) return;
+        File log = gameLog(activity);
+        if (log == null || !log.isFile() || log.length() == 0) {
+            Toast.makeText(activity, R.string.log_zip_missing, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final WeakReference<Activity> selfRef = new WeakReference<>(activity);
+        final Context appCtx = activity.getApplicationContext();
+        final AlertDialog progress = new AlertDialog.Builder(activity)
+                .setMessage(R.string.log_zip_preparing)
+                .setCancelable(false)
+                .create();
+        progress.show();
+        new Thread(() -> {
+            File zip = LogZipProvider.zipFile(appCtx);
+            String error = null;
+            try {
+                writeLogZip(log, zip);
+            } catch (Exception e) {
+                error = e.toString();
+                //noinspection ResultOfMethodCallIgnored
+                zip.delete();
+            }
+            final String failure = error;
+            new Handler(Looper.getMainLooper()).post(() -> {
+                Activity a = selfRef.get();
+                // (Ronda 8, auditor F - R8-F2.) Si la activity murió a mitad
+                // de la compresión no hay diálogo que cerrar ni Toast que
+                // mostrar; el ZIP quedó creado igual.
+                if (a == null || a.isFinishing() || a.isDestroyed()) return;
+                progress.dismiss();
+                if (failure != null) {
+                    Toast.makeText(a, a.getString(R.string.log_zip_failed, failure),
+                            Toast.LENGTH_LONG).show();
+                    return;
+                }
+                shareZip(a);
+            });
+        }, "share-log-zip").start();
+    }
+
+    /** Comprime el fichero de registro tal cual en el ZIP (una sola entrada,
+     * con su nombre original). Streaming, sin cargar el log en memoria. */
+    private static void writeLogZip(File log, File zip) throws java.io.IOException {
+        if (zip.exists() && !zip.delete()) {
+            throw new java.io.IOException("no se pudo reemplazar el ZIP anterior");
+        }
+        try (java.io.FileInputStream in = new java.io.FileInputStream(log);
+             java.io.FileOutputStream out = new java.io.FileOutputStream(zip);
+             java.util.zip.ZipOutputStream zos = new java.util.zip.ZipOutputStream(out)) {
+            java.util.zip.ZipEntry entry = new java.util.zip.ZipEntry(log.getName());
+            entry.setTime(log.lastModified());
+            zos.putNextEntry(entry);
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) zos.write(buf, 0, n);
+            zos.closeEntry();
+        }
+    }
+
+    /** Abre el chooser del sistema con el ZIP como adjunto. */
+    private static void shareZip(Activity activity) {
+        Uri uri = LogZipProvider.zipUri(activity);
+        Intent i = new Intent(Intent.ACTION_SEND);
+        i.setType("application/zip");
+        i.putExtra(Intent.EXTRA_STREAM, uri);
+        i.putExtra(Intent.EXTRA_SUBJECT, BuildConfig.PROJECT + " log");
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        // Cinturón y tirantes: algunos destinos (Gmail) solo conceden el
+        // permiso de lectura por la vía del ClipData.
+        i.setClipData(android.content.ClipData.newUri(
+                activity.getContentResolver(),
+                LogZipProvider.zipFile(activity).getName(), uri));
+        try {
+            activity.startActivity(Intent.createChooser(i,
+                    activity.getString(R.string.log_share_zip)));
+        } catch (Exception e) {
+            Toast.makeText(activity, e.toString(), Toast.LENGTH_LONG).show();
+        }
     }
 
     private static void copyText(Activity activity, String text) {
