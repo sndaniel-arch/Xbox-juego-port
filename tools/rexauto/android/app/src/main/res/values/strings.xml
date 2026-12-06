@@ -33,6 +33,10 @@
     <string name="err_no_xex_in_stfs">%1$s es un paquete de Xbox 360 pero no contiene default.xex (¿una partida guardada, un DLC o una actualización?).</string>
     <string name="err_god_needs_folder">%1$s es una imagen Games on Demand de varias partes. Usa <b>Elegir carpeta</b> y elige la carpeta que contiene este archivo y su carpeta «%1$s.data».</string>
     <string name="log_empty">(aún no hay registro)</string>
+    <string name="log_share_zip">Compartir ZIP</string>
+    <string name="log_zip_preparing">Preparando el registro…</string>
+    <string name="log_zip_missing">Aún no hay registro para compartir</string>
+    <string name="log_zip_failed">No se pudo crear el ZIP del registro (%1$s)</string>
 
     <string name="gfx_scale">Resolución interna</string>
     <string name="gfx_effect">Filtro de salida</string>
