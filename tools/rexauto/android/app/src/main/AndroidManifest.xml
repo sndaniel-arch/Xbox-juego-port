@@ -73,6 +73,20 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- (R35-B, "Compartir log".) Sirve <cacheDir>/childoflight-log.zip
+             a los destinos de ACTION_SEND (WhatsApp, Gmail, Drive...).
+             Provider propio, solo framework: este proyecto no tiene
+             androidx.core en sus repos offline (ver diseño R35-B §2.2), así
+             que no es androidx FileProvider. exported=false explícito
+             (obligatorio con targetSdk 35); la URI solo llega a la app que
+             el usuario elige en el chooser, con permiso de lectura
+             concedido por el Intent. -->
+        <provider
+            android:name="com.rexauto.port.LogZipProvider"
+            android:authorities="${applicationId}.logprovider"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 
 </manifest>
