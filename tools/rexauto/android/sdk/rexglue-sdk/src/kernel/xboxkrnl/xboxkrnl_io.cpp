@@ -385,6 +385,17 @@ u32 NtCreateFile_entry(mapped_u32 handle_out, u32 desired_access,
   } else {
     REXKRNL_IMPORT_RESULT("NtCreateFile", "{:#x} handle={:#x}", result, handle);
   }
+
+  // (Diagnóstico R36: registrar TODAS las aperturas del .ipk, no solo la
+  // primera. La R35 solo registraba la primera (static bool): si el juego
+  // abre el .ipk dos veces — sonda + lectura real — o bajo otra ruta, la
+  // segunda apertura era invisible y el handle del read no se podía
+  // correlacionar con el path. Comparación sin distinguir mayúsculas: el
+  // nombre STFS son bytes crudos del contenedor.)
+  if (rex::diagnostics::IsIpkFile(target_path)) {
+    REXLOG_INFO("R36 IPK OPEN: path='{}' handle={:#x} result={:#x}", target_path, handle,
+                result);
+  }
   return result;
 }
 
@@ -446,21 +457,34 @@ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, mapped_void apc_routine_
         io_status_block->information = bytes_read;
       }
 
-      // (Diagnóstico R35-A: ¿qué escena lee el juego? La única forma de
-      // saber qué .isc está activo es ver qué bytes lee el guest de
-      // bundle_x360.ipk. Solo los reads de ese archivo llegan al test de
-      // rangos; el resto del juego paga una comparación de ~15 caracteres
-      // por read y nada más. Solo se registra un read que entrega bytes:
-      // un read con bytes_read == 0 no cargó ninguna escena.)
-      if (file && bytes_read > 0 && file->name() == "bundle_x360.ipk") {
+      // (Diagnóstico R36: registrar TODOS los reads del .ipk, sin filtrar
+      // por rango. La R35 solo registraba los reads que caían en los 6
+      // rangos y con el nombre en minúsculas exactas: el bosque se ve,
+      // así que los bytes de startscene SÍ están en memoria del guest, y
+      // el medidor vio cero — o el guest lee fuera de los 6 rangos, o el
+      // nombre que ve el runtime no es "bundle_x360.ipk" exacto (el
+      // nombre STFS son los bytes crudos del contenedor, sin normalizar
+      // la caja), o los bytes entran por otro archivo. Esta versión
+      // registra cada read del .ipk con su offset real y el nombre tal
+      // cual lo ve el runtime, clasifica el rango después, y anota el
+      // primer read de cada otro archivo para cazar el tercer caso.)
+      if (file && bytes_read > 0) {
         const uint64_t eff_off =
             byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : pos_before_read;
-        const int range =
-            rex::diagnostics::FindSceneRange(eff_off, bytes_read);
-        if (range >= 0) {
-          rex::diagnostics::NoteSceneRead(range);
-          REXLOG_INFO("R35 SCENE READ: {} off={} len={} read={}",
-                      rex::diagnostics::kSceneRanges[range].tag, eff_off,
+        const std::string& fname = file->name();
+        if (rex::diagnostics::IsIpkFile(fname)) {
+          const int range =
+              rex::diagnostics::FindSceneRange(eff_off, bytes_read);
+          if (range >= 0) {
+            rex::diagnostics::NoteSceneRead(range);
+          }
+          rex::diagnostics::NoteIpkRead(
+              eff_off, static_cast<uint32_t>(buffer_length), range);
+          REXLOG_INFO("R36 IPK READ: {} off={} len={} read={} range={}",
+                      fname, eff_off, static_cast<uint32_t>(buffer_length), bytes_read,
+                      range >= 0 ? rex::diagnostics::kSceneRanges[range].tag : "untracked");
+        } else if (rex::diagnostics::NoteOtherFileRead(fname)) {
+          REXLOG_INFO("R36 OTHER READ: {} off={} len={} read={}", fname, eff_off,
                       static_cast<uint32_t>(buffer_length), bytes_read);
         }
       }
@@ -616,21 +640,34 @@ u32 NtReadFileScatter_entry(u32 file_handle, u32 event_handle, mapped_void apc_r
         io_status_block->information = bytes_read;
       }
 
-      // (Diagnóstico R35-A: ¿qué escena lee el juego? La única forma de
-      // saber qué .isc está activo es ver qué bytes lee el guest de
-      // bundle_x360.ipk. Solo los reads de ese archivo llegan al test de
-      // rangos; el resto del juego paga una comparación de ~15 caracteres
-      // por read y nada más. Solo se registra un read que entrega bytes:
-      // un read con bytes_read == 0 no cargó ninguna escena.)
-      if (file && bytes_read > 0 && file->name() == "bundle_x360.ipk") {
+      // (Diagnóstico R36: registrar TODOS los reads del .ipk, sin filtrar
+      // por rango. La R35 solo registraba los reads que caían en los 6
+      // rangos y con el nombre en minúsculas exactas: el bosque se ve,
+      // así que los bytes de startscene SÍ están en memoria del guest, y
+      // el medidor vio cero — o el guest lee fuera de los 6 rangos, o el
+      // nombre que ve el runtime no es "bundle_x360.ipk" exacto (el
+      // nombre STFS son los bytes crudos del contenedor, sin normalizar
+      // la caja), o los bytes entran por otro archivo. Esta versión
+      // registra cada read del .ipk con su offset real y el nombre tal
+      // cual lo ve el runtime, clasifica el rango después, y anota el
+      // primer read de cada otro archivo para cazar el tercer caso.)
+      if (file && bytes_read > 0) {
         const uint64_t eff_off =
             byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : pos_before_read;
-        const int range =
-            rex::diagnostics::FindSceneRange(eff_off, bytes_read);
-        if (range >= 0) {
-          rex::diagnostics::NoteSceneRead(range);
-          REXLOG_INFO("R35 SCENE READ: {} off={} len={} read={}",
-                      rex::diagnostics::kSceneRanges[range].tag, eff_off,
+        const std::string& fname = file->name();
+        if (rex::diagnostics::IsIpkFile(fname)) {
+          const int range =
+              rex::diagnostics::FindSceneRange(eff_off, bytes_read);
+          if (range >= 0) {
+            rex::diagnostics::NoteSceneRead(range);
+          }
+          rex::diagnostics::NoteIpkRead(
+              eff_off, static_cast<uint32_t>(length), range);
+          REXLOG_INFO("R36 IPK READ: {} off={} len={} read={} range={}",
+                      fname, eff_off, static_cast<uint32_t>(length), bytes_read,
+                      range >= 0 ? rex::diagnostics::kSceneRanges[range].tag : "untracked");
+        } else if (rex::diagnostics::NoteOtherFileRead(fname)) {
+          REXLOG_INFO("R36 OTHER READ: {} off={} len={} read={}", fname, eff_off,
                       static_cast<uint32_t>(length), bytes_read);
         }
       }
