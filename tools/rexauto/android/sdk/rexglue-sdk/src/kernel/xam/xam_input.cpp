@@ -243,12 +243,12 @@ u32 XamInputGetState_entry(u32 user_index, u32 flags, ppc_ptr_t<X_INPUT_STATE> i
       const uint32_t slot = actual_user_index & 3;
       const uint32_t rising = buttons & ~prev_buttons[slot];
       prev_buttons[slot] = buttons;
-      if (rising & static_cast<uint32_t>(X_INPUT_GAMEPAD_A)) {
+      if (rising & static_cast<uint32_t>(rex::input::X_INPUT_GAMEPAD_A)) {
         rex::diagnostics::SceneDiag().a_edges.fetch_add(1, std::memory_order_relaxed);
         REXLOG_INFO("XAM HID: Confirm edge: A down (buttons=0x{:X}, packet={})",
                     buttons, packet);
       }
-      if (rising & static_cast<uint32_t>(X_INPUT_GAMEPAD_START)) {
+      if (rising & static_cast<uint32_t>(rex::input::X_INPUT_GAMEPAD_START)) {
         rex::diagnostics::SceneDiag().start_edges.fetch_add(1, std::memory_order_relaxed);
         REXLOG_INFO("XAM HID: Confirm edge: START down (buttons=0x{:X}, packet={})",
                     buttons, packet);
