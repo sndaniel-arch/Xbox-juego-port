@@ -407,6 +407,26 @@ u32 NtOpenFile_entry(mapped_u32 handle_out, u32 desired_access,
                             open_options);
 }
 
+// (Diagnóstico R37, caza del disparador.) Dirección de retorno guest de la
+// lectura: en el momento del hook, PPCContext::lr guarda la dirección a la
+// que el guest volverá tras la llamada al import, es decir el call site
+// dentro de la función guest que emitió el read (el recompilador modela lr
+// explícitamente: p. ej. `.144.cpp:25450` pone `ctx.lr = 0x8294700C` antes
+// del `bl 0x82949590`). ThreadState::Get() es null fuera de un hilo guest:
+// entonces 0. Un solo log de boot con este campo identifica al emisor de
+// las lecturas masivas, que el análisis estático no localizó (R36-TRIGGER
+// §5.2). Criterio de validez en el log: lr dentro del rango de la imagen
+// guest (0x82000000-0x82D00000) y distinto entre lecturas; si todos los lr
+// son iguales o caen fuera, el campo no distingue call sites y hará falta
+// la variante por pila (lr guardado en [r1]).
+static uint64_t GuestReadReturnAddress() {
+  const auto* thread_state = rex::runtime::ThreadState::Get();
+  if (!thread_state || !thread_state->context()) {
+    return 0;
+  }
+  return static_cast<uint64_t>(thread_state->context()->lr);
+}
+
 u32 NtReadFile_entry(u32 file_handle, u32 event_handle, mapped_void apc_routine_ptr,
                      mapped_void apc_context, ppc_ptr_t<X_IO_STATUS_BLOCK> io_status_block,
                      mapped_void buffer, u32 buffer_length, mapped_u64 byte_offset_ptr) {
@@ -449,6 +469,9 @@ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, mapped_void apc_routine_
       // passes no offset (byte_offset_ptr == NULL) the read starts here,
       // and the position advances during Read, so it must be read now.
       const uint64_t pos_before_read = file ? file->position() : 0;
+      // (R37.) Capturar ANTES del read: el host no toca el contexto guest,
+      // pero así el valor no depende de nada que pase durante el I/O.
+      const uint64_t guest_lr = GuestReadReturnAddress();
       result = file->Read(buffer.guest_address(), buffer_length,
                           byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : -1,
                           &bytes_read, apc_context.guest_address());
@@ -480,12 +503,13 @@ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, mapped_void apc_routine_
           }
           rex::diagnostics::NoteIpkRead(
               eff_off, static_cast<uint32_t>(buffer_length), range);
-          REXLOG_INFO("R36 IPK READ: {} off={} len={} read={} range={}",
+          REXLOG_INFO("R36 IPK READ: {} off={} len={} read={} range={} lr={:#x}",
                       fname, eff_off, static_cast<uint32_t>(buffer_length), bytes_read,
-                      range >= 0 ? rex::diagnostics::kSceneRanges[range].tag : "untracked");
+                      range >= 0 ? rex::diagnostics::kSceneRanges[range].tag : "untracked",
+                      guest_lr);
         } else if (rex::diagnostics::NoteOtherFileRead(fname)) {
-          REXLOG_INFO("R36 OTHER READ: {} off={} len={} read={}", fname, eff_off,
-                      static_cast<uint32_t>(buffer_length), bytes_read);
+          REXLOG_INFO("R36 OTHER READ: {} off={} len={} read={} lr={:#x}", fname, eff_off,
+                      static_cast<uint32_t>(buffer_length), bytes_read, guest_lr);
         }
       }
 
@@ -632,6 +656,8 @@ u32 NtReadFileScatter_entry(u32 file_handle, u32 event_handle, mapped_void apc_r
       // passes no offset (byte_offset_ptr == NULL) the read starts here,
       // and the position advances during ReadScatter, so it must be read now.
       const uint64_t pos_before_read = file ? file->position() : 0;
+      // (R37.) Igual que en NtReadFile: capturar antes del read.
+      const uint64_t guest_lr = GuestReadReturnAddress();
       result = file->ReadScatter(segment_array.guest_address(), length,
                                  byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : -1,
                                  &bytes_read, apc_context.guest_address());
@@ -663,12 +689,13 @@ u32 NtReadFileScatter_entry(u32 file_handle, u32 event_handle, mapped_void apc_r
           }
           rex::diagnostics::NoteIpkRead(
               eff_off, static_cast<uint32_t>(length), range);
-          REXLOG_INFO("R36 IPK READ: {} off={} len={} read={} range={}",
+          REXLOG_INFO("R36 IPK READ: {} off={} len={} read={} range={} lr={:#x}",
                       fname, eff_off, static_cast<uint32_t>(length), bytes_read,
-                      range >= 0 ? rex::diagnostics::kSceneRanges[range].tag : "untracked");
+                      range >= 0 ? rex::diagnostics::kSceneRanges[range].tag : "untracked",
+                      guest_lr);
         } else if (rex::diagnostics::NoteOtherFileRead(fname)) {
-          REXLOG_INFO("R36 OTHER READ: {} off={} len={} read={}", fname, eff_off,
-                      static_cast<uint32_t>(length), bytes_read);
+          REXLOG_INFO("R36 OTHER READ: {} off={} len={} read={} lr={:#x}", fname, eff_off,
+                      static_cast<uint32_t>(length), bytes_read, guest_lr);
         }
       }
 
