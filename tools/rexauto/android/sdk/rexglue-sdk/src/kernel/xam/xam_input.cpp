@@ -9,10 +9,14 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <chrono>
+#include <string>
+
 #include <rex/input/input.h>
 #include <rex/input/input_system.h>
 #include <rex/kernel/xam/private.h>
 #include <rex/logging.h>
+#include <rex/memory/utils.h>
 #include <rex/diagnostics/scene_diag.h>
 #include <rex/hook.h>
 #include <rex/types.h>
@@ -113,6 +117,35 @@ static bool GuestRangeReadable(uint32_t guest_address, size_t length) {
 
 static bool GuestRangeWritable(uint32_t guest_address, size_t length) {
   return GuestRangeAccessible(guest_address, length, true);
+}
+
+// (Diagnóstico R38, caza del disparador R36, informe Groq §7.)
+// Lee un u32 big-endian de la RAM del guest por el camino existente
+// REX_KERNEL_MEMORY()->TranslateVirtual + rex::memory::load_and_swap
+// (idioma de xmp_app.cpp:410; 0x82CFE868 y 0x82D13E40 caen en el heap
+// v80000000 de Memory::LookupHeap, así que TranslateVirtual resuelve).
+// Devuelve false si el rango no es legible (GuestRangeReadable, mismo
+// helper de este archivo): nunca se desreferencia un puntero guest sin
+// validar, para no SIGSEGVar el host.
+static bool GuestReadU32(uint32_t guest_address, uint32_t& out) {
+  if (!GuestRangeReadable(guest_address, sizeof(uint32_t))) {
+    return false;
+  }
+  out = rex::memory::load_and_swap<uint32_t>(
+      REX_KERNEL_MEMORY()->TranslateVirtual(guest_address));
+  return true;
+}
+
+// (R38 extendido, informe causa raiz 8.2.) Analogo de GuestReadU32 para
+// un byte: el flag 0x82CE9DF6 es 1 B. load_and_swap<uint8_t> es identidad
+// (sin bytes que permutar); la validacion de rango es la misma.
+static bool GuestReadU8(uint32_t guest_address, uint8_t& out) {
+  if (!GuestRangeReadable(guest_address, sizeof(uint8_t))) {
+    return false;
+  }
+  out = rex::memory::load_and_swap<uint8_t>(
+      REX_KERNEL_MEMORY()->TranslateVirtual(guest_address));
+  return true;
 }
 
 
@@ -253,6 +286,98 @@ u32 XamInputGetState_entry(u32 user_index, u32 flags, ppc_ptr_t<X_INPUT_STATE> i
         REXLOG_INFO("XAM HID: Confirm edge: START down (buttons=0x{:X}, packet={})",
                     buttons, packet);
       }
+    }
+  }
+  // (Diagnóstico R38, caza del disparador R36, informe Groq §7: sondeo
+  // de RAM del guest a 1 Hz, lado entrada. Decide en UN test en qué
+  // corte estamos: si [acción+20] llega a 3 tras pulsar A, si el estado
+  // crudo device+172 llega a 3 pero la tabla no, o si ni el crudo llega
+  // a 3 pese a que GetState sigue corriendo. Solo lectura + log; no
+  // cambia ninguna lógica, timing ni flujo.)
+  {
+    static uint32_t diag_getstate_total = 0;
+    static uint32_t diag_getstate_reported = 0;
+    static auto last_act_log = std::chrono::steady_clock::now();
+    static bool act3_logged = false;
+    diag_getstate_total++;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last_act_log >= std::chrono::seconds(1)) {
+      last_act_log = now;
+      const uint32_t getstate_n = diag_getstate_total - diag_getstate_reported;
+      diag_getstate_reported = diag_getstate_total;
+      // Tabla de acciones: 20 entradas x 32 B en guest 0x82CFE868;
+      // estado en +20, segundo valor en +24 (u32, big-endian).
+      constexpr uint32_t kActionTable = 0x82CFE868;
+      uint32_t act20[20] = {};
+      uint32_t act24[20] = {};
+      bool table_ok = true;
+      for (int i = 0; i < 20; ++i) {
+        if (!GuestReadU32(kActionTable + i * 32 + 20, act20[i]) ||
+            !GuestReadU32(kActionTable + i * 32 + 24, act24[i])) {
+          table_ok = false;
+          break;
+        }
+      }
+      // Estado crudo del dispositivo 0: puntero del manager en guest
+      // 0x82D13E40, dispositivos en manager+2944, estado en device+172.
+      // manager==0 significa que la puerta *(0x82D13E40)==0 salta el
+      // updater (sub_82A4E688, .79.cpp:27112-27122): se registra como
+      // "none", distinto de "?" (rango no legible).
+      uint32_t manager = 0;
+      uint32_t raw172 = 0;
+      bool raw_ok = false;
+      if (GuestReadU32(0x82D13E40, manager) && manager != 0) {
+        raw_ok = GuestReadU32(manager + 2944 + 172, raw172);
+      }
+      const std::string raw_str =
+          raw_ok ? std::to_string(raw172) : (manager == 0 ? "none" : "?");
+      if (!table_ok) {
+        REXLOG_INFO("R38 ACT: t={} getstate={} raw172=[{}] act20=[?] act24=[?]",
+                    rex::diagnostics::SceneDiagNowMs(), getstate_n, raw_str);
+      } else {
+        std::string act20_str;
+        std::string act24_str;
+        for (int i = 0; i < 20; ++i) {
+          if (i != 0) {
+            act20_str += ' ';
+            act24_str += ' ';
+          }
+          act20_str += std::to_string(act20[i]);
+          act24_str += std::to_string(act24[i]);
+        }
+        REXLOG_INFO("R38 ACT: t={} getstate={} raw172=[{}] act20=[{}] act24=[{}]",
+                    rex::diagnostics::SceneDiagNowMs(), getstate_n, raw_str, act20_str,
+                    act24_str);
+        if (!act3_logged) {
+          for (int i = 0; i < 20; ++i) {
+            if (act20[i] == 3) {
+              act3_logged = true;
+              REXLOG_INFO("R38 ACT3: idx={}", i);
+              break;
+            }
+          }
+        }
+      }
+      // (R38 extendido, informe causa raiz 8.2: 3 direcciones fijas que
+      // deciden la capa 1 y el flag. Mismo patron GuestReadU32/U8; "?"
+      // = rango no legible. 1 Hz, junto al R38 ACT.)
+      // flag 0x82CE9DF6 (1 B): su escritor nunca se encontro; si vale 1
+      // en algun momento, la pista del flag vuelve. global 0x82D17754
+      // (puerta A del ctor): debe valer 0 siempre antes del arreglo y
+      // seguir 0 despues (el arreglo no lo escribe, lo salta). flag de
+      // avance [0x82D1529C+192] (4 B): 1 = el camino 4D70 llego a
+      // escribirlo y pidio SetState(4); 0 = nunca avanzo.
+      uint8_t flag_9df6 = 0;
+      const bool flag_ok = GuestReadU8(0x82CE9DF6, flag_9df6);
+      uint32_t gate_a = 0;
+      const bool gate_a_ok = GuestReadU32(0x82D17754, gate_a);
+      uint32_t adv_flag = 0;
+      const bool adv_ok = GuestReadU32(0x82D1529C + 192, adv_flag);
+      REXLOG_INFO("R38 FIX: t={} getstate={} flag={} gateA={} adv={}",
+                  rex::diagnostics::SceneDiagNowMs(), getstate_n,
+                  flag_ok ? std::to_string(flag_9df6) : std::string("?"),
+                  gate_a_ok ? std::to_string(gate_a) : std::string("?"),
+                  adv_ok ? std::to_string(adv_flag) : std::string("?"));
     }
   }
   return result;
