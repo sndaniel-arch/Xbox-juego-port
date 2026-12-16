@@ -85,6 +85,12 @@ u32 XMsgStartIORequest_entry(u32 app, u32 message, ppc_ptr_t<XAM_OVERLAPPED> ove
 }
 
 u32 XMsgCancelIORequest_entry(ppc_ptr_t<XAM_OVERLAPPED> overlapped_ptr, u32 wait) {
+  // (Hunt v1.4.6, ronda 3, A3-R3-10.) XOverlappedGetEvent reads p[3]
+  // of the struct unconditionally; a NULL overlapped pointer SIGSEGVd
+  // the host before anything else ran.
+  if (!overlapped_ptr) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
   X_HANDLE event_handle = XOverlappedGetEvent(overlapped_ptr);
   if (event_handle && wait) {
     auto ev = REX_KERNEL_OBJECTS()->LookupObject<XEvent>(event_handle);
@@ -110,6 +116,12 @@ u32 XMsgCancelIORequest_entry(ppc_ptr_t<XAM_OVERLAPPED> overlapped_ptr, u32 wait
 
 u32 XMsgCompleteIORequest_entry(ppc_ptr_t<XAM_OVERLAPPED> overlapped_ptr, u32 result,
                                 u32 extended_error, u32 length) {
+  // (Hunt v1.4.6, ronda 4, A3-R4-19.) Same guard as its sisters R3-10
+  // (XMsgCancelIORequest, XamGetOverlappedResult): a null overlapped
+  // used to complete the overlapped at guest address 0.
+  if (!overlapped_ptr) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
   REX_KERNEL_STATE()->CompleteOverlappedImmediateEx(overlapped_ptr.guest_address(), result,
                                                     extended_error, length);
   return X_ERROR_SUCCESS;
@@ -117,6 +129,12 @@ u32 XMsgCompleteIORequest_entry(ppc_ptr_t<XAM_OVERLAPPED> overlapped_ptr, u32 re
 
 u32 XamGetOverlappedResult_entry(ppc_ptr_t<XAM_OVERLAPPED> overlapped_ptr, mapped_u32 length_ptr,
                                  u32 unknown) {
+  // (Hunt v1.4.6, ronda 3, A3-R3-10.) overlapped_ptr->result is read
+  // first thing below; a NULL overlapped pointer SIGSEGVd the host.
+  // (length_ptr in this same function is already guarded.)
+  if (!overlapped_ptr) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
   uint32_t result;
   if (overlapped_ptr->result != X_ERROR_IO_PENDING) {
     result = overlapped_ptr->result;
@@ -124,6 +142,12 @@ u32 XamGetOverlappedResult_entry(ppc_ptr_t<XAM_OVERLAPPED> overlapped_ptr, mappe
     result = X_ERROR_IO_INCOMPLETE;
   } else {
     auto ev = REX_KERNEL_OBJECTS()->LookupObject<XEvent>(overlapped_ptr->event);
+    // (Hunt v1.4.6, ronda 2, A3-R2-02.) LookupObject returns nullptr
+    // for an invalid/closed handle; there was no check at all here,
+    // so ev->Wait on null used to SIGSEGV the host.
+    if (!ev) {
+      return X_ERROR_INVALID_HANDLE;
+    }
     result = ev->Wait(3, 1, 0, nullptr);
     if (XSUCCEEDED(result)) {
       result = overlapped_ptr->result;
@@ -149,6 +173,14 @@ REX_EXPORT(__imp__XMsgCancelIORequest, rex::kernel::xam::XMsgCancelIORequest_ent
 REX_EXPORT(__imp__XMsgCompleteIORequest, rex::kernel::xam::XMsgCompleteIORequest_entry)
 REX_EXPORT(__imp__XamGetOverlappedResult, rex::kernel::xam::XamGetOverlappedResult_entry)
 
-REX_EXPORT_STUB(__imp__XMsgAcquireAsyncMessageFromOverlapped);
-REX_EXPORT_STUB(__imp__XMsgProcessRequest);
-REX_EXPORT_STUB(__imp__XMsgReleaseAsyncMessageToOverlapped);
+// (Audit run #16, A-6.) These three return an error, never success and never
+// IO_PENDING: a bare REX_STUB leaves r3 = the app id (< 0x80000000), which
+// XSUCCEEDED reads as success, and the caller would then read an overlapped
+// that was never filled. X_ERROR_NOT_FOUND (xtypes.h) is the honest answer:
+// no message queue exists for them. 0 would be the same success lie; an
+// IO_PENDING that never completes would hang whoever waits on it.
+// XMsgCancelIORequest / XMsgCompleteIORequest above are implemented, not
+// touched.
+REX_EXPORT_STUB_RETURN(__imp__XMsgAcquireAsyncMessageFromOverlapped, X_ERROR_NOT_FOUND);
+REX_EXPORT_STUB_RETURN(__imp__XMsgProcessRequest, X_ERROR_NOT_FOUND);
+REX_EXPORT_STUB_RETURN(__imp__XMsgReleaseAsyncMessageToOverlapped, X_ERROR_NOT_FOUND);

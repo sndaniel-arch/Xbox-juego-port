@@ -2,13 +2,18 @@ package com.rexauto.port;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Context;
 import android.content.Intent;
 import android.graphics.Typeface;
+import android.net.Uri;
+import android.os.Handler;
+import android.os.Looper;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.File;
+import java.lang.ref.WeakReference;
 
 /**
  * Log viewer + crash report. Moved verbatim from SetupActivity (v1.2).
@@ -19,6 +24,21 @@ import java.io.File;
  */
 public final class LogsDialog {
     private LogsDialog() {
+    }
+
+    // (Hunt v1.4.6 ronda 4, A4-R4-09.) One live instance, same pattern as
+    // PadSettingsDialog: the dialog object is the guard, so a
+    // destroy-without-dismiss cannot stick a boolean (see there). The
+    // crash-report / driver-guard dialogs below are one-shot startup
+    // gates, not double-tappable buttons, so they keep their own flow.
+    private static AlertDialog sDialog;
+    private static Activity sDialogActivity;
+
+    /** True when the log viewer is currently up in a live activity. */
+    private static boolean isShowing() {
+        return sDialog != null && sDialog.isShowing()
+                && sDialogActivity != null
+                && !sDialogActivity.isFinishing() && !sDialogActivity.isDestroyed();
     }
 
     private static File logsDir(Activity activity) {
@@ -45,8 +65,25 @@ public final class LogsDialog {
             long from = Math.max(0, len - maxChars);
             raf.seek(from);
             byte[] buf = new byte[(int) (len - from)];
-            raf.readFully(buf);
-            return new String(buf, java.nio.charset.StandardCharsets.UTF_8);
+            // (Hunt v1.4.6 ronda 8, A4-R8-03.) Misma familia que el
+            // readHeader de StfsExtractor: el readFully() de antes
+            // tiraba EOFException en lectura corta (log truncado a
+            // mitad de escritura, o fichero encogido entre length()
+            // y la lectura) y el catch lo convertia en texto vacio --
+            // el visor mostraba "log vacio" en vez del contenido
+            // parcial. Leer en bucle y devolver lo que si se leyo;
+            // solo el camino corto anade el marcador de truncado.
+            // Camino normal (lectura completa) y log vacio real
+            // (len 0 -> buf vacio -> "") quedan exactamente igual.
+            int got = 0;
+            while (got < buf.length) {
+                int n = raf.read(buf, got, buf.length - got);
+                if (n <= 0) break;
+                got += n;
+            }
+            String text = new String(buf, 0, got, java.nio.charset.StandardCharsets.UTF_8);
+            if (got < buf.length) text += "\n[registro truncado durante la lectura]";
+            return text;
         } catch (Exception e) {
             return "";
         }
@@ -97,6 +134,12 @@ public final class LogsDialog {
      * driver-boot failure and the generic report is shown instead.
      */
     public static boolean showDriverCrashGuardIfAny(Activity activity, Runnable onDismiss) {
+        // (Caza ronda 7, A4-R7-03.) Same guard as show() (A4-R6-07):
+        // without it, a show() on a finishing/destroyed activity throws
+        // WindowManager$BadTokenException. This gate runs first in
+        // onCreate, so the activity has just been born -- narrow window,
+        // same class as the four sites A4-R6-07 closed.
+        if (activity.isFinishing() || activity.isDestroyed()) return false;
         GpuDriver gd = new GpuDriver(activity);
         String slug = gd.selected();
         if (slug == null || !hasCrashReport(activity) || hasFramesOk(activity)) return false;
@@ -128,10 +171,14 @@ public final class LogsDialog {
      * dialog: onDismiss runs after the report is renamed away).
      */
     public static boolean showCrashReportIfAny(Activity activity, Runnable onDismiss) {
+        // (Caza ronda 7, A4-R7-03.) Same guard as showDriverCrashGuardIfAny
+        // above (A4-R6-07 family): no show() on a finishing/destroyed
+        // activity (WindowManager$BadTokenException).
+        if (activity.isFinishing() || activity.isDestroyed()) return false;
         File c = crashFile(activity);
         if (!c.isFile()) return false;
-        String report = tail(c, 6000);
-        String log = tail(gameLog(activity), 3000);
+        String report = tail(c, 20000);
+        String log = tail(gameLog(activity), 20000);
         String text = report + "\n--- últimas líneas del registro ---\n" + log;
         TextView tv = new TextView(activity);
         tv.setText(text);
@@ -164,9 +211,15 @@ public final class LogsDialog {
     }
 
     public static void show(Activity activity) {
+        // (Hunt v1.4.6 ronda 4, A4-R4-09.) Refuse a duplicate while one is up.
+        if (isShowing()) return;
+        // (Caza ronda 6, A4-R6-07.) Sin este guard, un show() sobre una
+        // activity terminada/destruida tira WindowManager$BadTokenException;
+        // mismo guard que GraphicsDialog.showRestartDialog ya usa.
+        if (activity.isFinishing() || activity.isDestroyed()) return;
         String prev = tail(new File(logsDir(activity), "crash.prev.txt"), 4000);
         String cur = tail(crashFile(activity), 4000);
-        String log = tail(gameLog(activity), 6000);
+        String log = tail(gameLog(activity), 200000);
         String prof = tail(new File(logsDir(activity), "profile.txt"), 5000);
         String text = (cur.isEmpty() ? prev : cur);
         if (!text.isEmpty()) text = "--- último fallo ---\n" + text + "\n";
@@ -182,13 +235,24 @@ public final class LogsDialog {
         tv.setPadding(p, p, p, p);
         ScrollView sv = new ScrollView(activity);
         sv.addView(tv);
-        new AlertDialog.Builder(activity)
+        AlertDialog dialog = new AlertDialog.Builder(activity)
                 .setTitle(R.string.logs)
                 .setView(sv)
                 .setPositiveButton(R.string.share, (d, w) -> shareText(activity, BuildConfig.PROJECT + " log", all))
                 .setNeutralButton(R.string.copy, (d, w) -> copyText(activity, all))
                 .setNegativeButton(android.R.string.ok, null)
-                .show();
+                .create();
+        // (Hunt v1.4.6 ronda 4, A4-R4-09.) Track the live instance for the
+        // isShowing() guard; clear it on dismiss.
+        sDialog = dialog;
+        sDialogActivity = activity;
+        dialog.setOnDismissListener(d -> {
+            if (sDialog == dialog) {
+                sDialog = null;
+                sDialogActivity = null;
+            }
+        });
+        dialog.show();
     }
 
     private static void shareText(Activity activity, String subject, String text) {
@@ -197,6 +261,102 @@ public final class LogsDialog {
         i.putExtra(Intent.EXTRA_SUBJECT, subject);
         i.putExtra(Intent.EXTRA_TEXT, text);
         try { activity.startActivity(Intent.createChooser(i, subject)); } catch (Exception e) { copyText(activity, text); }
+    }
+
+    /**
+     * R35-B ("Compartir log"): comprime el registro COMPLETO del runtime
+     * (childoflight.log, sin el tope de 200.000 caracteres del visor) en
+     * <cacheDir>/childoflight-log.zip y lo comparte como adjunto
+     * (ACTION_SEND, application/zip) por el provider propio
+     * LogZipProvider. La compresión corre en un hilo worker (mismo idioma
+     * que GraphicsDialog.onDriverPicked: WeakReference + contexto de
+     * aplicación + callback en el looper principal con guard R8-F2), con
+     * diálogo de progreso no cancelable mientras tanto. El invitado está
+     * pausado mientras el menú está abierto (pérdida de foco), así que el
+     * log no crece durante la lectura; si algo falla, el ZIP parcial se
+     * borra y se avisa con Toast, nunca se comparte un ZIP corrupto.
+     * Sin registro (fichero ausente o vacío): Toast y nada más.
+     */
+    public static void shareLogZip(Activity activity) {
+        if (activity.isFinishing() || activity.isDestroyed()) return;
+        File log = gameLog(activity);
+        if (log == null || !log.isFile() || log.length() == 0) {
+            Toast.makeText(activity, R.string.log_zip_missing, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final WeakReference<Activity> selfRef = new WeakReference<>(activity);
+        final Context appCtx = activity.getApplicationContext();
+        final AlertDialog progress = new AlertDialog.Builder(activity)
+                .setMessage(R.string.log_zip_preparing)
+                .setCancelable(false)
+                .create();
+        progress.show();
+        new Thread(() -> {
+            File zip = LogZipProvider.zipFile(appCtx);
+            String error = null;
+            try {
+                writeLogZip(log, zip);
+            } catch (Exception e) {
+                error = e.toString();
+                //noinspection ResultOfMethodCallIgnored
+                zip.delete();
+            }
+            final String failure = error;
+            new Handler(Looper.getMainLooper()).post(() -> {
+                Activity a = selfRef.get();
+                // (Ronda 8, auditor F - R8-F2.) Si la activity murió a mitad
+                // de la compresión no hay diálogo que cerrar ni Toast que
+                // mostrar; el ZIP quedó creado igual.
+                if (a == null || a.isFinishing() || a.isDestroyed()) return;
+                progress.dismiss();
+                if (failure != null) {
+                    Toast.makeText(a, a.getString(R.string.log_zip_failed, failure),
+                            Toast.LENGTH_LONG).show();
+                    return;
+                }
+                shareZip(a);
+            });
+        }, "share-log-zip").start();
+    }
+
+    /** Comprime el fichero de registro tal cual en el ZIP (una sola entrada,
+     * con su nombre original). Streaming, sin cargar el log en memoria. */
+    private static void writeLogZip(File log, File zip) throws java.io.IOException {
+        if (zip.exists() && !zip.delete()) {
+            throw new java.io.IOException("no se pudo reemplazar el ZIP anterior");
+        }
+        try (java.io.FileInputStream in = new java.io.FileInputStream(log);
+             java.io.FileOutputStream out = new java.io.FileOutputStream(zip);
+             java.util.zip.ZipOutputStream zos = new java.util.zip.ZipOutputStream(out)) {
+            java.util.zip.ZipEntry entry = new java.util.zip.ZipEntry(log.getName());
+            entry.setTime(log.lastModified());
+            zos.putNextEntry(entry);
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) zos.write(buf, 0, n);
+            zos.closeEntry();
+        }
+    }
+
+    /** Abre el chooser del sistema con el ZIP como adjunto. */
+    private static void shareZip(Activity activity) {
+        Uri uri = LogZipProvider.zipUri(activity);
+        Intent i = new Intent(Intent.ACTION_SEND);
+        i.setType("application/zip");
+        i.putExtra(Intent.EXTRA_STREAM, uri);
+        i.putExtra(Intent.EXTRA_SUBJECT, BuildConfig.PROJECT + " log");
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        // Cinturón y tirantes: algunos destinos (Gmail) solo conceden el
+        // permiso de lectura por la vía del ClipData.
+        i.setClipData(android.content.ClipData.newUri(
+                activity.getContentResolver(),
+                LogZipProvider.zipFile(activity).getName(), uri));
+        try {
+            activity.startActivity(Intent.createChooser(i,
+                    activity.getString(R.string.log_share_zip)));
+        } catch (Exception e) {
+            Toast.makeText(activity, e.toString(), Toast.LENGTH_LONG).show();
+        }
     }
 
     private static void copyText(Activity activity, String text) {

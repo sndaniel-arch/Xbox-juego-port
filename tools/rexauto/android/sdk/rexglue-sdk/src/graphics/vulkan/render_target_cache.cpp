@@ -1057,12 +1057,28 @@ void VulkanRenderTargetCache::Shutdown(bool from_destructor) {
   framebuffers_.clear();
 
   last_update_render_pass_ = VK_NULL_HANDLE;
-  for (const auto& render_pass_pair : render_passes_) {
-    if (render_pass_pair.second != VK_NULL_HANDLE) {
-      dfn.vkDestroyRenderPass(device, render_pass_pair.second, nullptr);
+  {
+    // (Caza v1.4.6 ronda 4, V-A1-02, second sweep.) render_passes_ is
+    // also read/written by GetHostRenderTargetsRenderPass on the
+    // creation threads: destroy it only under the same mutex. (Shutdown
+    // normally runs after the creation threads were joined, but the
+    // lock is uncontended then and keeps the invariant in one place.)
+    std::lock_guard<std::mutex> render_pass_lock(render_pass_cache_mutex_);
+    for (const auto& render_pass_pair : render_passes_) {
+      if (render_pass_pair.second != VK_NULL_HANDLE) {
+        dfn.vkDestroyRenderPass(device, render_pass_pair.second, nullptr);
+      }
     }
+    render_passes_.clear();
   }
-  render_passes_.clear();
+
+  // (Hunt v1.4.6, verificación profunda, FE-06.) Destroy any render
+  // passes ClearCache deferred: Shutdown runs after the pipeline cache
+  // was reset (VulkanCommandProcessor::ShutdownContext resets
+  // pipeline_cache_ before render_target_cache_), so the creation
+  // threads are joined and no creation can still hold one of these
+  // handles.
+  DestroyDeferredRenderPasses(true);
 
   for (VkPipeline& resolve_copy_pipeline : resolve_copy_pipelines_) {
     ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipeline, device, resolve_copy_pipeline);
@@ -1104,10 +1120,40 @@ void VulkanRenderTargetCache::ClearCache() {
   framebuffers_.clear();
 
   last_update_render_pass_ = VK_NULL_HANDLE;
-  for (const auto& render_pass_pair : render_passes_) {
-    dfn.vkDestroyRenderPass(device, render_pass_pair.second, nullptr);
+  {
+    // (Caza v1.4.6 ronda 4, V-A1-02, second sweep.) ClearCache runs on
+    // the command processor thread during EndSubmission, while the
+    // pipeline creation threads are still alive and may be inside
+    // GetHostRenderTargetsRenderPass: iterating and clearing
+    // render_passes_ here without the mutex would race their find /
+    // emplace (UB on unordered_map). Guarded with the same mutex as
+    // the getter. (framebuffers_ above needs no lock: it is only
+    // touched on the command processor thread.)
+    // (Hunt v1.4.6, verificación profunda, FE-06.) The mutex above
+    // protects the MAP, not the lifetime of the handles in it: a
+    // creation thread may have obtained a render pass in
+    // TryGetPipelineCreationArgumentsForDescription
+    // (pipeline_cache.cpp) and released the lock before using it in
+    // vkCreateGraphicsPipelines, so destroying the passes here would
+    // be a use-after-destroy. Do NOT destroy them here: move them to
+    // deferred_destroy_render_passes_ (same shape as
+    // VulkanPipelineCache::deferred_destroy_pipelines_) stamped with
+    // the current submission, and clear the map, so new creations
+    // build fresh passes. The deferred passes are destroyed in
+    // CompletedSubmissionUpdated once their stamp submission has
+    // completed, and unconditionally in Shutdown (creation threads
+    // joined by then). AwaitAllQueueOperationsCompletion, which gated
+    // this ClearCache, waits for GPU queues only, not for the creation
+    // threads -- it is NOT what makes the deferred destroy safe; the
+    // submission stamp is.
+    std::lock_guard<std::mutex> render_pass_lock(render_pass_cache_mutex_);
+    const uint64_t current_submission = command_processor_.GetCurrentSubmission();
+    for (const auto& render_pass_pair : render_passes_) {
+      deferred_destroy_render_passes_.emplace_back(current_submission,
+                                                   render_pass_pair.second);
+    }
+    render_passes_.clear();
   }
-  render_passes_.clear();
 
   RenderTargetCache::ClearCache();
 }
@@ -1115,6 +1161,57 @@ void VulkanRenderTargetCache::ClearCache() {
 void VulkanRenderTargetCache::CompletedSubmissionUpdated() {
   if (transfer_vertex_buffer_pool_) {
     transfer_vertex_buffer_pool_->Reclaim(command_processor_.GetCompletedSubmission());
+  }
+  DestroyDeferredRenderPasses(false);
+}
+
+void VulkanRenderTargetCache::DestroyDeferredRenderPasses(bool force_all) {
+  // (Hunt v1.4.6, verificación profunda, FE-06b.) Close the residual
+  // window left by FE-06: the submission stamp alone cannot prove that no
+  // creation thread still holds one of these render passes -- a
+  // PipelineCreationArguments carrying the old pass may sit in the
+  // creation queue, or a worker may be inside vkCreateGraphicsPipelines,
+  // after the stamped submission completes. Only destroy while pipeline
+  // creation is idle (no startup loading, nothing queued, no busy worker,
+  // per VulkanPipelineCache::IsCreatingPipelines); otherwise leave the
+  // entries queued and retry on the next CompletedSubmissionUpdated. The
+  // force_all path (Shutdown) does not consult the probe: by then
+  // ShutdownContext has reset pipeline_cache_ (joining the creation
+  // threads) before render_target_cache_. The probe runs before any lock
+  // is taken here, and no worker holds the creation lock while taking the
+  // render pass lock, so this cannot deadlock (see evidence-fe-06b.md).
+  if (!force_all && !command_processor_.IsPipelineCreationIdle()) {
+    return;
+  }
+  const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+  const uint64_t completed_submission = command_processor_.GetCompletedSubmission();
+  std::vector<VkRenderPass> render_passes_to_destroy;
+  {
+    std::lock_guard<std::mutex> render_pass_lock(render_pass_cache_mutex_);
+    while (!deferred_destroy_render_passes_.empty()) {
+      const auto& deferred_pair = deferred_destroy_render_passes_.front();
+      // Same rule as ProcessDeferredPipelineDestructions and the command
+      // processor's destroy_* queues: an entry stamped with submission S
+      // may only be destroyed once S has completed, so no submitted
+      // command buffer can still reference the render pass. Entries are
+      // stamped in non-decreasing submission order, so the first entry
+      // that is not due yet implies none of the later ones is either.
+      if (!force_all && deferred_pair.first > completed_submission) {
+        break;
+      }
+      if (deferred_pair.second != VK_NULL_HANDLE) {
+        render_passes_to_destroy.push_back(deferred_pair.second);
+      }
+      deferred_destroy_render_passes_.pop_front();
+    }
+  }
+  // Destroy outside the lock: vkDestroyRenderPass does not touch the
+  // map, and the getter holds this mutex across vkCreateRenderPass, so
+  // holding it across a driver call here would only widen contention.
+  for (VkRenderPass render_pass : render_passes_to_destroy) {
+    dfn.vkDestroyRenderPass(device, render_pass, nullptr);
   }
 }
 
@@ -1148,6 +1245,12 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
   const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
+  // (Hunt v1.4.6 round 3, V-01 second sweep.) Declared here, in Resolve():
+  // the first version of the oversize guard below used `device_properties`
+  // without declaring it — the file has locals of that name only in other
+  // functions (Initialize :201, etc.), not in this scope.
+  const ui::vulkan::VulkanDevice::Properties& device_properties =
+      vulkan_device->properties();
   DeferredCommandBuffer& command_buffer = command_processor_.deferred_command_buffer();
 
   // Copying.
@@ -1219,10 +1322,36 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
         copy_dest_committed = shared_memory.RequestRange(resolve_info.copy_dest_extent_start,
                                                          resolve_info.copy_dest_extent_length);
       }
+      // (Hunt v1.4.6 round 3, A1-R3-01 same-class, coordinator second sweep.)
+      // Same maxStorageBufferRange bound as the texture-cache compute load:
+      // the destination descriptor below covers the whole resolve range in
+      // one storage-buffer range, and the Vulkan spec requires range <=
+      // maxStorageBufferRange (128 MiB minimum, device_properties above). A
+      // full-screen 720p RGBA8 resolve is ~3.7 MiB, so this only fires on
+      // absurd ranges — but emitting an out-of-limit descriptor is invalid
+      // usage, so refuse deterministically instead: skip the copy, leave
+      // `copied` false (same as the !copy_dest_committed path above), and
+      // retry next submission. Full descriptor switching (the upstream
+      // TODO below) is still open.
+      const bool copy_dest_range_oversize =
+          copy_dest_range_length > device_properties.maxStorageBufferRange;
+      if (copy_dest_range_oversize) {
+        static bool resolve_range_oversize_logged = false;
+        if (!resolve_range_oversize_logged) {
+          resolve_range_oversize_logged = true;
+          REXGPU_WARN(
+              "VulkanRenderTargetCache: Resolve destination range ({} MiB) "
+              "exceeds maxStorageBufferRange ({} MiB); skipping resolve",
+              copy_dest_range_length >> 20,
+              uint64_t(device_properties.maxStorageBufferRange) >> 20);
+        }
+      }
       if (!copy_dest_committed) {
         REXGPU_ERROR(
             "VulkanRenderTargetCache: Failed to obtain the resolve destination "
             "memory region");
+      } else if (copy_dest_range_oversize) {
+        // Skip: no descriptor emitted, `copied` stays false.
       } else {
         // TODO(Triang3l): Switching between descriptors if exceeding
         // maxStorageBufferRange.
@@ -1562,6 +1691,15 @@ void VulkanRenderTargetCache::GetLastUpdateRenderingAttachments(
 VkRenderPass VulkanRenderTargetCache::GetHostRenderTargetsRenderPass(RenderPassKey key) {
   assert_true(GetPath() == Path::kHostRenderTargets);
 
+  // (Caza v1.4.6 ronda 4, A1-R4-01; corregido en ronda 5, S-R5-01.) Called
+  // from TryGetPipelineCreationArgumentsForDescription, which only runs on
+  // the command processor thread today (ConfigurePipeline / IssueDraw,
+  // and InitializeShaderStorage) — never from the pipeline creation
+  // threads, which only consume the pre-looked-up arguments in
+  // EnsurePipelineCreated. The lock stays as defense in depth: it
+  // serializes the find + emplace below if this path ever moves off the
+  // processor thread, and it is never contended today.
+  std::lock_guard<std::mutex> render_pass_lock(render_pass_cache_mutex_);
   auto it = render_passes_.find(key);
   if (it != render_passes_.end()) {
     return it->second;
@@ -1690,7 +1828,10 @@ VkRenderPass VulkanRenderTargetCache::GetHostRenderTargetsRenderPass(RenderPassK
   if (dfn.vkCreateRenderPass(device, &render_pass_create_info, nullptr, &render_pass) !=
       VK_SUCCESS) {
     REXGPU_ERROR("VulkanRenderTargetCache: Failed to create a render pass");
-    render_passes_.emplace(key, VK_NULL_HANDLE);
+    // (Caza v1.4.6 ronda 4, A1-R4-07.) Do NOT cache the failure: a
+    // transient failure (e.g. driver OOM) would otherwise poison this
+    // key with VK_NULL_HANDLE forever. The next draw that needs this
+    // render pass retries the creation.
     return VK_NULL_HANDLE;
   }
   render_passes_.emplace(key, render_pass);
@@ -1854,6 +1995,19 @@ uint32_t VulkanRenderTargetCache::GetMaxRenderTargetHeight() const {
   const ui::vulkan::VulkanDevice::Properties& device_properties =
       command_processor_.GetVulkanDevice()->properties();
   return std::min(device_properties.maxFramebufferHeight, device_properties.maxImageDimension2D);
+}
+
+// (Hunt v1.4.6 round 5, T-R5-07.) Only an unknown guest format is a
+// deterministic render target creation failure in Vulkan: it maps to
+// VK_FORMAT_UNDEFINED and CreateRenderTarget returns nullptr before
+// allocating anything. Every other failure (image allocation, most
+// likely device OOM, or view creation) is transient and must be retried
+// by the next GetOrCreateRenderTarget call, so it must not be cached.
+bool VulkanRenderTargetCache::ShouldCacheFailedRenderTarget(RenderTargetKey key) const {
+  if (key.is_depth) {
+    return GetDepthVulkanFormat(key.GetDepthFormat()) == VK_FORMAT_UNDEFINED;
+  }
+  return GetColorVulkanFormat(key.GetColorFormat()) == VK_FORMAT_UNDEFINED;
 }
 
 RenderTargetCache::RenderTarget* VulkanRenderTargetCache::CreateRenderTarget(RenderTargetKey key) {
@@ -2029,6 +2183,12 @@ RenderTargetCache::RenderTarget* VulkanRenderTargetCache::CreateRenderTarget(Ren
     }
     if (view_srgb != VK_NULL_HANDLE) {
       dfn.vkDestroyImageView(device, view_srgb, nullptr);
+    }
+    if (view_depth_stencil != VK_NULL_HANDLE) {
+      dfn.vkDestroyImageView(device, view_depth_stencil, nullptr);
+    }
+    if (view_stencil != VK_NULL_HANDLE) {
+      dfn.vkDestroyImageView(device, view_stencil, nullptr);
     }
     dfn.vkDestroyImageView(device, view_depth_color, nullptr);
     dfn.vkDestroyImage(device, image, nullptr);
@@ -4253,8 +4413,13 @@ VkShaderModule VulkanRenderTargetCache::GetTransferShader(TransferShaderKey key)
   std::vector<unsigned int> shader_code;
   builder.dump(shader_code);
 
-  // Create the shader module, and store the handle even if creation fails not
-  // to try to create it again later.
+  // Create the shader module.
+  // (Hunt v1.4.6 round 5, T-R5-05.) Do NOT store the handle when creation
+  // fails: caching VK_NULL_HANDLE would poison this transfer shader key
+  // for the whole session on a possibly transient failure, and
+  // GetTransferPipelines would then cache the failure one level up too
+  // (see T-R5-06). The next transfer retries the creation (same class as
+  // A1-R4-07).
   VkShaderModule shader_module = ui::vulkan::util::CreateShaderModule(
       vulkan_device, reinterpret_cast<const uint32_t*>(shader_code.data()),
       sizeof(uint32_t) * shader_code.size());
@@ -4263,6 +4428,7 @@ VkShaderModule VulkanRenderTargetCache::GetTransferShader(TransferShaderKey key)
         "VulkanRenderTargetCache: Failed to create the render target ownership "
         "transfer shader 0x{:08X}",
         key.key);
+    return VK_NULL_HANDLE;
   }
   transfer_shaders_.emplace(key, shader_module);
   return shader_module;
@@ -4287,14 +4453,19 @@ VkPipeline const* VulkanRenderTargetCache::GetTransferPipelines(TransferPipeline
   if (!use_dynamic_rendering) {
     render_pass = GetHostRenderTargetsRenderPass(key.render_pass_key);
     if (render_pass == VK_NULL_HANDLE) {
-      transfer_pipelines_.emplace(key, std::array<VkPipeline, 4>{});
+      // (Hunt v1.4.6 round 5, T-R5-06.) Do NOT cache the empty array: the
+      // render pass failure is transient (A1-R4-07 made
+      // GetHostRenderTargetsRenderPass retry it), and caching it here
+      // would re-poison it one level up. The next transfer retries.
       return nullptr;
     }
   }
 
   VkShaderModule fragment_shader_module = GetTransferShader(key.shader_key);
   if (fragment_shader_module == VK_NULL_HANDLE) {
-    transfer_pipelines_.emplace(key, std::array<VkPipeline, 4>{});
+    // (Hunt v1.4.6 round 5, T-R5-06.) Do NOT cache the empty array: the
+    // shader failure is transient (see T-R5-05, which no longer caches
+    // it either). The next transfer retries.
     return nullptr;
   }
 
@@ -4535,7 +4706,9 @@ VkPipeline const* VulkanRenderTargetCache::GetTransferPipelines(TransferPipeline
         "VulkanRenderTargetCache: Failed to create the render target ownership "
         "transfer pipeline for render pass 0x{:08X}, shader 0x{:08X}",
         key.render_pass_key.key, key.shader_key.key);
-    transfer_pipelines_.emplace(key, std::array<VkPipeline, 4>{});
+    // (Hunt v1.4.6 round 5, T-R5-06.) Do NOT cache the empty array: a
+    // transient creation failure must be retried by the next transfer,
+    // not recorded forever (same class as A1-R4-07).
     return nullptr;
   }
   if (dest_is_masked_sample) {
@@ -4561,7 +4734,9 @@ VkPipeline const* VulkanRenderTargetCache::GetTransferPipelines(TransferPipeline
         for (uint32_t j = 0; j < i; ++j) {
           dfn.vkDestroyPipeline(device, pipelines[j], nullptr);
         }
-        transfer_pipelines_.emplace(key, std::array<VkPipeline, 4>{});
+        // (Hunt v1.4.6 round 5, T-R5-06.) Do NOT cache the empty array:
+        // a transient creation failure must be retried by the next
+        // transfer, not recorded forever (same class as A1-R4-07).
         return nullptr;
       }
     }
@@ -5959,8 +6134,11 @@ VkPipeline VulkanRenderTargetCache::GetDumpPipeline(DumpPipelineKey key) {
   std::vector<unsigned int> shader_code;
   builder.dump(shader_code);
 
-  // Create the pipeline, and store the handle even if creation fails not to try
-  // to create it again later.
+  // Create the pipeline.
+  // (Hunt v1.4.6 round 5, T-R5-04.) Do NOT store the handle when creation
+  // fails: caching VK_NULL_HANDLE would make every later DumpRenderTargets
+  // for this key fail forever on a possibly transient (e.g. driver OOM)
+  // failure. The next dump retries the creation (same class as A1-R4-07).
   VkPipeline pipeline = ui::vulkan::util::CreateComputePipeline(
       command_processor_.GetVulkanDevice(),
       key.is_depth ? dump_pipeline_layout_depth_ : dump_pipeline_layout_color_,
@@ -5972,6 +6150,7 @@ VkPipeline VulkanRenderTargetCache::GetDumpPipeline(DumpPipelineKey key) {
         UINT32_C(1) << uint32_t(key.msaa_samples),
         key.is_depth ? xenos::GetDepthRenderTargetFormatName(key.GetDepthFormat())
                      : xenos::GetColorRenderTargetFormatName(key.GetColorFormat()));
+    return VK_NULL_HANDLE;
   }
   dump_pipelines_.emplace(key, pipeline);
   return pipeline;

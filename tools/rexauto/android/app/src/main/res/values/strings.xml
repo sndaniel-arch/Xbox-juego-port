@@ -16,15 +16,26 @@
     <string name="copied">Copiado al portapapeles</string>
     <string name="reset">Quitar archivos</string>
     <string name="reset_confirm">¿Borrar los archivos del juego y los datos guardados (partidas, DLC instalados, caché)?</string>
+    <!-- (Hunt v1.4.6 ronda 7, A4-R7-02.) Exit confirmation for the Android
+         gesture back in MainActivity: the swipe used to kill the game
+         with no question and no save. -->
+    <string name="exit_confirm_title">¿Salir del juego?</string>
+    <string name="exit_confirm_msg">Se cerrará el juego y se perderá el progreso no guardado.</string>
+    <string name="exit_confirm_yes">Salir</string>
     <string name="err_no_xex_in_iso">La imagen del disco no tiene default.xex: no es un disco de juego de Xbox 360.</string>
     <string name="err_no_xex_in_folder">No se encontró default.xex en esa carpeta.</string>
     <string name="err_not_iso">%1$s no es ni una ISO de Xbox 360 ni un default.xex.</string>
     <string name="err_wrong_game">Eso es <b>%1$s</b>. Esta app está hecha para <b>%2$s</b> (Title ID %3$s): elige la imagen del disco de ese juego.</string>
     <string name="err_xex_unreadable">No se pudo leer el encabezado de default.xex (archivo dañado o incompleto).</string>
     <string name="err_generic">La importación falló.</string>
+    <string name="err_full_missing_asset">Faltan los archivos del juego dentro de la app. Reinstala la app para volver a jugar.</string>
     <string name="err_no_xex_in_stfs">%1$s es un paquete de Xbox 360 pero no contiene default.xex (¿una partida guardada, un DLC o una actualización?).</string>
     <string name="err_god_needs_folder">%1$s es una imagen Games on Demand de varias partes. Usa <b>Elegir carpeta</b> y elige la carpeta que contiene este archivo y su carpeta «%1$s.data».</string>
     <string name="log_empty">(aún no hay registro)</string>
+    <string name="log_share_zip">Compartir ZIP</string>
+    <string name="log_zip_preparing">Preparando el registro…</string>
+    <string name="log_zip_missing">Aún no hay registro para compartir</string>
+    <string name="log_zip_failed">No se pudo crear el ZIP del registro (%1$s)</string>
 
     <string name="gfx_scale">Resolución interna</string>
     <string name="gfx_effect">Filtro de salida</string>
@@ -61,11 +72,16 @@
     <string name="orient_landscape">Horizontal (por defecto)</string>
     <string name="orient_auto">Seguir la rotación del dispositivo</string>
     <string name="gfx_preset">Preajuste de rendimiento</string>
+    <string name="gfx_restart_required">Los cambios se aplican al reiniciar el juego.</string>
+    <string name="gfx_restart_now">Reiniciar ahora</string>
+    <string name="gfx_restart_later">Más tarde</string>
+    <string name="err_settings_write">No se pudieron guardar los ajustes (%1$s). El juego se inicia con los ajustes anteriores.</string>
+    <string name="err_driver_disable">No se pudo quitar el controlador GPU seleccionado (%1$s). El juego puede arrancar con ese controlador.</string>
     <string name="preset_performance">Rendimiento (por defecto en teléfonos)</string>
     <string name="preset_balanced">Equilibrado</string>
     <string name="preset_accuracy">Precisión (valores de escritorio)</string>
     <string name="gfx_fps_cap">Límite de fotogramas</string>
-    <string name="fps_off">Sin límite (frecuencia de pantalla)</string>
+    <string name="fps_off">60 FPS (vblank del juego)</string>
     <string name="fps_30">30 FPS (más fresco y estable)</string>
     <string name="fps_60">60 FPS</string>
 
@@ -75,9 +91,8 @@
         <item>3x (2160p)</item>
     </string-array>
     <string-array name="gfx_effect_options">
+        <!-- (Hunt v1.4.6 ronda 3, A4-R3-05.) CAS/FSR removed: no FidelityFX in the Android build. -->
         <item>Bilineal (la más barata)</item>
-        <item>AMD CAS (nitidez)</item>
-        <item>AMD FSR (reescalado)</item>
     </string-array>
     <string-array name="gfx_mode_options">
         <item>1280x720 (por defecto)</item>

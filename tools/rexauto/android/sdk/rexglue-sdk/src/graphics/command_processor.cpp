@@ -151,6 +151,15 @@ bool CommandProcessor::Initialize() {
 void CommandProcessor::Shutdown() {
   worker_running_ = false;
   write_ptr_index_event_->Set();
+  // (Hunt v1.4.6 ronda 2, A4-R2-03.) Resume a paused worker before waiting
+  // for it: Pause() parks the worker inside Suspend(), so a suspended worker
+  // never observes worker_running_ = false and the Wait below (no timeout:
+  // XObject::Wait with a null timeout waits milliseconds::max()) never
+  // returns. Same pattern as XmaDecoder::Shutdown, which already does
+  // `if (paused_) Resume();` before waiting for its worker.
+  if (paused_) {
+    Resume();
+  }
   worker_thread_->Wait(0, 0, 0, nullptr);
   worker_thread_.reset();
 }
@@ -159,11 +168,34 @@ void CommandProcessor::InitializeShaderStorage(const std::filesystem::path& cach
                                                uint32_t title_id, bool blocking) {}
 
 void CommandProcessor::CallInThread(std::function<void()> fn) {
-  if (pending_fns_.empty() && system::XThread::IsInThread(worker_thread_.get())) {
+  // (Audit BL-1.) pending_fns_ is written here (any thread) and drained in
+  // WorkerThreadMain: guard the empty()+push with pending_fns_mutex_. The
+  // inline fast path must NOT run under the lock: fn() is arbitrary code
+  // and could call CallInThread again (deadlock). Decide under the lock,
+  // run outside it.
+  bool run_inline = false;
+  {
+    std::lock_guard<std::mutex> lock(pending_fns_mutex_);
+    if (pending_fns_.empty() && system::XThread::IsInThread(worker_thread_.get())) {
+      run_inline = true;
+    } else {
+      pending_fns_.push(std::move(fn));
+    }
+  }
+  if (run_inline) {
     fn();
   } else {
-    pending_fns_.push(std::move(fn));
+    // Wake the worker promptly: without this a queued fn waits for the
+    // worker's 5 ms event timeout (see the wait loop in WorkerThreadMain).
+    // write_ptr_index_event_ is created in the constructor, so it is
+    // non-null whenever CallInThread can run.
+    write_ptr_index_event_->Set();
   }
+}
+
+bool CommandProcessor::PendingFnsEmpty() {
+  std::lock_guard<std::mutex> lock(pending_fns_mutex_);
+  return pending_fns_.empty();
 }
 
 void CommandProcessor::ClearCaches() {}
@@ -205,10 +237,20 @@ void CommandProcessor::WorkerThreadMain() {
   }
 
   while (worker_running_) {
-    while (!pending_fns_.empty()) {
-      auto fn = std::move(pending_fns_.front());
-      pending_fns_.pop();
-      fn();
+    // (Audit BL-1.) Drain the queue to a local queue under the lock, then
+    // run the functions without holding it: a queued fn may itself call
+    // CallInThread (e.g. Pause's fence), which would deadlock on the lock.
+    {
+      std::queue<std::function<void()>> fns;
+      {
+        std::lock_guard<std::mutex> lock(pending_fns_mutex_);
+        fns.swap(pending_fns_);
+      }
+      while (!fns.empty()) {
+        auto fn = std::move(fns.front());
+        fns.pop();
+        fn();
+      }
     }
 
     uint32_t write_ptr_index = write_ptr_index_.load();
@@ -235,10 +277,11 @@ void CommandProcessor::WorkerThreadMain() {
           // Commands") and NEVER receives a user APC: every QueueUserCallback
           // producer (NtQueueApcThread, XThread::EnqueueApc/UnlockApc,
           // KernelState::TerminateTitle) targets guest XThreads only. The
-          // event is Set() by UpdateWritePointer and by Shutdown, so wake-ups
-          // are identical; pending_fns_ are drained at the top of the loop
-          // either way (worst case a queued fn waits the 5 ms timeout, as
-          // today).
+          // event is Set() by UpdateWritePointer, by Shutdown, and by
+          // CallInThread when it queues a fn, so wake-ups are identical;
+          // pending_fns_ are drained at the top of the loop either way (a
+          // queued fn wakes the worker promptly; the 5 ms timeout is only
+          // the fallback).
           rex::thread::Wait(write_ptr_index_event_.get(), false,
                             std::chrono::milliseconds(wait_time_ms));
         }
@@ -246,10 +289,10 @@ void CommandProcessor::WorkerThreadMain() {
         rex::thread::MaybeYield();
         loop_count++;
         write_ptr_index = write_ptr_index_.load();
-      } while (worker_running_ && pending_fns_.empty() &&
+      } while (worker_running_ && PendingFnsEmpty() &&
                (write_ptr_index == 0xBAADF00D || read_ptr_index_ == write_ptr_index));
       ReturnFromWait();
-      if (!worker_running_ || !pending_fns_.empty()) {
+      if (!worker_running_ || !PendingFnsEmpty()) {
         continue;
       }
     }
@@ -276,15 +319,40 @@ void CommandProcessor::Pause() {
   if (paused_) {
     return;
   }
+  // (Hunt v1.4.6 ronda 3, A4-R3-01.) The CP object exists from
+  // GraphicsSystem::SetupGuestGpu, but its worker thread only exists after
+  // Initialize() creates it; the old code queued the suspend fn and waited
+  // on the fence forever, because nobody drained pending_fns_. No worker
+  // yet: no-op without setting paused_.
+  if (!worker_thread_ || !worker_running_) {
+    return;
+  }
   paused_ = true;
 
   thread::Fence fence;
-  CallInThread([&fence]() {
-    fence.Signal();
-    thread::Thread::GetCurrentThread()->Suspend();
+  CallInThread([this, &fence]() {
+    // (A4-R3-02.) The fence wait below is bounded now, so this fn can run
+    // AFTER a later Resume() cleared paused_: suspending then would park
+    // the worker with nobody left to resume it. Only suspend while the
+    // pause is still in effect; signal the fence either way so the waiter
+    // never blocks on a skipped suspend.
+    if (paused_) {
+      fence.Signal();
+      thread::Thread::GetCurrentThread()->Suspend();
+    } else {
+      fence.Signal();
+    }
   });
 
-  fence.Wait();
+  if (!fence.WaitFor(std::chrono::milliseconds(1000))) {
+    // The worker is inside ExecutePrimaryBuffer (a long draw batch /
+    // shader compile) and has not drained pending_fns_ yet. paused_
+    // stays set, so the queued fn suspends it when it runs (the
+    // paused_ check above only skips the suspend if Resume() already
+    // ran), and Resume() unparks it. The UI thread returns instead of
+    // hanging.
+    REXGPU_WARN("CommandProcessor::Pause: worker did not park within 1000 ms; continuing paused");
+  }
 }
 
 void CommandProcessor::Resume() {
@@ -293,6 +361,9 @@ void CommandProcessor::Resume() {
   }
   paused_ = false;
 
+  if (!worker_thread_) {
+    return;
+  }
   worker_thread_->thread()->Resume();
 }
 
@@ -329,6 +400,20 @@ bool CommandProcessor::SetupContext() {
 void CommandProcessor::ShutdownContext() {}
 
 void CommandProcessor::InitializeRingBuffer(uint32_t ptr, uint32_t size_log2) {
+  // (Caza v1.4.6 ronda 4, A1-R4-05.) size_log2 comes from the guest
+  // (VdInitializeRingBuffer_entry, i32 widened to u32, so a negative
+  // guest value arrives huge). size_log2 + 3 >= 32 is shift UB in C++,
+  // and a bogus size would desync the ring. Real rings are ~2 MiB
+  // (size_log2 18); accept 10..24 (8 KiB..128 MiB) and reject the rest,
+  // keeping the previous valid size. The never-initialized case
+  // (primary_buffer_size_ == 0) is guarded in ExecutePrimaryBuffer.
+  if (size_log2 < 10 || size_log2 > 24) {
+    REXGPU_ERROR(
+        "CommandProcessor::InitializeRingBuffer: invalid size_log2 {} (expected 10..24); "
+        "keeping previous ring buffer size {}",
+        size_log2, primary_buffer_size_);
+    return;
+  }
   read_ptr_index_ = 0;
   primary_buffer_ptr_ = ptr;
   primary_buffer_size_ = uint32_t(1) << (size_log2 + 3);
@@ -341,6 +426,18 @@ void CommandProcessor::EnableReadPointerWriteBack(uint32_t ptr, uint32_t block_s
   // CP_RB_CNTL Ring Buffer Control 0x704
   // block_size = RB_BLKSZ, log2 of number of quadwords read between updates of
   //              the read pointer.
+  // (Caza v1.4.6 ronda 4, A1-R4-05.) block_size_log2 comes from the
+  // guest (VdEnableRingBufferRPtrWriteBack_entry, "6, usually — <=19").
+  // A value >= 32 is shift UB; a negative guest i32 arrives as a huge
+  // u32, so one upper-bound check rejects both. Out of range: keep the
+  // previous update frequency.
+  if (block_size_log2 > 19) {
+    REXGPU_ERROR(
+        "CommandProcessor::EnableReadPointerWriteBack: invalid block_size_log2 {} (expected "
+        "0..19); keeping previous read pointer update frequency {}",
+        block_size_log2, read_ptr_update_freq_);
+    return;
+  }
   read_ptr_update_freq_ = uint32_t(1) << block_size_log2 >> 2;
 }
 
@@ -632,6 +729,18 @@ void CommandProcessor::ReturnFromWait() {}
 uint32_t CommandProcessor::ExecutePrimaryBuffer(uint32_t read_index, uint32_t write_index) {
   SCOPE_profile_cpu_f("gpu");
 
+  // (Caza v1.4.6 ronda 4, A1-R4-05.) RingBuffer::set_read_offset /
+  // set_write_offset divide by capacity_: a zero capacity (ring never
+  // initialized, or an invalid size rejected by InitializeRingBuffer
+  // with no valid size yet, or a zero size restored from a save) would
+  // SIGFPE on the command processor thread. Refuse to execute instead.
+  if (!primary_buffer_size_) {
+    REXGPU_ERROR(
+        "CommandProcessor::ExecutePrimaryBuffer: primary ring buffer has zero size; refusing to "
+        "execute");
+    return write_index;
+  }
+
   // Execute commands!
   memory::RingBuffer reader(memory_->TranslatePhysical(primary_buffer_ptr_), primary_buffer_size_);
   reader.set_read_offset(read_index * sizeof(uint32_t));
@@ -653,6 +762,41 @@ uint32_t CommandProcessor::ExecutePrimaryBuffer(uint32_t read_index, uint32_t wr
 void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
   SCOPE_profile_cpu_f("gpu");
 
+  // (Caza v1.4.6, verificación profunda, FE-02.) RingBuffer::set_write_offset
+  // divides by capacity_: a zero count builds a zero-capacity ring, and
+  // the do...while below would still execute one packet even though
+  // read_count() == 0 (with capacity 0 it wraps to a huge value as
+  // read_offset_ grows), decoding guest dwords as packets until the
+  // reads leave the mapping. Twin of the primary buffer guard (ronda 4,
+  // A1-R4-05): refuse the empty indirect buffer instead. list_length
+  // comes guest-controlled from the INDIRECT_BUFFER packet (only masked
+  // to 20 bits), so 0 is a possible value. Placed before the depth
+  // check so the counter is never touched for a no-op call.
+  if (!count) {
+    REXGPU_ERROR(
+        "CommandProcessor::ExecuteIndirectBuffer: indirect buffer has zero length; refusing to "
+        "execute");
+    return;
+  }
+
+  // (Caza v1.4.6 ronda 4, A1-R4-03.) Indirect buffers recurse through
+  // ExecutePacketType3_INDIRECT_BUFFER -> ExecuteIndirectBuffer, with
+  // no depth limit: a cyclic indirect buffer (A -> B -> A, or one
+  // pointing at itself) recursed until the 128 KiB command processor
+  // thread stack overflowed. Real games nest at most 1-2 deep, so cap
+  // the nesting at 8 and fail the packet instead of recursing further.
+  // The counter is a plain member: indirect-buffer execution is
+  // synchronous on the single command processor worker thread.
+  static constexpr uint32_t kMaxIndirectBufferDepth = 8;
+  if (indirect_buffer_depth_ >= kMaxIndirectBufferDepth) {
+    REXGPU_ERROR(
+        "**** INDIRECT RINGBUFFER: indirect buffer nesting depth {} reached; refusing to "
+        "recurse (cyclic indirect buffer?)",
+        kMaxIndirectBufferDepth);
+    return;
+  }
+  ++indirect_buffer_depth_;
+
   // Execute commands!
   memory::RingBuffer reader(memory_->TranslatePhysical(ptr), count * sizeof(uint32_t));
   reader.set_write_offset(count * sizeof(uint32_t));
@@ -664,9 +808,21 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
       break;
     }
   } while (reader.read_count());
+
+  --indirect_buffer_depth_;
 }
 
 void CommandProcessor::ExecutePacket(uint32_t ptr, uint32_t count) {
+  // (Caza v1.4.6, verificación profunda, FE-02.) Same zero-count guard
+  // as ExecuteIndirectBuffer above: a zero count builds a zero-capacity
+  // ring and the do...while below would still execute one packet
+  // (read_count() wraps with capacity 0). This overload has no callers
+  // in the tree today, but the guard costs nothing and keeps any future
+  // caller from hitting the same runaway loop.
+  if (!count) {
+    return;
+  }
+
   // Execute commands!
   memory::RingBuffer reader(memory_->TranslatePhysical(ptr), count * sizeof(uint32_t));
   reader.set_write_offset(count * sizeof(uint32_t));
@@ -1054,7 +1210,18 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
           // User wants it fast and dangerous.
           rex::thread::MaybeYield();
         } else {
-          rex::thread::Sleep(std::chrono::milliseconds(wait / 0x100));
+          // (Second sweep, V-02.) `wait` is a raw guest uint32_t from the
+          // WAIT_REG_MEM packet: uncapped, wait/0x100 ms sleeps up to
+          // ~4.6 h (wait == 0xFFFFFFFF) before the condition is re-polled,
+          // wedging the whole command processor even after the condition
+          // becomes true -- nothing wakes this sleep early, and
+          // PrepareForWait/ReturnFromWait are no-ops. The sleep is only a
+          // poll-interval throttle, so cap it: the condition is simply
+          // re-checked sooner, which can only make the CP more
+          // responsive. 16 ms is one frame at 60 fps.
+          constexpr uint32_t kMaxWaitSleepMs = 16;
+          rex::thread::Sleep(std::chrono::milliseconds(
+              std::min(wait / 0x100, kMaxWaitSleepMs)));
         }
         rex::thread::SyncMemory();
         ReturnFromWait();
@@ -1587,9 +1754,41 @@ bool CommandProcessor::ExecutePacketType3_IM_LOAD_IMMEDIATE(memory::RingBuffer* 
   uint32_t start_size = dword1;
   uint32_t start = start_size >> 16;
   uint32_t size_dwords = start_size & 0xFFFF;  // dwords
-  assert_true(start == 0);
-  assert_true(reader->read_count() >= size_dwords * 4);
-  assert_true(count - 2 >= size_dwords);
+  // (Caza v1.4.6 ronda 4, A1-R4-02.) The three bounds below used to be
+  // assert_true only, which is a no-op in Release (NDEBUG): a malformed
+  // packet with size_dwords larger than the packet would make LoadShader
+  // hash and copy up to 256 KiB linearly from read_ptr() — past the end
+  // of the packet, across the ring wrap, and possibly past the ring
+  // allocation (host SIGSEGV) — and AdvanceRead would then skip over
+  // the next packet, desyncing the ring. Validate for real and fail
+  // the packet. ExecutePacketType3 already checked read_count() >=
+  // count * 4 on entry, and the two dwords above were consumed, so the
+  // shader bytes must fit in the remaining count - 2 dwords of this
+  // packet (count < 2 underflows the subtraction, hence the explicit
+  // check) and in the bytes left in the ring.
+  if (start != 0) {
+    REXGPU_ERROR(
+        "ExecutePacketType3_IM_LOAD_IMMEDIATE: unsupported non-zero start {} (packet count {})",
+        start, count);
+    return false;
+  }
+  // count < 2 would underflow the subtraction, so compute the payload
+  // with the guard instead of inlining count - 2.
+  const uint32_t payload_dwords = count >= 2 ? count - 2 : 0;
+  if (size_dwords > payload_dwords) {
+    REXGPU_ERROR(
+        "ExecutePacketType3_IM_LOAD_IMMEDIATE: shader size {} dwords exceeds packet payload {} "
+        "dwords (packet count {})",
+        size_dwords, payload_dwords, count);
+    return false;
+  }
+  if (reader->read_count() < size_dwords * sizeof(uint32_t)) {
+    REXGPU_ERROR(
+        "ExecutePacketType3_IM_LOAD_IMMEDIATE: shader size {} dwords exceeds {} bytes left in "
+        "ring",
+        size_dwords, reader->read_count());
+    return false;
+  }
   auto shader = LoadShader(shader_type, uint32_t(reader->read_ptr()),
                            reinterpret_cast<uint32_t*>(reader->read_ptr()), size_dwords);
   switch (shader_type) {

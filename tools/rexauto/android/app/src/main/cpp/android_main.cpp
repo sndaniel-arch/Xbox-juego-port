@@ -63,6 +63,7 @@
 #include <rex/main_android.h>
 #include <rex/memory.h>
 #include <rex/platform.h>
+#include <rex/runtime.h>
 #include <rex/thread.h>
 #include <rex/ui/windowed_app.h>
 #include <rex/ui/windowed_app_context_sdl.h>
@@ -117,6 +118,73 @@ std::vector<std::string> ReadSettingsArgs(const std::string& path) {
     out.emplace_back("--" + line);
   }
   return out;
+}
+
+// (Hunt v1.4.6, R-A-M4.) Warn about settings.txt lines whose key names no
+// registered cvar. Must run AFTER the runtime exists (all modules, incl. the
+// GPU plugin, have registered their cvars by then): at cvar::Init time most
+// GPU/kernel cvars are not registered yet, so checking there would warn for
+// every legitimate vulkan_* line. A key that registers even later still
+// applies (cvar::Init stashes it as a pending value), so the message says
+// "not registered yet", not "unknown".
+void LogUnknownSettingsCvars(const std::vector<std::string>& settings_args) {
+  for (const auto& arg : settings_args) {
+    if (arg.size() < 3 || arg[0] != '-' || arg[1] != '-') continue;
+    const auto eq = arg.find('=');
+    const std::string name =
+        arg.substr(2, eq == std::string::npos ? std::string::npos : eq - 2);
+    if (name.empty()) continue;
+    if (!rex::cvar::GetFlagInfo(name)) {
+      REXLOG_WARN("settings.txt: no cvar named '{}' is registered yet "
+                  "(typo? the line has no effect unless a cvar with that "
+                  "name registers later)",
+                  name);
+    }
+  }
+}
+
+// (Audit run #16, J-18.) The user's orientation choice lives in the
+// launcher's SharedPreferences ("graphics" prefs, key "orientation":
+// "landscape" | "portrait" | "auto", GraphicsSettings.java) -- the same
+// file MainActivity.applyOrientation() reads, with the same mapping:
+// landscape -> fixed landscape, portrait -> portrait, auto -> no hint
+// (SDL's empty hint + resizable window resolves to FULL_USER, i.e. follow
+// the device rotation, exactly what "auto" means). The old code hardcoded
+// "LandscapeLeft" here, so a user who chose portrait or auto still got a
+// landscape request from SDL on every window (re)creation -- the Java side
+// overrode it in setOrientationBis, but only after SDL had already asked.
+// Reading the prefs XML directly is the only channel available to native
+// code: orientation is exported neither to settings.txt nor to any
+// cvar/env. Any failure (no file yet, unparsable, unknown value) falls
+// back to "LandscapeLeft", i.e. today's behavior. SharedPreferences
+// writes atomically (temp file + rename), so a concurrent Java write can
+// only show the old or the new value, never a torn one.
+std::string ReadOrientationHint(const std::string& internal_dir) {
+  std::string base = internal_dir;
+  while (!base.empty() && base.back() == '/') base.pop_back();
+  const size_t slash = base.find_last_of('/');
+  if (slash == std::string::npos) return "LandscapeLeft";
+  // SDL_GetAndroidInternalStoragePath() is <app>/files; shared_prefs is
+  // its sibling.
+  const std::string prefs_path = base.substr(0, slash) + "/shared_prefs/graphics.xml";
+  std::ifstream in(prefs_path, std::ios::binary);
+  if (!in) return "LandscapeLeft";
+  std::string line;
+  while (std::getline(in, line)) {
+    // SharedPreferences XML, one entry per line:
+    // <string name="orientation">portrait</string>
+    const size_t key_pos = line.find("name=\"orientation\"");
+    if (key_pos == std::string::npos) continue;
+    const size_t value_begin = line.find('>', key_pos);
+    if (value_begin == std::string::npos) break;
+    const size_t value_end = line.find('<', value_begin + 1);
+    if (value_end == std::string::npos) break;
+    const std::string value = line.substr(value_begin + 1, value_end - value_begin - 1);
+    if (value == "portrait") return "Portrait";
+    if (value == "auto") return "";
+    return "LandscapeLeft";
+  }
+  return "LandscapeLeft";
 }
 
 std::string QueryNativeLibraryDir() {
@@ -205,7 +273,7 @@ void CrashHandler(int sig, siginfo_t* info, void* uctx) {
   static volatile sig_atomic_t entered = 0;
   if (!entered) {
     entered = 1;
-    int fd = open(g_crash_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    int fd = open(g_crash_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
     if (fd >= 0) {
       CrashWrite(fd, REX_APP_NAME " native crash\nsignal: ");
       const char* name = sig == SIGSEGV ? "SIGSEGV (access violation)" :
@@ -263,7 +331,12 @@ void InstallCrashReporter(const std::string& log_dir) {
       try { std::rethrow_exception(ex); }
       catch (const std::exception& e) {
         __android_log_print(ANDROID_LOG_ERROR, REX_APP_NAME, "uncaught exception: %s", e.what());
-        int fd = open(g_crash_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        // (Audit run #16, M-11.) O_APPEND, not O_TRUNC: std::abort() below
+        // raises SIGABRT, and CrashHandler appends the backtrace to this
+        // same file -- with O_TRUNC here AND there, the handler wiped the
+        // exception message, the one line that names the failure. crash.txt
+        // is removed at every fresh launch, so appends never mix runs.
+        int fd = open(g_crash_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
         if (fd >= 0) { CrashWrite(fd, "uncaught exception: "); CrashWrite(fd, e.what()); CrashWrite(fd, "\n"); close(fd); }
       } catch (...) {}
     }
@@ -614,11 +687,17 @@ int RunAndroidApp() {
   // resolves to SCREEN_ORIENTATION_FULL_USER — which follows the user's
   // rotation lock instead of forcing landscape, so the first surface is
   // born vertical and the title renders letterboxed into a short band.
-  // Setting the orientations hint here makes SDL request fixed LANDSCAPE
-  // instead, on every window (re)creation (incl. each
-  // SDL_SetWindowFullscreen). MainActivity.setOrientationBis applies the
-  // same choice on the Java side as a second layer.
-  SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft");
+  // The orientations hint below makes SDL request the orientation the user
+  // chose in the graphics settings instead (landscape by default), on
+  // every window (re)creation (incl. each SDL_SetWindowFullscreen).
+  // MainActivity.setOrientationBis applies the same choice on the Java
+  // side as a second layer.
+  // (Audit run #16, J-18.) The hint itself is set after
+  // SDL_GetAndroidInternalStoragePath(), below: it reads the user's
+  // setting from the "graphics" SharedPreferences (ReadOrientationHint),
+  // which needs the internal dir. The hint only matters before the window
+  // is created (SDLWindowedAppContext::Initialize), so setting it there
+  // is still in time.
 
   // (Ronda 9, auditor E — R9-E3.) El fallback del external dir vive
   // aquí arriba, antes de SDL_InitSubSystem: el cuarto fallo limpio de
@@ -649,6 +728,17 @@ int RunAndroidApp() {
 
   const std::string game_root = ReadTrimmedFile(external_dir + "/" + kConfigFileName);
   const char* internal_c = SDL_GetAndroidInternalStoragePath();
+  // (Audit run #16, J-18.) Orientation hint from the user's graphics
+  // setting (ReadOrientationHint above): landscape by default (the v1.3
+  // fix -- an empty hint lets the first surface be born vertical), the
+  // user's portrait/auto choice otherwise. Empty means "auto": leave the
+  // hint unset so SDL falls back to FULL_USER, matching the Java side.
+  {
+    const std::string orientations_hint = ReadOrientationHint(internal_c ? internal_c : "");
+    if (!orientations_hint.empty()) {
+      SDL_SetHint(SDL_HINT_ORIENTATIONS, orientations_hint.c_str());
+    }
+  }
   // (Ronda 6, auditor E — R6-E3.) Resolve the log dir, wipe the stale
   // markers and install the crash reporter BEFORE loading the custom
   // driver: the old order did it after LoadCustomVulkanDriver, so a crash
@@ -724,8 +814,23 @@ int RunAndroidApp() {
       int asset_fd = -1;
       std::int64_t asset_offset = 0, asset_length = 0;
       if (rexport::StfsAssetFd(&asset_fd, &asset_offset, &asset_length)) {
-        rex::filesystem::SetStfsAssetSource(asset_fd, uint64_t(asset_offset),
-                                            uint64_t(asset_length));
+        // (Hunt v1.4.6, A2-R6-07.) SetStfsAssetSource now reports
+        // failure (dup() with the fd table full): abort the launch with
+        // a clean startup-failure report instead of logging success and
+        // letting SetupVfs "succeed" with no game mounted, which only
+        // surfaced later as a generic LoadXexImage failure.
+        if (!rex::filesystem::SetStfsAssetSource(asset_fd, uint64_t(asset_offset),
+                                                 uint64_t(asset_length))) {
+          ALOGE("game root is %s but the STFS asset fd=%d could not be stored "
+                "(see childoflight.log) - the game cannot start",
+                game_root.c_str(), asset_fd);
+          WriteStartupFailureReport(
+              log_dir, "STFS asset fd could not be stored",
+              "SetStfsAssetSource failed (dup() of the APK asset fd failed, "
+              "most likely the fd table is full). See the REXFS_ERROR line "
+              "in childoflight.log just above; it carries the errno.");
+          return EXIT_FAILURE;
+        }
         ALOGI("game root is %s - STFS asset fd=%d offset=%lld length=%lld",
               game_root.c_str(), asset_fd, static_cast<long long>(asset_offset),
               static_cast<long long>(asset_length));
@@ -762,7 +867,10 @@ int RunAndroidApp() {
   // the vsync worker should sleep, not spin.
   args.emplace_back("--ignore_thread_affinities=true");
   args.emplace_back("--ignore_thread_priorities=true");
-  args.emplace_back("--log_flush_interval=5");  // batch log writes
+  args.emplace_back("--log_flush_interval=1");  // (Hunt v1.4.6, R-A-M2.) Was 5:
+  // up to 5 s of log sat unflushed before a crash, and the crash report is
+  // often the only diagnosis. 1 s loses at most 1 s; spdlog flush_every(1s)
+  // costs one periodic flush, far less than 5 s of lost diagnosis.
   // Present frames that used placeholder pipelines instead of dropping them:
   // the skip (default true) drops EVERY frame that still has an uncompiled
   // shader, so during shader warm-up whole frames vanish instead of showing
@@ -770,13 +878,29 @@ int RunAndroidApp() {
   // while the cache warms up, but it stops the frame drops. Overridable
   // from settings.txt.
   args.emplace_back("--vulkan_async_skip_incomplete_frames=false");
-  // Only one pipeline-creation worker on phones: several workers saturate
-  // mobile drivers (up to crash/OOM); the cvar defaults to -1 (6 threads
-  // on this phone) and is set nowhere else. Overridable from settings.txt.
-  args.emplace_back("--vulkan_pipeline_creation_threads=1");
-  for (auto& a : ReadSettingsArgs(external_dir + "/" + kSettingsFileName)) {
+  // (Audit run #16, M-8.) Two pipeline-creation workers: with one, every
+  // new-zone shader compiles serially while the game shows placeholders
+  // (the long black/placeholder phase in cold starts). The cvar defaults
+  // to -1 (6 threads on this phone: logical_processor_count * 3/4) and is
+  // set nowhere else; the old value 1 was a deliberate guard ("several
+  // workers saturate mobile drivers, up to crash/OOM"), so this raises it
+  // by one worker only -- each worker is pinned to the big cores (2x A76
+  // here) and compiles one pipeline at a time, so memory stays bounded by
+  // two in-flight pipelines. If the phone shows driver crashes or OOM
+  // during shader warm-up, set vulkan_pipeline_creation_threads=1 in
+  // settings.txt (it overrides this arg). Phone verification required:
+  // CI cannot tell whether 2 workers is safe on this driver.
+  args.emplace_back("--vulkan_pipeline_creation_threads=2");
+  // (Hunt v1.4.6, R-A-M4.) Keep the settings.txt lines so they can be
+  // checked against the registered cvars once the runtime exists (below):
+  // a typo'd key used to die silently -- cvar::Init stashes unknown
+  // --options as pending values and only a later-registered cvar ever
+  // applies them, so an unknown key never produced any feedback at all.
+  const std::vector<std::string> settings_args =
+      ReadSettingsArgs(external_dir + "/" + kSettingsFileName);
+  for (const auto& a : settings_args) {
     ALOGI("setting: %s", a.c_str());
-    args.emplace_back(std::move(a));
+    args.emplace_back(a);
   }
 
   std::vector<char*> argv_ptrs;
@@ -784,9 +908,18 @@ int RunAndroidApp() {
   for (auto& arg : args) argv_ptrs.push_back(arg.data());
 
   auto remaining = rex::cvar::Init(static_cast<int>(argv_ptrs.size()), argv_ptrs.data());
-  (void)remaining;
   rex::cvar::ApplyEnvironment();
   rex::InitLoggingEarly();
+
+  // (Hunt v1.4.6, R-A-M4.) cvar::Init returns the arguments it did NOT
+  // consume: positionals. argv[0] (the app name) is expected; anything
+  // else is not a setting and was silently dropped before.
+  for (const auto& arg : remaining) {
+    if (arg == kAppIdentifier) continue;
+    REXLOG_WARN("android_main: ignoring unexpected positional argument '{}' "
+                "(settings.txt lines must be key=value)",
+                arg);
+  }
 
   REXLOG_INFO("android_main: app={} external_dir={} game_root={}", kAppIdentifier,
               external_dir, game_root);
@@ -816,6 +949,11 @@ int RunAndroidApp() {
     std::unique_ptr<rex::ui::WindowedApp> app = creator(app_context);
     if (app->OnInitialize()) {
       rexport::gamepad::EnsureVirtualPadAttached();
+      // (Hunt v1.4.6, R-A-M4.) The runtime exists now, so every cvar the
+      // game can ever set is registered: a settings.txt key still unknown
+      // here is a typo (or a hand-added line for a module that never
+      // loads), and the player finally hears about it in childoflight.log.
+      LogUnknownSettingsCvars(settings_args);
       result = app_context.RunMainMessageLoop();
     } else {
       REXLOG_ERROR("OnInitialize failed - see earlier errors");
@@ -833,6 +971,41 @@ int RunAndroidApp() {
 }
 
 }  // namespace
+
+// --- pause/resume from the Android lifecycle (hunt v1.4.6, A4-R6-01) ------
+// MainActivity.onPause/onResume (and onStop/onStart in multi-window) call
+// these via JNI. They reach the runtime through the global
+// Runtime::instance() (set in Runtime::Setup, cleared in ~Runtime): null
+// before OnInitialize / after teardown, in which case nothing is running
+// yet and this is a no-op. Pause()/Resume() are virtual no-ops on the
+// IAudioSystem/IGraphicsSystem interfaces, so this compiles against the
+// interfaces with no link dependency on the concrete systems (SDL audio
+// driver, GPU plugin).
+// Ordering: pause graphics first (command processor + vblank), then audio;
+// resume in the reverse order. Both Pause() calls can block waiting for
+// their worker threads to reach a safe point (audio pause_fence_); if a
+// worker is stuck inside a guest callback with no orderly exit, onPause
+// blocks -- the same pre-existing risk class as AudioSystem::Shutdown's
+// Terminate(0) fallback. Phone verification required.
+extern "C" {
+
+JNIEXPORT void JNICALL
+Java_com_rexauto_port_MainActivity_nativePauseEmulation(JNIEnv* /*env*/, jclass /*clazz*/) {
+  rex::Runtime* runtime = rex::Runtime::instance();
+  if (!runtime) return;
+  if (auto* graphics_system = runtime->graphics_system()) graphics_system->Pause();
+  if (auto* audio_system = runtime->audio_system()) audio_system->Pause();
+}
+
+JNIEXPORT void JNICALL
+Java_com_rexauto_port_MainActivity_nativeResumeEmulation(JNIEnv* /*env*/, jclass /*clazz*/) {
+  rex::Runtime* runtime = rex::Runtime::instance();
+  if (!runtime) return;
+  if (auto* audio_system = runtime->audio_system()) audio_system->Resume();
+  if (auto* graphics_system = runtime->graphics_system()) graphics_system->Resume();
+}
+
+}  // extern "C"
 
 int main(int argc, char* argv[]) {
   (void)argc;

@@ -338,7 +338,15 @@ bool Runtime::SetupVfs() {
 
   if (!game_mounted) {
     if (game_data_root_.empty()) {
-      if (stfs_attempted) {
+      // (Hunt v1.4.6, A2-R6-07.) stfs_attempted covers "source delivered
+      // and mount failed". StfsAssetSourceAttempted() also covers "source
+      // delivery itself failed" (dup() failed in SetStfsAssetSource):
+      // either way an asset-backed game was intended and nothing is
+      // mounted, so this is a hard error, not the historical "no root
+      // specified, skipping VFS setup" success. (android_main already
+      // aborts on a failed delivery; this is the defense in depth for
+      // any other caller that reaches SetupVfs without a stored source.)
+      if (stfs_attempted || rex::filesystem::StfsAssetSourceAttempted()) {
         // The bundled STFS asset was supposed to be the game and its mount
         // failed: report it here instead of "succeeding" with nothing
         // mounted and failing later at LoadXexImage with a generic error.
@@ -349,8 +357,16 @@ bool Runtime::SetupVfs() {
       return true;
     }
 
-    auto abs_game_root = std::filesystem::absolute(game_data_root_);
-    if (!std::filesystem::exists(abs_game_root)) {
+    // (Hunt v1.4.6, A2-R3-16.) Non-throwing absolute()/exists(): keep the
+    // path as given when it cannot be absolutized; a stat error reads as
+    // "does not exist", which is the existing failure path below.
+    std::error_code abs_ec;
+    auto abs_game_root = std::filesystem::absolute(game_data_root_, abs_ec);
+    if (abs_ec) {
+      abs_game_root = game_data_root_;
+    }
+    std::error_code exists_ec;
+    if (!std::filesystem::exists(abs_game_root, exists_ec)) {
       REXSYS_ERROR("Runtime::SetupVfs: game_data_root does not exist: {}", abs_game_root.string());
       return false;
     }
@@ -376,8 +392,15 @@ bool Runtime::SetupVfs() {
 
   // Mount update_data_root as update:\ if provided
   if (!update_data_root_.empty()) {
-    auto abs_update_root = std::filesystem::absolute(update_data_root_);
-    if (std::filesystem::exists(abs_update_root)) {
+    // (Hunt v1.4.6, A2-R3-16.) Same non-throwing absolute()/exists() as
+    // the game root above.
+    std::error_code abs_ec;
+    auto abs_update_root = std::filesystem::absolute(update_data_root_, abs_ec);
+    if (abs_ec) {
+      abs_update_root = update_data_root_;
+    }
+    std::error_code exists_ec;
+    if (std::filesystem::exists(abs_update_root, exists_ec)) {
       auto update_mount = "\\Device\\Harddisk0\\PartitionUpdate";
       auto update_device =
           std::make_unique<rex::filesystem::HostPathDevice>(update_mount, abs_update_root, true);

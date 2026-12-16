@@ -300,6 +300,10 @@ void TextureCache::CompletedSubmissionUpdated(uint64_t completed_submission_inde
     }
     ++destroyed_count;
     destroyed_host_memory_usage += texture->GetHostMemoryUsage();
+    // (Hunt v1.4.6 round 5, T-R5-09.) Let subclasses prune per-key side
+    // state (Vulkan placeholder / ETC2-failure / DXT1-alpha maps) for the
+    // evicted key before the texture is gone.
+    OnTextureEvicted(texture->key());
     // Remove the texture from the map and destroy it via its unique_ptr.
     auto found_texture_it = textures_.find(texture->key());
     assert_true(found_texture_it != textures_.end());
@@ -471,11 +475,46 @@ bool TextureCache::PrepareTextureLoad(Texture& texture, PendingTextureLoad& pend
     // reuses stale ring-buffer frames. This applies to all k_8/k_8_8
     // textures, with linear (untiled) surfaces handled by the dedicated
     // linear upload path in D3D12TextureCache.
+    // (Ronda 5, C-R5-04.) Only force it when the guest actually wrote to
+    // the surface since the last upload. The old code called WatchCallback
+    // unconditionally, so EVERY linear k_8/k_8_8 texture -- static fonts,
+    // UI, shadows included -- paid a full guest->host memcpy + staging +
+    // upload on every draw that bound it. That is no longer needed: after
+    // each upload MakeUpToDateAndWatch installs a page watch, and
+    // MakeRangeValid enables the physical-memory access callbacks on the
+    // uploaded pages, so a CPU write to the ring buffer faults into
+    // MemoryInvalidationCallback, fires the watch, and leaves the pages
+    // invalid. IsRangeValid() is false exactly in that case (and also
+    // when a write raced the last upload, between the memcpy and the
+    // watch reinstall -- the one hole the unconditional force used to
+    // paper over). When the pages are still valid, the host texture
+    // already holds the current guest data and there is nothing to
+    // re-upload. The key_changed=true force for these bindings in
+    // RequestTextures is deliberately KEPT: it guards the descriptor
+    // against a texture that was evicted and recreated, which the
+    // upload gate cannot see.
     if (streaming_8bit) {
-      if (texture.GetGuestBaseSize()) {
+      if (texture.GetGuestBaseSize() &&
+          !shared_memory().IsRangeValid(texture_key.base_page << 12,
+                                        texture.GetGuestBaseSize())) {
+        // (Hunt v1.4.6 round 7, A2-R7-01.) Disarm the live watch BEFORE
+        // the manual WatchCallback: WatchCallback only nulls the handle,
+        // so without this the WatchRange would stay registered in
+        // SharedMemory with its handle lost (orphan: forced re-uploads, a
+        // slow leak of ranges for textures the guest never rewrites
+        // again, and a use-after-free if the texture is destroyed before
+        // the next write fires it). The handle is known live here -- the
+        // global lock is held, so FireWatches cannot fire it
+        // concurrently -- and DisarmWatch is a no-op when it already
+        // fired (handle null).
+        texture.DisarmWatch(global_lock, false);
         texture.WatchCallback(global_lock, false);
       }
-      if (texture.GetGuestMipsSize()) {
+      if (texture.GetGuestMipsSize() &&
+          !shared_memory().IsRangeValid(texture_key.mip_page << 12,
+                                        texture.GetGuestMipsSize())) {
+        // (Hunt v1.4.6 round 7, A2-R7-01.) Same as above, mips range.
+        texture.DisarmWatch(global_lock, true);
         texture.WatchCallback(global_lock, true);
       }
       base_outdated = base_outdated || texture.base_outdated(global_lock);
@@ -557,9 +596,14 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
   }
 
   // Update the texture keys and the textures.
+  // (Audit A1-R6-02.) Reuse the scratch vectors instead of allocating per
+  // draw; clear() keeps the capacity for the next draw.
   uint32_t bindings_changed = 0;
-  std::vector<PendingTextureLoad> pending_texture_loads;
-  std::vector<PendingSharedMemoryRange> pending_shared_memory_ranges;
+  std::vector<PendingTextureLoad>& pending_texture_loads = pending_texture_loads_scratch_;
+  std::vector<PendingSharedMemoryRange>& pending_shared_memory_ranges =
+      pending_shared_memory_ranges_scratch_;
+  pending_texture_loads.clear();
+  pending_shared_memory_ranges.clear();
   auto queue_pending_texture_load = [&](Texture* texture) {
     if (texture == nullptr) {
       return;
@@ -694,7 +738,9 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
                     uint32_t(pending_shared_memory_ranges.size()));
 
   bool batched_shared_memory_request_succeeded = true;
-  std::vector<std::pair<uint32_t, uint32_t>> pending_shared_memory_range_pairs;
+  std::vector<std::pair<uint32_t, uint32_t>>& pending_shared_memory_range_pairs =
+      pending_shared_memory_range_pairs_scratch_;
+  pending_shared_memory_range_pairs.clear();
   if (!pending_shared_memory_ranges.empty()) {
     pending_shared_memory_range_pairs.reserve(pending_shared_memory_ranges.size());
     for (const PendingSharedMemoryRange& pending_range : pending_shared_memory_ranges) {
@@ -790,11 +836,20 @@ TextureCache::Texture::Texture(TextureCache& texture_cache, const TextureKey& ke
 }
 
 TextureCache::Texture::~Texture() {
-  if (mips_watch_handle_) {
-    texture_cache().shared_memory().UnwatchMemoryRange(mips_watch_handle_);
-  }
-  if (base_watch_handle_) {
-    texture_cache().shared_memory().UnwatchMemoryRange(base_watch_handle_);
+  // (Hunt v1.4.6 round 8, A2-R8-01.) Disarm under the global critical
+  // region, covering the handle read AND the unwatch: without the lock a
+  // guest write can fire the watch between the read and the unwatch, and
+  // UnwatchMemoryRange would then unlink the same WatchRange a second
+  // time (it is not idempotent). The lock is the single process-wide
+  // recursive mutex (rex::thread::global_critical_region::mutex()), so
+  // taking it here cannot deadlock against FireWatches or any other
+  // holder of the same lock, and the scope covers only the disarm -- the
+  // usage-list unlink below runs unlocked, as before. Reuses DisarmWatch
+  // (same API as the R7-01 call site), which nulls each handle.
+  {
+    auto global_lock = rex::thread::global_critical_region::AcquireDirect();
+    DisarmWatch(global_lock, true);
+    DisarmWatch(global_lock, false);
   }
 
   if (in_usage_list_) {
@@ -857,6 +912,29 @@ void TextureCache::Texture::MarkAsUsed() {
   used_next_ = nullptr;
   texture_cache_.texture_used_last_->used_next_ = this;
   texture_cache_.texture_used_last_ = this;
+}
+
+void TextureCache::Texture::DisarmWatch(
+    [[maybe_unused]] const std::unique_lock<std::recursive_mutex>& global_lock, bool is_mip) {
+  // (Hunt v1.4.6 round 7, A2-R7-01.) Same API as ~Texture above: the
+  // caller holds the global critical region (see cache.h), so a non-null
+  // handle means the range is still registered -- the only paths that
+  // null it (WatchCallback via FireWatches, and this function) run under
+  // the same lock, so no fire can interleave between the read and the
+  // unwatch, and a null handle is never unlinked twice.
+  // (Hunt v1.4.6 round 8, A2-R8-02.) Correction to the R7-01 comment:
+  // FireWatches calls the callback FIRST and unlinks the range AFTER it
+  // (shared_memory.cpp:249-251). The old comment had the order
+  // backwards; the safety here comes from the lock, not from the order.
+  // UnwatchMemoryRange unlinks the range and returns it to the free
+  // list, so after this the handle is null AND the range is gone:
+  // MakeUpToDateAndWatch can install a fresh watch, and destroying the
+  // texture can no longer leave an orphan behind.
+  SharedMemory::WatchHandle& watch_handle = is_mip ? mips_watch_handle_ : base_watch_handle_;
+  if (watch_handle) {
+    texture_cache().shared_memory().UnwatchMemoryRange(watch_handle);
+    watch_handle = nullptr;
+  }
 }
 
 void TextureCache::Texture::WatchCallback(
@@ -1247,6 +1325,19 @@ void TextureCache::ScaledResolveGlobalWatchCallback(
     while (rex::bit_scan_forward(resolve_l2_block, &resolve_block_relative_index)) {
       resolve_l2_block &= ~(UINT64_C(1) << resolve_block_relative_index);
       uint32_t resolve_block_index = (i << 6) + resolve_block_relative_index;
+      // (Hunt v1.4.6 round 5, T-R5-10.) With pre_mask_resolve_l2_block
+      // false the L2 word above still holds bits for blocks OUTSIDE the
+      // written range, and the keep-bits below are 0 for any block that
+      // is neither first nor last -- so those blocks' scaled-resolve
+      // marks would be cleared for pages the CPU never touched, and the
+      // textures backed by them would reload stale (unresolved) guest
+      // data. Skip out-of-range blocks outright, so the result no longer
+      // depends on the cvar. With the cvar true this is a no-op: those
+      // bits are already masked out of the word above.
+      if (resolve_block_index < resolve_block_first ||
+          resolve_block_index > resolve_block_last) {
+        continue;
+      }
       uint32_t resolve_keep_bits = 0;
       if (resolve_block_index == resolve_block_first) {
         resolve_keep_bits |= (UINT32_C(1) << (resolve_page_first & 31)) - 1;

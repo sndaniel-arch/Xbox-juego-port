@@ -9,8 +9,10 @@ import android.os.Build;
 import org.json.JSONObject;
 
 import java.io.BufferedInputStream;
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.FileReader;
 import java.io.FileWriter;
 import java.io.IOException;
 import java.io.InputStream;
@@ -81,11 +83,17 @@ public final class GpuDriver {
      * Mali GPU (PanVK target). Heuristic on Build fields: MediaTek Helio /
      * Dimensity (mt67xx/mt68xx/mt69xx), Exynos, Tensor and Kirin SoCs all
      * ship Mali GPUs, but none of their Build strings contains "mali", so
-     * the SoC families are matched instead. A Mali SoC outside this list is
-     * a false negative — the driver dialog stays reachable anyway, because
-     * {@link #supportsCustomDriver} only excludes GPUs positively known
-     * NOT to work (PowerVR/Apple); the loader falls back to the system
-     * driver when a custom .so fails to load, so showing the option is safe.
+     * the SoC families are matched instead. (Hunt v1.4.6 ronda 3,
+     * A4-R3-06 — the single fix for the duplicate A1-R3-06.) The old list
+     * missed Mali on Unisoc (ums512/ums9230), Rockchip (rk3588/rk3566)
+     * and Amlogic (s905/sm1/g12/sc2), and on API < 31 Build.SOC_MODEL is
+     * unavailable so only HARDWARE/BOARD carry the SoC codename — the
+     * families below are matched on those fields too. A Mali SoC outside
+     * this list is still a false negative — the driver dialog stays
+     * reachable anyway, because {@link #supportsCustomDriver} only
+     * excludes GPUs positively known NOT to work (PowerVR/Apple); the
+     * loader falls back to the system driver when a custom .so fails to
+     * load, so showing the option is safe.
      * toLowerCase(Locale.ROOT): same Turkish-locale reason as isAdreno().
      */
     public static boolean isMali() {
@@ -95,6 +103,10 @@ public final class GpuDriver {
         if (hw.contains("mt67") || hw.contains("mt68") || hw.contains("mt69")) return true; // MediaTek Helio/Dimensity
         if (hw.contains("exynos") || hw.contains("tensor") || hw.contains("gs20") || hw.contains("gs10")) return true;
         if (hw.contains("kirin") || hw.contains("hi36")) return true;
+        if (hw.contains("ums") || hw.contains("unisoc")) return true; // Unisoc (ums512, ums9230)
+        if (hw.contains("rk35") || hw.contains("rockchip")) return true; // Rockchip (rk3588, rk3566)
+        if (hw.contains("s905") || hw.contains("sm1") || hw.contains("g12") || hw.contains("sc2")
+                || hw.contains("amlogic")) return true; // Amlogic (s905, sm1, g12, sc2 families)
         return false;
     }
 
@@ -110,7 +122,14 @@ public final class GpuDriver {
         return !isKnownUnsupportedGpu();
     }
 
-    /** Driver family from the library name: "panvk", "turnip", or "unknown". */
+    /**
+     * Driver family from the library name: "panvk", "turnip", or "unknown".
+     * Library-name-only: it cannot tell the GameHub PanVK pack apart from
+     * real Turnip — that zip names its library libvulkan_freedreno.so
+     * (vulkan_device.cpp, R6-E1) — so isPanvk() below must not rely on
+     * this alone. Kept as the library-name signal for pickLibrary-style
+     * matching; the family decision lives in isPanvk(Info).
+     */
     public static String familyOfLibrary(String library) {
         if (library == null) return "unknown";
         String l = library.toLowerCase(Locale.ROOT);
@@ -124,9 +143,42 @@ public final class GpuDriver {
         return "unknown";
     }
 
-    /** True when this installed driver is a PanVK (Mesa/Mali) build. */
+    private static boolean containsPanvk(String s) {
+        if (s == null) return false;
+        String l = s.toLowerCase(Locale.ROOT);
+        return l.contains("panfrost") || l.contains("panvk");
+    }
+
+    /**
+     * True when this installed driver is a PanVK (Mesa/Mali) build.
+     * (Hunt v1.4.6 ronda 2, A4-R2-01.) The library name alone is NOT
+     * enough: the GameHub PanVK zip names its library
+     * libvulkan_freedreno.so, so familyOfLibrary() says "turnip" for a
+     * pack that really is PanVK, the R-A-M6 relax never fired, and the
+     * game could not boot on it (vulkan_device.cpp returns nullptr
+     * without fragmentStoresAndAtomics). There is no driverID to consult
+     * here — settings.txt is written before launch, and the driverID is
+     * only known natively after device creation — so the classifier uses
+     * the signals that ARE present at classification time, in the
+     * Info the zip's meta.json already carries:
+     *  1. a panvk/panfrost library name (as before);
+     *  2. a panvk/panfrost meta name, vendor or description;
+     *  3. a freedreno/turnip library name on a Mali GPU: Turnip is
+     *     Adreno-only, so a freedreno-named pack on Mali is the GameHub
+     *     PanVK pack (same ambiguity the native R6-E1 check already
+     *     accepts for those names). A genuine Turnip pack mis-installed
+     *     on Mali is harmless here: its .so cannot load on Mali, the
+     *     hook falls back to the system driver, which HAS the feature.
+     * "mesa" alone is deliberately NOT a signal: Mesa ships both
+     * Turnip and PanVK.
+     */
     public static boolean isPanvk(Info info) {
-        return info != null && "panvk".equals(familyOfLibrary(info.library));
+        if (info == null) return false;
+        if ("panvk".equals(familyOfLibrary(info.library))) return true;
+        if (containsPanvk(info.name) || containsPanvk(info.vendor)
+                || containsPanvk(info.description)) return true;
+        if ("turnip".equals(familyOfLibrary(info.library)) && isMali()) return true;
+        return false;
     }
 
     /** Display name of the selected driver, or the slug when its meta is gone. */
@@ -140,8 +192,35 @@ public final class GpuDriver {
     public File root() { return new File(ctx.getFilesDir(), "gpu_driver"); }
     private File configFile() { return new File(root(), "driver.txt"); }
 
-    /** Selected driver slug, or null for the system driver. */
-    public String selected() { return prefs.getString("selected", null); }
+    /** Selected driver slug, or null for the system driver.
+     * (Hunt v1.4.6 ronda 3, A4-R3-10.) The native loader reads ONLY
+     * driver.txt, so a stale driver.txt with a null pref (process died
+     * between the file write and the pref write in select(slug), or the
+     * pref was cleared/lost) used to keep loading the custom driver
+     * while this returned null. Fall back to the slug in driver.txt:
+     * the file is the durable half of the selection, and the launch-time
+     * switch-off guards consult selected() — with the fallback they now
+     * see the stale selection and clear it. A corrupt/empty file still
+     * returns null; driverConfigExists() covers that case for the guards.
+     */
+    public String selected() {
+        String slug = prefs.getString("selected", null);
+        if (slug != null) return slug;
+        File f = configFile();
+        if (!f.isFile()) return null;
+        try (BufferedReader r = new BufferedReader(new FileReader(f))) {
+            String line = r.readLine();
+            if (line == null) return null;
+            int slash = line.indexOf('/');
+            String s = (slash >= 0 ? line.substring(0, slash) : line).trim();
+            return s.isEmpty() ? null : s;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** True when the native config file exists, even if its slug is unreadable. */
+    public boolean driverConfigExists() { return configFile().exists(); }
 
     public List<Info> installed() {
         List<Info> out = new ArrayList<>();

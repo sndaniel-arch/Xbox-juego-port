@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstdlib>
 #include <fstream>
 #include <utility>
@@ -45,6 +46,25 @@ REXCVAR_DEFINE_BOOL(presenter_recreate_on_suboptimal, true, "UI/Presenter",
                     "VK_SUBOPTIMAL_KHR after an optimal present. False = "
                     "Rayman-strict: recreate only on OUT_OF_DATE or "
                     "SURFACE_LOST.");
+
+// (Run #16, C-02.) On Android the very first present is already
+// suboptimal (surface transform / extent mismatch), so the flag above
+// never sees an optimal present and the swapchain is never recreated:
+// the phone log shows 600->1200 suboptimal presents with 0 recreates.
+// This cvar forces ONE recreate after N consecutive suboptimal presents
+// (default 60, about 1 s at 60 Hz), which lets the driver pick a
+// matching surface on the second try. After a forced recreate the
+// presents either become optimal (the old path takes over) or stay
+// suboptimal, in which case re-recreating would not help, so the forced
+// recreate happens at most once per connection. 0 = disabled (old
+// behavior).
+REXCVAR_DEFINE_INT32(presenter_recreate_after_suboptimal_presents, 60,
+                     "UI/Presenter",
+                     "Recreate the swapchain after this many consecutive "
+                     "suboptimal presents when it was never optimal (range "
+                     "0-6000, 0 = disabled). One forced recreate per "
+                     "connection, then the old optimal/suboptimal path "
+                     "takes over.");
 
 REXCVAR_DEFINE_BOOL(present_letterbox, true, "UI/Presenter",
                     "Enable letterboxing for non-native aspect ratios");
@@ -380,7 +400,7 @@ void Presenter::SetWindowSurfaceFromUIThread(Window* new_window, Surface* new_su
     assert_true(paint_mode_ == PaintMode::kNone);
     surface_ = new_surface;
     UpdateSurfaceMonitorFromUIThread(true);
-    assert_true(surface_paint_connection_state_ ==
+    assert_true(surface_paint_connection_state_.load() ==
                 SurfacePaintConnectionState::kUnconnectedRetryAtStateChange);
     bool request_repaint;
     UpdateSurfacePaintConnectionFromUIThread(&request_repaint, true);
@@ -482,11 +502,11 @@ void Presenter::PaintFromUIThread(bool force_paint) {
     }
     // Try to recover from the connection becoming outdated in the previous
     // paint.
-    if (surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedOutdated) {
+    if (surface_paint_connection_state_.load() == SurfacePaintConnectionState::kConnectedOutdated) {
       UpdateSurfacePaintConnectionFromUIThread(nullptr, false);
     }
     // If still paintable or recovered successfully, paint.
-    if (surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedPaintable) {
+    if (surface_paint_connection_state_.load() == SurfacePaintConnectionState::kConnectedPaintable) {
       // The paint mode might have been set to kNone when the connection was
       // marked as outdated last time. Or, if wasn't reconnecting, there was
       // some other incorrect situation that caused the paint mode to be set to
@@ -501,7 +521,7 @@ void Presenter::PaintFromUIThread(bool force_paint) {
       WaitForUITickFromUIThread();
 
       paint_result = PaintAndPresent(draw_ui);
-      if (surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedOutdated) {
+      if (surface_paint_connection_state_.load() == SurfacePaintConnectionState::kConnectedOutdated) {
         // Request another PaintFromUIThread which will try to recover from the
         // outdated connection in the next frame (not immediately, so the
         // windowing system has some time to prepare what may be required to
@@ -513,7 +533,7 @@ void Presenter::PaintFromUIThread(bool force_paint) {
     // guaranteed to have access to have ownership of painting as it's taken
     // here only conditionally, thus can't know whether the connection is
     // actually in a paintable state).
-    if (surface_paint_connection_state_ != SurfacePaintConnectionState::kConnectedPaintable) {
+    if (surface_paint_connection_state_.load() != SurfacePaintConnectionState::kConnectedPaintable) {
       SetPaintModeFromUIThread(PaintMode::kNone);
     }
   }
@@ -654,9 +674,9 @@ bool Presenter::RefreshGuestOutput(
         break;
       case PaintMode::kGuestOutputThreadImmediately:
         // Both painting and window paint requesting are accessible.
-        if (surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedPaintable) {
+        if (surface_paint_connection_state_.load() == SurfacePaintConnectionState::kConnectedPaintable) {
           paint_result = PaintAndPresent(false);
-          if (surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedOutdated) {
+          if (surface_paint_connection_state_.load() == SurfacePaintConnectionState::kConnectedOutdated) {
             RequestPaintOrConnectionRecoveryViaWindow(true);
           }
         }
@@ -1368,10 +1388,10 @@ Presenter::PaintMode Presenter::GetDesiredPaintModeFromUIThread(bool is_paintabl
 
 void Presenter::DisconnectPaintingFromSurfaceFromUIThread(SurfacePaintConnectionState new_state) {
   assert_false(IsConnectedSurfacePaintConnectionState(new_state));
-  if (IsConnectedSurfacePaintConnectionState(surface_paint_connection_state_)) {
+  if (IsConnectedSurfacePaintConnectionState(surface_paint_connection_state_.load())) {
     DisconnectPaintingFromSurfaceFromUIThreadImpl();
   }
-  surface_paint_connection_state_ = new_state;
+  surface_paint_connection_state_.store(new_state);
   surface_paint_connection_has_implicit_vsync_ = false;
   surface_width_in_paint_connection_ = 0;
   surface_height_in_paint_connection_ = 0;
@@ -1394,7 +1414,7 @@ void Presenter::UpdateSurfacePaintConnectionFromUIThread(bool* repaint_needed_ou
   // If the connection state is kUnconnectedSurfaceReportedUnusable, the
   // implementation has reported that the surface is not usable by the presenter
   // at all, and it's pointless to retry connecting to it.
-  if (surface_paint_connection_state_ !=
+  if (surface_paint_connection_state_.load() !=
       SurfacePaintConnectionState::kUnconnectedSurfaceReportedUnusable) {
     uint32_t surface_width = 0, surface_height = 0;
     bool surface_area_available = surface_->GetSize(surface_width, surface_height);
@@ -1404,11 +1424,11 @@ void Presenter::UpdateSurfacePaintConnectionFromUIThread(bool* repaint_needed_ou
       DisconnectPaintingFromSurfaceFromUIThread(
           SurfacePaintConnectionState::kUnconnectedRetryAtStateChange);
     } else {
-      bool is_reconnect = IsConnectedSurfacePaintConnectionState(surface_paint_connection_state_);
+      bool is_reconnect = IsConnectedSurfacePaintConnectionState(surface_paint_connection_state_.load());
       bool is_vsync_implicit = false;
       SurfacePaintConnectResult connect_result = ConnectOrReconnectPaintingToSurfaceFromUIThread(
           *surface_, surface_width, surface_height,
-          surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedPaintable,
+          surface_paint_connection_state_.load() == SurfacePaintConnectionState::kConnectedPaintable,
           is_vsync_implicit);
       switch (connect_result) {
         case SurfacePaintConnectResult::kSuccess:
@@ -1418,8 +1438,12 @@ void Presenter::UpdateSurfacePaintConnectionFromUIThread(bool* repaint_needed_ou
           // Fallthrough to common success handling.
         case SurfacePaintConnectResult::kSuccessUnchanged:
           // Don't know yet what the first result was (success or suboptimal).
-          surface_paint_connection_was_optimal_at_successful_paint_ = false;
-          surface_paint_connection_state_ = SurfacePaintConnectionState::kConnectedPaintable;
+          surface_paint_connection_was_optimal_at_successful_paint_.store(false);
+          // (Run #16, C-02.) New connection, new budget of consecutive
+          // suboptimal presents and a new forced recreate.
+          consecutive_suboptimal_presents_.store(0);
+          forced_suboptimal_recreate_done_.store(false);
+          surface_paint_connection_state_.store(SurfacePaintConnectionState::kConnectedPaintable);
           surface_paint_connection_has_implicit_vsync_ = is_vsync_implicit;
           surface_width_in_paint_connection_ = surface_width;
           surface_height_in_paint_connection_ = surface_height;
@@ -1428,12 +1452,12 @@ void Presenter::UpdateSurfacePaintConnectionFromUIThread(bool* repaint_needed_ou
           }
           break;
         case SurfacePaintConnectResult::kFailure:
-          surface_paint_connection_state_ =
-              SurfacePaintConnectionState::kUnconnectedRetryAtStateChange;
+          surface_paint_connection_state_.store(
+              SurfacePaintConnectionState::kUnconnectedRetryAtStateChange);
           break;
         case SurfacePaintConnectResult::kFailureSurfaceUnusable:
-          surface_paint_connection_state_ =
-              SurfacePaintConnectionState::kUnconnectedSurfaceReportedUnusable;
+          surface_paint_connection_state_.store(
+              SurfacePaintConnectionState::kUnconnectedSurfaceReportedUnusable);
           break;
       }
     }
@@ -1441,7 +1465,7 @@ void Presenter::UpdateSurfacePaintConnectionFromUIThread(bool* repaint_needed_ou
 
   if (update_paint_mode_to_desired) {
     SetPaintModeFromUIThread(GetDesiredPaintModeFromUIThread(
-        surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedPaintable));
+        surface_paint_connection_state_.load() == SurfacePaintConnectionState::kConnectedPaintable));
   }
 }
 
@@ -1534,11 +1558,13 @@ bool Presenter::InSurfaceOnMonitorFromUIThread() const {
 
 Presenter::PaintResult Presenter::PaintAndPresent(bool execute_ui_drawers) {
   assert_false(execute_ui_drawers && !is_in_ui_thread_paint_);
-  assert_true(surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedPaintable);
+  assert_true(surface_paint_connection_state_.load() == SurfacePaintConnectionState::kConnectedPaintable);
   PaintResult result = PaintAndPresentImpl(execute_ui_drawers);
   switch (result) {
     case PaintResult::kPresented:
-      surface_paint_connection_was_optimal_at_successful_paint_ = true;
+      surface_paint_connection_was_optimal_at_successful_paint_.store(true);
+      // (Run #16, C-02.) An optimal present breaks the suboptimal streak.
+      consecutive_suboptimal_presents_.store(0);
       break;
     case PaintResult::kPresentedSuboptimal: {
       // (Batch 1 — swapchain audit.) Diagnostic counters so a suboptimal /
@@ -1552,24 +1578,47 @@ Presenter::PaintResult Presenter::PaintAndPresent(bool execute_ui_drawers) {
       // the connection to become outdated if it has been suboptimal from the
       // very beginning.
       if (REXCVAR_GET(presenter_recreate_on_suboptimal) &&
-          surface_paint_connection_was_optimal_at_successful_paint_) {
-        surface_paint_connection_state_ = SurfacePaintConnectionState::kConnectedOutdated;
+          surface_paint_connection_was_optimal_at_successful_paint_.load()) {
+        surface_paint_connection_state_.store(SurfacePaintConnectionState::kConnectedOutdated);
         const uint32_t recreate_n = ++suboptimal_recreate_count;
         REXLOG_INFO(
             "Presenter: suboptimal present #{} triggered swapchain recreate "
             "#{} (set presenter_recreate_on_suboptimal=false to test "
             "Rayman-strict mode)",
             suboptimal_n, recreate_n);
-      } else if (suboptimal_n % 600 == 0) {
-        REXLOG_INFO(
-            "Presenter: {} suboptimal presents so far, {} recreates "
-            "triggered by them",
-            suboptimal_n, suboptimal_recreate_count.load());
+      } else {
+        // (Run #16, C-02.) Suboptimal from the very beginning: the
+        // optimal->suboptimal path above never fires, because there was
+        // no optimal present to fall from (on Android the first present
+        // is already suboptimal). After N consecutive suboptimal
+        // presents, force ONE recreate so the driver can pick a matching
+        // surface on the second try. If the presents stay suboptimal
+        // afterwards, a second recreate would not help, so this happens
+        // at most once per connection. 0 disables it (old behavior).
+        const int32_t after_n =
+            REXCVAR_GET(presenter_recreate_after_suboptimal_presents);
+        const uint32_t streak = ++consecutive_suboptimal_presents_;
+        if (after_n > 0 && !forced_suboptimal_recreate_done_.load() &&
+            streak >= static_cast<uint32_t>(after_n)) {
+          forced_suboptimal_recreate_done_.store(true);
+          surface_paint_connection_state_.store(
+              SurfacePaintConnectionState::kConnectedOutdated);
+          REXLOG_INFO(
+              "Presenter: {} consecutive suboptimal presents without an "
+              "optimal one; forcing one swapchain recreate (set "
+              "presenter_recreate_after_suboptimal_presents=0 to disable)",
+              streak);
+        } else if (suboptimal_n % 600 == 0) {
+          REXLOG_INFO(
+              "Presenter: {} suboptimal presents so far, {} recreates "
+              "triggered by them",
+              suboptimal_n, suboptimal_recreate_count.load());
+        }
       }
       break;
     }
     case PaintResult::kNotPresentedConnectionOutdated:
-      surface_paint_connection_state_ = SurfacePaintConnectionState::kConnectedOutdated;
+      surface_paint_connection_state_.store(SurfacePaintConnectionState::kConnectedOutdated);
       break;
     default:
       // Another issue not directly related to the surface connection.
@@ -1593,6 +1642,43 @@ Presenter::PaintResult Presenter::PaintAndPresent(bool execute_ui_drawers) {
   if (result == PaintResult::kPresented || result == PaintResult::kPresentedSuboptimal) {
     const uint64_t presented_frame_number =
         presented_frame_count_.fetch_add(1, std::memory_order_relaxed) + 1;
+    // (Run #11, F4.) Real guest FPS telemetry, 1 Hz. The "FPS 60" in
+    // screenshots is the display refresh, not the game (~6 fps real).
+    // presented_frame_count_ counts frames that actually reached the
+    // screen; guest_frame_count_ counts frames the guest produced. Both
+    // rates are logged so a present-side vs guest-side stall can be told
+    // apart (in kUIThreadOnRequest mode a UI repaint of the same mailbox
+    // image also counts as presented). steady_clock: wall time, immune
+    // to guest clock scaling.
+    {
+      using fps_clock = std::chrono::steady_clock;
+      static std::mutex fps_log_mutex;
+      static fps_clock::time_point last_log_time;
+      static uint64_t last_presented_count = 0;
+      static uint64_t last_guest_count = 0;
+      static bool fps_log_initialized = false;
+      std::lock_guard<std::mutex> lock(fps_log_mutex);
+      const fps_clock::time_point now = fps_clock::now();
+      if (!fps_log_initialized) {
+        fps_log_initialized = true;
+        last_log_time = now;
+        last_presented_count = presented_frame_number;
+        last_guest_count = guest_frame_count_.load(std::memory_order_relaxed);
+      } else if (now - last_log_time >= std::chrono::seconds(1)) {
+        const double elapsed =
+            std::chrono::duration<double>(now - last_log_time).count();
+        const double presented_fps =
+            double(presented_frame_number - last_presented_count) / elapsed;
+        const uint64_t guest_count = guest_frame_count_.load(std::memory_order_relaxed);
+        const double guest_fps = double(guest_count - last_guest_count) / elapsed;
+        const double frame_ms = presented_fps > 0.0 ? 1000.0 / presented_fps : 0.0;
+        REXLOG_INFO("Guest FPS: {:.1f} (frame {:.1f} ms, guest {:.1f} fps)", presented_fps,
+                    frame_ms, guest_fps);
+        last_log_time = now;
+        last_presented_count = presented_frame_number;
+        last_guest_count = guest_count;
+      }
+    }
     if (presented_frame_number == 300) {
       // Set once, before the first frame: android_main publishes the path
       // before the app starts, and it never changes for the process.

@@ -2,8 +2,14 @@ package com.rexauto.port;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ContentResolver;
+import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.View;
+import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.CheckBox;
 import android.widget.EditText;
@@ -13,6 +19,7 @@ import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.lang.ref.WeakReference;
 import java.util.List;
 
 /**
@@ -32,7 +39,55 @@ public final class GraphicsDialog {
     private GraphicsDialog() {
     }
 
+    // (Hunt v1.4.6 ronda 4, A4-R4-09.) One live instance per dialog, same
+    // pattern as PadSettingsDialog: the dialog object is the guard, so a
+    // destroy-without-dismiss cannot stick a boolean (see there). The
+    // graphics, driver and restart dialogs are different dialogs and may
+    // stack over each other by design (restart follows graphics OK); each
+    // is only guarded against a duplicate of itself.
+    private static AlertDialog sDialog;
+    private static Activity sDialogActivity;
+    private static AlertDialog sDriverDialog;
+    private static Activity sDriverActivity;
+    private static AlertDialog sRestartDialog;
+    private static Activity sRestartActivity;
+
+    private static boolean isShowing(AlertDialog dialog, Activity activity) {
+        return dialog != null && dialog.isShowing()
+                && activity != null && !activity.isFinishing() && !activity.isDestroyed();
+    }
+
+    private static void trackGraphicsDialog(Activity activity, AlertDialog dialog) {
+        sDialog = dialog;
+        sDialogActivity = activity;
+        dialog.setOnDismissListener(d -> {
+            if (sDialog == dialog) { sDialog = null; sDialogActivity = null; }
+        });
+    }
+
+    private static void trackDriverDialog(Activity activity, AlertDialog dialog) {
+        sDriverDialog = dialog;
+        sDriverActivity = activity;
+        dialog.setOnDismissListener(d -> {
+            if (sDriverDialog == dialog) { sDriverDialog = null; sDriverActivity = null; }
+        });
+    }
+
+    private static void trackRestartDialog(Activity activity, AlertDialog dialog) {
+        sRestartDialog = dialog;
+        sRestartActivity = activity;
+        dialog.setOnDismissListener(d -> {
+            if (sRestartDialog == dialog) { sRestartDialog = null; sRestartActivity = null; }
+        });
+    }
+
     public static void show(Activity activity) {
+        // (Hunt v1.4.6 ronda 4, A4-R4-09.) Refuse a duplicate while one is up.
+        if (isShowing(sDialog, sDialogActivity)) return;
+        // (Caza ronda 6, A4-R6-07.) Sin este guard, un show() sobre una
+        // activity terminada/destruida tira WindowManager$BadTokenException;
+        // mismo guard que showRestartDialog ya usa.
+        if (activity.isFinishing() || activity.isDestroyed()) return;
         GraphicsSettings gs = new GraphicsSettings(activity);
         float dp = activity.getResources().getDisplayMetrics().density;
         int pad = (int) (16 * dp);
@@ -45,7 +100,14 @@ public final class GraphicsDialog {
         String[] presets = {"performance", "balanced", "accuracy"};
         preset.setAdapter(new ArrayAdapter<>(activity, android.R.layout.simple_spinner_dropdown_item,
                 new String[]{activity.getString(R.string.preset_performance), activity.getString(R.string.preset_balanced), activity.getString(R.string.preset_accuracy)}));
-        for (int i = 0; i < presets.length; i++) if (presets[i].equals(gs.preset())) preset.setSelection(i);
+        // (Hunt v1.4.6 ronda 3, A4-R3-12.) If the stored value matches no
+        // offered option, the spinner sits at position 0 and the OK handler
+        // below must NOT write that first option back over the stored
+        // value. The *_known flags record whether the stored value was
+        // offered; an unknown stored value is only overwritten when the
+        // user actually picks a different position.
+        final boolean[] presetKnown = {false};
+        for (int i = 0; i < presets.length; i++) if (presets[i].equals(gs.preset())) { preset.setSelection(i); presetKnown[0] = true; }
         box.addView(preset);
 
         label(activity, box, R.string.gfx_fps_cap);
@@ -53,7 +115,8 @@ public final class GraphicsDialog {
         int[] caps = {0, 30, 60};
         fps.setAdapter(new ArrayAdapter<>(activity, android.R.layout.simple_spinner_dropdown_item,
                 new String[]{activity.getString(R.string.fps_off), activity.getString(R.string.fps_30), activity.getString(R.string.fps_60)}));
-        for (int i = 0; i < caps.length; i++) if (caps[i] == gs.fpsCap()) fps.setSelection(i);
+        final boolean[] fpsKnown = {false};
+        for (int i = 0; i < caps.length; i++) if (caps[i] == gs.fpsCap()) { fps.setSelection(i); fpsKnown[0] = true; }
         box.addView(fps);
 
         label(activity, box, R.string.gfx_scale);
@@ -62,10 +125,48 @@ public final class GraphicsDialog {
                 activity.getResources().getStringArray(R.array.gfx_scale_options)));
         scale.setSelection(gs.resolutionScale() - 1);
         box.addView(scale);
+        // (Ronda 5, C-R5-01.) Warn under the spinner when 2x/3x is
+        // picked: on Mali without sparse residency the native side
+        // reserves 512 MiB x scale^2 (2 GiB at 2x, 4,5 GiB at 3x) and
+        // falls back to 1x on its own if it does not fit, so the user
+        // should know the choice may silently run at 1x. The text
+        // follows the spinner live; at 1x there is no warning to show.
+        final TextView scaleWarn = new TextView(activity);
+        scaleWarn.setTextSize(12);
+        // Ice blue #8CCBEB: the port palette has no yellow/gold anywhere
+        // (user rule), so the warning uses ice blue, not amber.
+        scaleWarn.setTextColor(0xFF8CCBEB);
+        scaleWarn.setPadding(0, 2, 0, 4);
+        box.addView(scaleWarn);
+        final Runnable updateScaleWarn = new Runnable() {
+            @Override
+            public void run() {
+                String w = GraphicsSettings.resolutionScaleWarningFor(
+                        scale.getSelectedItemPosition() + 1);
+                scaleWarn.setText(w == null ? "" : w);
+                scaleWarn.setVisibility(w == null ? View.GONE : View.VISIBLE);
+            }
+        };
+        updateScaleWarn.run();
+        scale.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                updateScaleWarn.run();
+            }
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {
+            }
+        });
 
         label(activity, box, R.string.gfx_effect);
         Spinner effect = new Spinner(activity);
-        String[] effects = {"bilinear", "cas", "fsr"};
+        // (Hunt v1.4.6 ronda 3, A4-R3-05.) CAS/FSR removed: the Android
+        // build has no FidelityFX (REXGLUE_ENABLE_FIDELITYFX OFF, no
+        // Gradle flag), so the present_effect cvar only accepts
+        // "bilinear" and a stored "cas"/"fsr" was rejected in silence.
+        // Bilinear is the only honest option until FidelityFX is enabled;
+        // a stored cas/fsr is migrated to bilinear by the OK handler.
+        String[] effects = {"bilinear"};
         effect.setAdapter(new ArrayAdapter<>(activity, android.R.layout.simple_spinner_dropdown_item,
                 activity.getResources().getStringArray(R.array.gfx_effect_options)));
         for (int i = 0; i < effects.length; i++) if (effects[i].equals(gs.presentEffect())) effect.setSelection(i);
@@ -76,7 +177,11 @@ public final class GraphicsDialog {
         int[][] modes = {{1280, 720}, {1920, 1080}, {1024, 576}, {960, 540}};
         mode.setAdapter(new ArrayAdapter<>(activity, android.R.layout.simple_spinner_dropdown_item,
                 activity.getResources().getStringArray(R.array.gfx_mode_options)));
-        for (int i = 0; i < modes.length; i++) if (modes[i][0] == gs.videoWidth()) mode.setSelection(i);
+        final boolean[] modeKnown = {false};
+        // (A4-R3-12.) Match on width AND height: the old width-only match
+        // showed e.g. 1280x800 as 1280x720 and OK then overwrote the
+        // height as well.
+        for (int i = 0; i < modes.length; i++) if (modes[i][0] == gs.videoWidth() && modes[i][1] == gs.videoHeight()) { mode.setSelection(i); modeKnown[0] = true; }
         box.addView(mode);
 
         label(activity, box, R.string.gfx_orientation);
@@ -84,7 +189,8 @@ public final class GraphicsDialog {
         String[] orients = {"landscape", "portrait", "auto"};
         orient.setAdapter(new ArrayAdapter<>(activity, android.R.layout.simple_spinner_dropdown_item,
                 new String[]{activity.getString(R.string.orient_landscape), activity.getString(R.string.orient_portrait), activity.getString(R.string.orient_auto)}));
-        for (int i = 0; i < orients.length; i++) if (orients[i].equals(gs.orientation())) orient.setSelection(i);
+        final boolean[] orientKnown = {false};
+        for (int i = 0; i < orients.length; i++) if (orients[i].equals(gs.orientation())) { orient.setSelection(i); orientKnown[0] = true; }
         box.addView(orient);
 
         CheckBox vsync = new CheckBox(activity);
@@ -116,26 +222,79 @@ public final class GraphicsDialog {
 
         ScrollView sv = new ScrollView(activity);
         sv.addView(box);
-        new AlertDialog.Builder(activity)
+        AlertDialog dialog = new AlertDialog.Builder(activity)
                 .setTitle(R.string.graphics)
                 .setView(sv)
                 .setPositiveButton(android.R.string.ok, (d, w) -> {
-                    gs.setPreset(presets[preset.getSelectedItemPosition()]);
-                    gs.setFpsCap(caps[fps.getSelectedItemPosition()]);
+                    // (A4-R3-12.) Unknown stored values are preserved:
+                    // a spinner left untouched at its display position 0
+                    // must not overwrite a value the dialog never offered.
+                    // Picking any other position is a real choice and is
+                    // written. The scale spinner is exempt (always in
+                    // range) and the effect spinner has one option only
+                    // (bilinear, A4-R3-05), so it always writes bilinear.
+                    if (presetKnown[0] || preset.getSelectedItemPosition() != 0) gs.setPreset(presets[preset.getSelectedItemPosition()]);
+                    if (fpsKnown[0] || fps.getSelectedItemPosition() != 0) gs.setFpsCap(caps[fps.getSelectedItemPosition()]);
                     gs.setResolutionScale(scale.getSelectedItemPosition() + 1);
                     gs.setPresentEffect(effects[effect.getSelectedItemPosition()]);
-                    int[] m = modes[mode.getSelectedItemPosition()];
-                    gs.setVideoMode(m[0], m[1]);
-                    gs.setOrientation(orients[orient.getSelectedItemPosition()]);
+                    if (modeKnown[0] || mode.getSelectedItemPosition() != 0) {
+                        int[] m = modes[mode.getSelectedItemPosition()];
+                        gs.setVideoMode(m[0], m[1]);
+                    }
+                    if (orientKnown[0] || orient.getSelectedItemPosition() != 0) gs.setOrientation(orients[orient.getSelectedItemPosition()]);
                     gs.setVsync(vsync.isChecked());
                     gs.setLetterbox(letterbox.isChecked());
                     gs.setTolerant(tolerant.isChecked());
                     gs.setExperimentalGpuDriver(experimentalDriver.isChecked());
                     gs.setExtra(extra.getText().toString());
-                    try { gs.write(activity); } catch (Exception e) { Toast.makeText(activity, e.toString(), Toast.LENGTH_LONG).show(); }
+                    try {
+                        gs.write(activity);
+                        // (Hunt v1.4.6, A4-R6-02.) settings.txt is only read
+                        // once, at startup: nothing above takes effect
+                        // until the game restarts, and before this the
+                        // dialog said nothing at all. Offer the restart
+                        // now instead of leaving the player believing the
+                        // change applied.
+                        showRestartDialog(activity);
+                    } catch (Exception e) { Toast.makeText(activity, e.toString(), Toast.LENGTH_LONG).show(); }
                 })
                 .setNegativeButton(android.R.string.cancel, null)
-                .show();
+                .create();
+        trackGraphicsDialog(activity, dialog);
+        dialog.show();
+    }
+
+    /** After a successful write, offer the restart the settings need. */
+    private static void showRestartDialog(Activity activity) {
+        if (activity.isFinishing() || activity.isDestroyed()) return;
+        // (Hunt v1.4.6 ronda 4, A4-R4-09.) A double-tap on OK ran the
+        // handler twice and stacked two restart offers.
+        if (isShowing(sRestartDialog, sRestartActivity)) return;
+        AlertDialog dialog = new AlertDialog.Builder(activity)
+                .setMessage(R.string.gfx_restart_required)
+                .setPositiveButton(R.string.gfx_restart_now, (d, w) -> restartGame(activity))
+                .setNegativeButton(R.string.gfx_restart_later, null)
+                .create();
+        trackRestartDialog(activity, dialog);
+        dialog.show();
+    }
+
+    /**
+     * Restart the game so the new settings.txt takes effect. The native
+     * runtime (SDL thread + guest threads) lives in this process, so
+     * finishing the activity alone would leave it running: queue the fresh
+     * MainActivity with the system first, then exit this process. The
+     * queued launch survives the exit (ActivityManager holds the intent),
+     * so the game comes back in a fresh process; SetupActivity routes
+     * straight back into MainActivity because the game root is valid.
+     * Phone verification required: this path has no CI coverage.
+     */
+    private static void restartGame(Activity activity) {
+        Intent i = new Intent(activity, MainActivity.class);
+        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+        activity.startActivity(i);
+        activity.finish();
+        System.exit(0);
     }
 
     private static void label(Activity activity, LinearLayout parent, int text) {
@@ -151,19 +310,35 @@ public final class GraphicsDialog {
     // --- custom GPU driver (Turnip on Adreno, PanVK on Mali) ----------------
 
     public static void showDriverDialog(Activity activity) {
+        // (Hunt v1.4.6 ronda 4, A4-R4-09.) Refuse a duplicate while one is up.
+        if (isShowing(sDriverDialog, sDriverActivity)) return;
+        // (Caza ronda 6, A4-R6-07.) Igual que en show(): no mostrar nada
+        // sobre una activity terminada/destruida (BadTokenException).
+        if (activity.isFinishing() || activity.isDestroyed()) return;
         // Experimental gate (user rule: risky core changes behind a switch).
         // The switch lives in the graphics dialog; offer to turn it on here.
         GraphicsSettings gs = new GraphicsSettings(activity);
         if (!gs.experimentalGpuDriver()) {
-            new AlertDialog.Builder(activity)
+            AlertDialog prompt = new AlertDialog.Builder(activity)
                     .setTitle(R.string.gpu_driver)
                     .setMessage(R.string.gpu_driver_experimental_off)
                     .setPositiveButton(R.string.gpu_driver_experimental_enable, (dd, ww) -> {
                         gs.setExperimentalGpuDriver(true);
+                        // The prompt is still showing when this listener
+                        // runs (AlertDialog dismisses after the listener):
+                        // clear its guard entry first, or the recursive
+                        // call below would see it and refuse to open.
+                        sDriverDialog = null;
+                        sDriverActivity = null;
                         showDriverDialog(activity);
                     })
                     .setNegativeButton(android.R.string.cancel, null)
-                    .show();
+                    .create();
+            // (Caza ronda 6, A4-R6-07.) Guard antes de mostrar el prompt
+            // de experimental-off (misma familia que el de la entrada).
+            if (activity.isFinishing() || activity.isDestroyed()) return;
+            trackDriverDialog(activity, prompt);
+            prompt.show();
             return;
         }
         GpuDriver gd = new GpuDriver(activity);
@@ -205,9 +380,18 @@ public final class GraphicsDialog {
         AlertDialog dlg = b.create();
         // getListView() is null until the dialog is shown (the ListView is
         // created in onCreate): show first, then attach the listener.
+        // (Caza ronda 6, A4-R6-07.) Guard antes de dlg.show(), como en la
+        // entrada de este metodo.
+        if (activity.isFinishing() || activity.isDestroyed()) return;
+        trackDriverDialog(activity, dlg);
         dlg.show();
         dlg.getListView().setOnItemLongClickListener((p, v, pos, id) -> {
             if (pos == 0) return true;
+            // (Caza ronda 7, A4-R7-03.) Same guard as show() (A4-R6-07):
+            // the long-click fires from a live dialog, but the activity
+            // can have died under it; no show() on a finishing/destroyed
+            // activity (WindowManager$BadTokenException).
+            if (activity.isFinishing() || activity.isDestroyed()) return true;
             GpuDriver.Info d = list.get(pos - 1);
             new AlertDialog.Builder(activity).setMessage(activity.getString(R.string.gpu_driver_remove, d.name))
                     .setPositiveButton(android.R.string.ok, (dd, ww) -> {
@@ -223,17 +407,33 @@ public final class GraphicsDialog {
     public static void onDriverPicked(Activity activity, Intent data) {
         if (data == null || data.getData() == null) return;
         Uri uri = data.getData();
+        // (Caza ronda 7, A4-R7-04.) The import thread below used to capture
+        // the activity (new GpuDriver(activity), activity.getContent-
+        // Resolver(), activity.runOnUiThread(...)), so a destroyed
+        // activity was retained until the driver zip finished importing.
+        // The thread now holds only a WeakReference to the activity plus
+        // the application context (all the import needs: prefs, files
+        // dir, ContentResolver). The completion callback posts on the
+        // static main looper and dereferences the weak reference there,
+        // keeping the R8-F2 liveness guard: if the activity died mid-
+        // import there is no Toast to show and no dialog to reopen, and
+        // the driver is installed all the same (importZip + select
+        // already ran on the application context).
+        final WeakReference<Activity> selfRef = new WeakReference<>(activity);
+        final Context appCtx = activity.getApplicationContext();
+        final ContentResolver appResolver = appCtx.getContentResolver();
         new Thread(() -> {
             try {
-                GpuDriver gd = new GpuDriver(activity);
+                GpuDriver gd = new GpuDriver(appCtx);
                 // (Ronda 6, auditor F — R6-F7.) getLastPathSegment() puede
                 // devolver null (content:// sin segmento): el null llegaba
                 // a importZip como displayName y a los mensajes como "null".
                 String name = uri.getLastPathSegment();
                 if (name == null) name = "driver.zip";
-                GpuDriver.Info info = gd.importZip(activity.getContentResolver(), uri, name);
+                GpuDriver.Info info = gd.importZip(appResolver, uri, name);
                 gd.select(info.slug);
-                activity.runOnUiThread(() -> {
+                new Handler(Looper.getMainLooper()).post(() -> {
+                    Activity a = selfRef.get();
                     // (Ronda 8, auditor F - R8-F2.) El import corre en un
                     // hilo: si la actividad murio antes de que el callback
                     // llegara (el usuario salio de la app a mitad del
@@ -242,14 +442,15 @@ public final class GraphicsDialog {
                     // crashea el hilo principal. Sin dialogo que reabrir
                     // ni toast que mostrar: el driver quedo instalado
                     // igual (importZip + select ya corrieron).
-                    if (activity.isFinishing() || activity.isDestroyed()) return;
-                    Toast.makeText(activity, activity.getString(R.string.gpu_driver_installed, info.name), Toast.LENGTH_LONG).show();
-                    showDriverDialog(activity);
+                    if (a == null || a.isFinishing() || a.isDestroyed()) return;
+                    Toast.makeText(a, a.getString(R.string.gpu_driver_installed, info.name), Toast.LENGTH_LONG).show();
+                    showDriverDialog(a);
                 });
             } catch (Exception e) {
-                activity.runOnUiThread(() -> {
-                    if (activity.isFinishing() || activity.isDestroyed()) return;
-                    Toast.makeText(activity, e.getMessage() == null ? activity.getString(R.string.err_generic) : e.getMessage(), Toast.LENGTH_LONG).show();
+                new Handler(Looper.getMainLooper()).post(() -> {
+                    Activity a = selfRef.get();
+                    if (a == null || a.isFinishing() || a.isDestroyed()) return;
+                    Toast.makeText(a, e.getMessage() == null ? a.getString(R.string.err_generic) : e.getMessage(), Toast.LENGTH_LONG).show();
                 });
             }
         }, "import-driver").start();

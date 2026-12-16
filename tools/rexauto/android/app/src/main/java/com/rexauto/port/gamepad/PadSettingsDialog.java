@@ -30,6 +30,24 @@ import java.io.File;
  */
 final class PadSettingsDialog {
 
+    // (Hunt v1.4.6 ronda 4, A4-R4-09.) A fast double-tap on the gear opened
+    // two dialogs over the same PadSettings; both wrote on OK and the last
+    // one won. One dialog at a time: the live instance is the guard, not a
+    // bare boolean — a boolean cleared only by OnDismissListener would stick
+    // if the activity is destroyed with the dialog open, since the framework
+    // does not fire OnDismissListener then; a stale instance whose activity
+    // is gone, or which is no longer showing, is dropped and the dialog can
+    // open again.
+    private static AlertDialog sDialog;
+    private static Activity sDialogActivity;
+
+    /** True when this dialog is currently up in a live activity. */
+    static boolean isShowing() {
+        return sDialog != null && sDialog.isShowing()
+                && sDialogActivity != null
+                && !sDialogActivity.isFinishing() && !sDialogActivity.isDestroyed();
+    }
+
     /** One labeled percent slider bound to a clamped settings value. */
     private static final class SliderRow {
         final TextView label;
@@ -110,6 +128,14 @@ final class PadSettingsDialog {
     }
 
     static void show(Activity activity, PadSettings settings, OnChanged onChanged) {
+        // (Hunt v1.4.6 ronda 4, A4-R4-09.) Refuse a second instance while
+        // one is up; VirtualPadView checks isShowing() too, but show() is
+        // the choke point.
+        if (isShowing()) return;
+        // (Caza ronda 6, A4-R6-07.) Sin este guard, un show() sobre una
+        // activity terminada/destruida tira WindowManager$BadTokenException;
+        // mismo guard que GraphicsDialog.showRestartDialog ya usa.
+        if (activity.isFinishing() || activity.isDestroyed()) return;
         final float density = activity.getResources().getDisplayMetrics().density;
         final int pad = (int) (20 * density);
 
@@ -214,6 +240,15 @@ final class PadSettingsDialog {
         logsBtn.setOnClickListener(v -> LogsDialog.show(activity));
         hidden.addView(logsBtn, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        // R39 (log ZIP, commit separado del Lote 1): exporta el registro
+        // completo como ZIP compartible, para que cada prueba de telefono
+        // de un lote de el log entero rapido. Solo Java/Android.
+        final Button shareLogBtn = new Button(activity);
+        shareLogBtn.setText(R.string.log_share_zip);
+        shareLogBtn.setOnClickListener(v -> LogsDialog.shareLogZip(activity));
+        hidden.addView(shareLogBtn, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         root.addView(hidden);
 
         final LinearLayout hidden2 = new LinearLayout(activity);
@@ -224,7 +259,12 @@ final class PadSettingsDialog {
 
         final Button resetGame = new Button(activity);
         resetGame.setText(R.string.reset);
-        resetGame.setOnClickListener(v -> new AlertDialog.Builder(activity)
+        resetGame.setOnClickListener(v -> {
+            // (Caza ronda 7, A4-R7-03.) Same guard as show() (A4-R6-07):
+            // no show() on a finishing/destroyed activity
+            // (WindowManager$BadTokenException).
+            if (activity.isFinishing() || activity.isDestroyed()) return;
+            new AlertDialog.Builder(activity)
                 .setMessage(R.string.reset_confirm)
                 .setPositiveButton(android.R.string.ok, (d, w) -> {
                     // (Ronda 7, auditor F — R7-F7.) delete() devuelve
@@ -257,7 +297,8 @@ final class PadSettingsDialog {
                     activity.finish();
                 })
                 .setNegativeButton(android.R.string.cancel, null)
-                .show());
+                .show();
+        });
         hidden2.addView(resetGame, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
@@ -274,6 +315,17 @@ final class PadSettingsDialog {
         if (dialog.getWindow() != null) {
             dialog.getWindow().setGravity(Gravity.CENTER);
         }
+        // (Hunt v1.4.6 ronda 4, A4-R4-09.) Track the live instance for the
+        // isShowing() guard; clear it on dismiss (the == check keeps a
+        // newer dialog from being cleared by an older one's dismiss).
+        sDialog = dialog;
+        sDialogActivity = activity;
+        dialog.setOnDismissListener(d -> {
+            if (sDialog == dialog) {
+                sDialog = null;
+                sDialogActivity = null;
+            }
+        });
         dialog.show();
     }
 

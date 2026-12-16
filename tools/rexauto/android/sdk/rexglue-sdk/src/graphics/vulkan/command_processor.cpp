@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <iterator>
@@ -924,6 +925,51 @@ bool VulkanCommandProcessor::SetupContext() {
         "Vulkan draw resolution scaling is experimental and may not affect all "
         "titles correctly");
   }
+  // (Ronda 5, C-R5-01.) Degrade to 1x instead of failing the boot. On
+  // devices without sparse residency (Mali-G57 reports
+  // sparseResidencyBuffer=false) the scaled-resolve buffer is a single
+  // non-sparse allocation of 512 MiB x scale^2 -- 2 GiB at 2x, 4.5 GiB
+  // at 3x -- and if that allocation fails, VulkanTextureCache::Initialize
+  // returns false and the GPU never starts, even though the game would
+  // run fine at 1x. Probe the EXACT allocation now, with the same
+  // function the texture cache will use, and fall back to 1x if it does
+  // not fit. This is the only consistent place to degrade: the scale is
+  // copied into three independent holders below (the render target cache,
+  // the texture cache, and -- via the render target cache -- the shader
+  // translator), so degrading inside VulkanTextureCache::Initialize
+  // would leave the other two at 2x/3x, rendering at 2x while resolving
+  // at 1x. Shared memory (512 MiB) was already allocated above, so the
+  // probe measures the memory that is actually left. The probe only runs
+  // when scaling is requested without sparse residency; at 1x, or on
+  // sparse-capable devices, nothing changes. Residual risk: the probe
+  // passing does not guarantee the real allocation minutes later (a few
+  // shader modules and the pipeline cache init run in between), but
+  // those are tens of MiB at most; if the real allocation still fails,
+  // Initialize still returns false as before -- this only removes the
+  // common case, it does not pretend to remove the failure path.
+  if ((draw_resolution_scale_x > 1 || draw_resolution_scale_y > 1) &&
+      !vulkan_device->properties().sparseResidencyBuffer) {
+    uint64_t scaled_resolve_size = uint64_t(SharedMemory::kBufferSize) *
+                                    uint64_t(draw_resolution_scale_x) *
+                                    uint64_t(draw_resolution_scale_y);
+    VkBuffer probe_buffer = VK_NULL_HANDLE;
+    VkDeviceMemory probe_memory = VK_NULL_HANDLE;
+    if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
+            vulkan_device, scaled_resolve_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            ui::vulkan::util::MemoryPurpose::kDeviceLocal, probe_buffer, probe_memory)) {
+      REXGPU_WARN(
+          "The {}x{} draw resolution scale needs a {} MB non-sparse "
+          "scaled-resolve buffer, which does not fit in device memory on "
+          "this device (no sparse residency) -- falling back to 1x "
+          "resolution scale so the game can start",
+          draw_resolution_scale_x, draw_resolution_scale_y, scaled_resolve_size >> 20);
+      draw_resolution_scale_x = 1;
+      draw_resolution_scale_y = 1;
+    } else {
+      ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device, probe_buffer);
+      dfn.vkFreeMemory(device, probe_memory, nullptr);
+    }
+  }
   if (!device_properties.fragmentStoresAndAtomics) {
     if (REXCVAR_GET(vulkan_require_fragment_stores_and_atomics)) {
       REXGPU_ERROR(
@@ -1045,6 +1091,37 @@ bool VulkanCommandProcessor::SetupContext() {
   if (!texture_cache_) {
     REXGPU_ERROR("Failed to initialize the texture cache");
     return false;
+  }
+
+  // (Ronda 5, C-R5-03.) RAM tally at startup (GPU side). There is no
+  // global RAM budget: each subsystem grows under its own cap (or none),
+  // so this line is the one place the phone log shows the reserved
+  // blocks together at the scale that actually booted (the C-R5-01 probe
+  // above may already have degraded it to 1x). The guest-heap block is
+  // logged by the memory system at init (xmemory.cpp, "RAM tally (guest
+  // heaps)"). Sizes are reservations/caps, not RSS: the shared buffer is
+  // fully resident when non-sparse (see shared_memory.cpp, C-R5-02) and
+  // only the touched pages when sparse; the texture cache grows up to
+  // its hard cap and evicts with LRU past the soft one. 1x estimate on a
+  // 4 GiB phone: 512 MiB shared + up to 768 MiB textures + 10 MiB EDRAM
+  // + guest physical heap up to 512 MiB ~= 1.5-2.5+ GiB resident before
+  // the game itself -- no global cap watches the total.
+  {
+    const uint64_t scale_area = uint64_t(draw_resolution_scale_x) * uint64_t(draw_resolution_scale_y);
+    const bool shared_sparse = REXCVAR_GET(vulkan_sparse_shared_memory) &&
+                               vulkan_device->properties().sparseResidencyBuffer;
+    REXGPU_INFO(
+        "RAM tally (GPU, scale {}x{}): shared memory {} MB {} | texture cache soft/hard {}/{} MB "
+        "(+{} MB render-to-texture x scale^2) | EDRAM {} MB | scaled-resolve buffer {} MB",
+        draw_resolution_scale_x, draw_resolution_scale_y, SharedMemory::kBufferSize >> 20,
+        shared_sparse ? "sparse (resident = touched pages only)" : "NON-SPARSE (fully resident)",
+        REXCVAR_GET(texture_cache_memory_limit_soft),
+        REXCVAR_GET(texture_cache_memory_limit_hard),
+        REXCVAR_GET(texture_cache_memory_limit_render_to_texture),
+        (uint64_t(xenos::kEdramSizeBytes) * scale_area) >> 20,
+        (draw_resolution_scale_x > 1 || draw_resolution_scale_y > 1)
+            ? (uint64_t(SharedMemory::kBufferSize) * scale_area) >> 20
+            : 0);
   }
 
   // Shared memory and EDRAM common bindings.
@@ -2339,7 +2416,32 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
       frontbuffer_width_scaled, frontbuffer_height_scaled, frontbuffer_format,
       &frontbuffer_width_unscaled, &frontbuffer_height_unscaled, &swap_source_needs_rb_swap);
   if (swap_texture_view == VK_NULL_HANDLE) {
-    REXGPU_ERROR("XELOG_GPU PRESENT: swap_texture_view=NULL");
+    // (Hunt v1.4.6 round 5, T-R5-03.) Throttle: a deterministic frontbuffer
+    // load failure repeats on every present, so one REXGPU_ERROR per present
+    // would flush the log forever. At most one line per 5 s (same cadence
+    // as the texture-cache eviction log). RequestSwapTexture itself now
+    // serves the 1x1 null image on load failure, so this path should only
+    // be reached when the swap key is invalid or no texture could be
+    // created at all.
+    static std::chrono::steady_clock::time_point last_swap_null_log;
+    static bool swap_null_logged_once = false;
+    const auto swap_null_log_now = std::chrono::steady_clock::now();
+    if (!swap_null_logged_once ||
+        swap_null_log_now - last_swap_null_log >= std::chrono::seconds(5)) {
+      swap_null_logged_once = true;
+      last_swap_null_log = swap_null_log_now;
+      REXGPU_ERROR("XELOG_GPU PRESENT: swap_texture_view=NULL");
+    }
+    // (Hunt v1.4.6 round 7, A1-R7-02.) BeginSubmission(true) above opened
+    // a submission and a frame: returning here without EndSubmission(true)
+    // left both open (frame_open_ / submission_open_ stuck true), so the
+    // present was lost and the draws of this frame merged into the next
+    // one. The neighboring skip for the async placeholder (:2403) and the
+    // normal close at the end of IssueSwap both call EndSubmission(true);
+    // this path must too. Safe here: the submission is open and the frame
+    // is open, exactly the state EndSubmission(true) expects, and the
+    // deferred stream is submitted like any other EndSubmission.
+    EndSubmission(true);
     return;
   }
   // The swap gamma / FXAA pass samples source texels by pixel index, but swap
@@ -2396,16 +2498,22 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
           "cache is {}x{}",
           texture_scale_x, texture_scale_y, rt_scale_x, rt_scale_y);
     }
-    static bool draw_scale_swap_sizes_logged = false;
-    if (!draw_scale_swap_sizes_logged) {
-      draw_scale_swap_sizes_logged = true;
-      REXGPU_WARN(
-          "Vulkan draw-scale swap sizing: packet={}x{}, src_scaled={}x{}, "
-          "src_unscaled={}x{}, active={}x{}",
-          frontbuffer_width, frontbuffer_height, frontbuffer_width_scaled,
-          frontbuffer_height_scaled, frontbuffer_width_unscaled, frontbuffer_height_unscaled,
-          guest_output_width, guest_output_height);
-    }
+  }
+  // (F5 instrumentation, run #11.) This one-shot sizing line used to live
+  // inside the IsDrawResolutionScaled() block above, so with the default
+  // resolution scale of 1 it never fired. It now logs on the first swap
+  // regardless of scale; the values logged are unchanged. The "draw-scale
+  // mismatch" warning above stays inside the if: it only makes sense when
+  // scaling is enabled.
+  static bool draw_scale_swap_sizes_logged = false;
+  if (!draw_scale_swap_sizes_logged) {
+    draw_scale_swap_sizes_logged = true;
+    REXGPU_WARN(
+        "Vulkan draw-scale swap sizing: packet={}x{}, src_scaled={}x{}, "
+        "src_unscaled={}x{}, active={}x{}",
+        frontbuffer_width, frontbuffer_height, frontbuffer_width_scaled,
+        frontbuffer_height_scaled, frontbuffer_width_unscaled, frontbuffer_height_unscaled,
+        guest_output_width, guest_output_height);
   }
   if (texture_cache_->IsDrawResolutionScaled() && !swap_source_scaled) {
     static bool draw_scale_swap_unscaled_logged = false;
@@ -3334,6 +3442,18 @@ VkDescriptorSet VulkanCommandProcessor::AllocateSingleTransientDescriptor(
 VkDescriptorSetLayout VulkanCommandProcessor::GetTextureDescriptorSetLayout(bool is_vertex,
                                                                             size_t texture_count,
                                                                             size_t sampler_count) {
+  // (Caza v1.4.6 ronda 4, A1-R4-01; corregido en ronda 5, S-R5-01.)
+  // Called from GetPipelineLayout, which only runs on the command
+  // processor thread today (via TryGetPipelineCreationArgumentsForDescription
+  // from ConfigurePipeline / IssueDraw, and InitializeShaderStorage) —
+  // never on the pipeline creation threads, which only consume the
+  // pre-looked-up arguments in EnsurePipelineCreated. The lock stays as
+  // defense in depth: it serializes the find + emplace on
+  // descriptor_set_layouts_textures_ and the use of the shared scratch
+  // vector descriptor_set_layout_bindings_ below if this path ever moves
+  // off the processor thread, and it is never contended today. Recursive
+  // mutex: GetPipelineLayout holds it while calling this function.
+  std::lock_guard<std::recursive_mutex> layout_lock(pipeline_layout_cache_mutex_);
   size_t binding_count = texture_count + sampler_count;
   if (!binding_count) {
     return descriptor_set_layout_empty_;
@@ -3411,6 +3531,21 @@ VkDescriptorSetLayout VulkanCommandProcessor::GetTextureDescriptorSetLayout(bool
 const VulkanPipelineCache::PipelineLayoutProvider* VulkanCommandProcessor::GetPipelineLayout(
     size_t texture_count_pixel, size_t sampler_count_pixel, size_t texture_count_vertex,
     size_t sampler_count_vertex) {
+  // (Caza v1.4.6 ronda 4, A1-R4-01; corregido en ronda 5, S-R5-01.)
+  // Called from TryGetPipelineCreationArgumentsForDescription, which only
+  // runs on the command processor thread today (ConfigurePipeline /
+  // IssueDraw, and InitializeShaderStorage) — never on the pipeline
+  // creation threads, which only consume the pre-looked-up arguments in
+  // EnsurePipelineCreated. The lock stays as defense in depth: it
+  // serializes the find + emplace on pipeline_layouts_ below if this
+  // path ever moves off the processor thread, and it is never contended
+  // today. Held across the GetTextureDescriptorSetLayout calls below, so
+  // the recursive mutex also covers the descriptor set layout cache and
+  // the shared scratch vector; this also closes the check-then-create
+  // TOCTOU (two threads creating the same layout and one leaking its
+  // vkCreatePipelineLayout on the losing emplace).
+  // IssueDraw never takes this lock, so no lock-ordering issue there.
+  std::lock_guard<std::recursive_mutex> layout_lock(pipeline_layout_cache_mutex_);
   PipelineLayoutKey pipeline_layout_key;
   pipeline_layout_key.texture_count_pixel = uint16_t(texture_count_pixel);
   pipeline_layout_key.sampler_count_pixel = uint16_t(sampler_count_pixel);
@@ -3545,8 +3680,14 @@ VulkanCommandProcessor::ScratchBufferAcquisition VulkanCommandProcessor::Acquire
   scratch_buffer_ = new_scratch_buffer;
   scratch_buffer_size_ = size;
   // Not used yet, no need for a barrier.
-  scratch_buffer_last_stage_mask_ = initial_access_mask;
-  scratch_buffer_last_access_mask_ = initial_stage_mask;
+  // (Hunt v1.4.6 round 3, A1-R3-02.) These were crossed (stage <- access,
+  // access <- stage); the reuse path above assigns them straight, and the
+  // ScratchBufferAcquisition destructor writes the correct masks back on
+  // every load, which is why the typo was latent -- but a future reader of
+  // these members mid-acquisition would have built a barrier with a stage
+  // mask in the access slot and vice versa.
+  scratch_buffer_last_stage_mask_ = initial_stage_mask;
+  scratch_buffer_last_access_mask_ = initial_access_mask;
   scratch_buffer_last_usage_submission_ = submission_current;
   scratch_buffer_used_ = true;
   return ScratchBufferAcquisition(*this, new_scratch_buffer, initial_stage_mask,
@@ -3636,6 +3777,48 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
+
+  // F2 instrumentation (run #11, measurement only): per-second incidence of
+  // the conservative memexport path (full 512 MiB shared memory residency,
+  // whole-buffer barrier, global texture invalidation below). Counters and
+  // one log line per second only; no behavior change. The denominator counts
+  // every IssueDraw call, including draws dropped early below and kCopy
+  // redirects; the numerator counts draws that reach the unresolved-export
+  // block. IssueDraw runs on the command processor thread; the atomics match
+  // the throttled counters already used in this function.
+  static std::atomic<uint64_t> memexport_total_draws{0};
+  static std::atomic<uint64_t> memexport_global_path_draws{0};
+  static std::atomic<uint64_t> memexport_global_request_count{0};
+  static std::atomic<uint64_t> memexport_global_request_us{0};
+  static std::chrono::steady_clock::time_point memexport_stats_window_start =
+      std::chrono::steady_clock::now();
+  memexport_total_draws.fetch_add(1, std::memory_order_relaxed);
+  const auto memexport_stats_now = std::chrono::steady_clock::now();
+  if (memexport_stats_now - memexport_stats_window_start >= std::chrono::seconds(1)) {
+    memexport_stats_window_start = memexport_stats_now;
+    const uint64_t memexport_window_total_draws =
+        memexport_total_draws.exchange(0, std::memory_order_relaxed);
+    const uint64_t memexport_window_global_draws =
+        memexport_global_path_draws.exchange(0, std::memory_order_relaxed);
+    const uint64_t memexport_window_request_count =
+        memexport_global_request_count.exchange(0, std::memory_order_relaxed);
+    const uint64_t memexport_window_request_us =
+        memexport_global_request_us.exchange(0, std::memory_order_relaxed);
+    const uint64_t memexport_global_percent =
+        memexport_window_total_draws
+            ? (memexport_window_global_draws * 100 / memexport_window_total_draws)
+            : 0;
+    const uint64_t memexport_request_avg_us =
+        memexport_window_request_count
+            ? (memexport_window_request_us / memexport_window_request_count)
+            : 0;
+    REXGPU_INFO(
+        "Memexport global path: {} / {} draws in the last second ({}%), full "
+        "shared memory requests: {} ({} ms total, {} us avg)",
+        memexport_window_global_draws, memexport_window_total_draws,
+        memexport_global_percent, memexport_window_request_count,
+        memexport_window_request_us / 1000, memexport_request_avg_us);
+  }
 
   const RegisterFile& regs = *register_file_;
   (void)index_buffer_info;
@@ -4165,7 +4348,21 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
           "frame rate is low, this path is a likely cause.",
           unresolved_draw_index, uint32_t(SharedMemory::kBufferSize >> 20));
     }
-    if (!shared_memory_->RequestRange(0, SharedMemory::kBufferSize)) {
+    // F2 instrumentation (run #11, measurement only): count this draw and
+    // time the full-range residency request. Counters only; the request,
+    // the barrier and the invalidation below are unchanged.
+    memexport_global_path_draws.fetch_add(1, std::memory_order_relaxed);
+    memexport_global_request_count.fetch_add(1, std::memory_order_relaxed);
+    const auto memexport_global_request_start = std::chrono::steady_clock::now();
+    const bool memexport_global_request_ok =
+        shared_memory_->RequestRange(0, SharedMemory::kBufferSize);
+    memexport_global_request_us.fetch_add(
+        static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - memexport_global_request_start)
+                .count()),
+        std::memory_order_relaxed);
+    if (!memexport_global_request_ok) {
       REXGPU_ERROR(
           "Failed to request full shared memory residency for unresolved "
           "memexport destinations");
@@ -4525,6 +4722,8 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
   const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
+  const ui::vulkan::VulkanDevice::Properties& device_properties =
+      vulkan_device->properties();
 
   uint32_t written_address, written_length;
   if (!render_target_cache_->Resolve(*memory_, *shared_memory_, *texture_cache_, written_address,
@@ -4634,6 +4833,25 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
     if (!scaled_length) {
       return true;
     }
+    // (Hunt v1.4.6 round 3, V-02 second sweep — same maxStorageBufferRange
+    // class as A1-R3-01.) The descriptor below must cover [scaled_start,
+    // scaled_start + scaled_length); a single range over the whole
+    // scaled resolve buffer (512 MiB x scale area) would exceed
+    // maxStorageBufferRange (128 MiB minimum). Refuse deterministically
+    // instead, like the other bail-outs in this function (readback just
+    // isn't updated this frame).
+    if (scaled_length > device_properties.maxStorageBufferRange) {
+      static bool downscale_range_oversize_logged = false;
+      if (!downscale_range_oversize_logged) {
+        downscale_range_oversize_logged = true;
+        REXGPU_WARN(
+            "VulkanCommandProcessor: Scaled resolve range ({} MiB) exceeds "
+            "maxStorageBufferRange ({} MiB); skipping readback downscale",
+            scaled_length >> 20,
+            uint64_t(device_properties.maxStorageBufferRange) >> 20);
+      }
+      return true;
+    }
 
     VkBuffer scaled_resolve_buffer = texture_cache_->scaled_resolve_buffer();
     if (scaled_resolve_buffer == VK_NULL_HANDLE || scaled_start > uint64_t(UINT32_MAX)) {
@@ -4681,9 +4899,18 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
     }
 
     VkDescriptorBufferInfo buffer_infos[2] = {};
+    // (Hunt v1.4.6 round 3, V-02 second sweep.) The source descriptor used
+    // to be offset 0 / VK_WHOLE_SIZE over the whole scaled resolve buffer
+    // (512 MiB x scale area) — invalid usage past maxStorageBufferRange
+    // (128 MiB minimum). Bound it to the [scaled_start, scaled_start +
+    // scaled_length) range GetScaledResolveRange computed above (and
+    // validated against maxStorageBufferRange there too). The shader
+    // indexes the source buffer from source_offset_bytes, so that
+    // constant moves to 0 with the descriptor base — otherwise the base
+    // would be counted twice (resolve_downscale.cs.glsl:80-82).
     buffer_infos[0].buffer = scaled_resolve_buffer;
-    buffer_infos[0].offset = 0;
-    buffer_infos[0].range = VK_WHOLE_SIZE;
+    buffer_infos[0].offset = scaled_start;
+    buffer_infos[0].range = scaled_length;
     buffer_infos[1].buffer = resolve_downscale_buffer_;
     buffer_infos[1].offset = 0;
     buffer_infos[1].range = written_length;
@@ -4722,7 +4949,12 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
     constants.scale_y = texture_cache_->draw_resolution_scale_y();
     constants.pixel_size_log2 = pixel_size_log2;
     constants.tile_count = tile_count;
-    constants.source_offset_bytes = uint32_t(scaled_start);
+    // (Hunt v1.4.6 round 3, V-02 second sweep.) 0, not scaled_start: the
+    // source descriptor base moved to scaled_start above, and the shader
+    // adds source_offset_bytes to its descriptor-relative index
+    // (resolve_downscale.cs.glsl:80-82) — keeping scaled_start here would
+    // count the base twice.
+    constants.source_offset_bytes = 0;
     constants.half_pixel_offset = (REXCVAR_GET(readback_resolve_half_pixel_offset) &&
                                    (constants.scale_x > 1 || constants.scale_y > 1))
                                       ? 1u
@@ -4803,6 +5035,14 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
     uint8_t* destination = memory_->TranslatePhysical(written_address);
     if (destination) {
       std::memcpy(destination, readback.mapped_data[read_index], written_length);
+      // (Hunt v1.4.6, caza ronda 6, A3-R6-01.) This host memcpy writes
+      // through the raw physical mapping, which bypasses the access
+      // callbacks (see Memory::AccessViolationCallback), so without this
+      // the resolved range stays marked valid in the texture cache and
+      // the game keeps sampling the stale texture. memexport (:4468)
+      // and the scaled-resolve (pipeline/texture/cache.cpp:394)
+      // invalidate; the readback-resolve path was the one that did not.
+      shared_memory_->RangeWrittenByGpu(written_address, written_length);
     }
   }
 

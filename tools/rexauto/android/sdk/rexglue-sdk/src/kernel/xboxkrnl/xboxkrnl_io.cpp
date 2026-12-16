@@ -14,10 +14,12 @@
 
 #include <rex/filesystem/device.h>
 #include <rex/filesystem/devices/xbmovie_device.h>
+#include <rex/filesystem/devices/xbmovie_file.h>
 #include <rex/kernel/xboxkrnl/private.h>
 #include <rex/logging.h>
 #include <rex/memory.h>
 #include <rex/hook.h>
+#include <rex/thread.h>
 #include <rex/types.h>
 #include <rex/system/info/file.h>
 #include <rex/system/kernel_state.h>
@@ -44,6 +46,81 @@ struct CreateOptions {
   // Optimization - file access will be random, not sequential.
   static const uint32_t FILE_RANDOM_ACCESS = 0x00000800;
 };
+
+// (Hunt v1.4.6, caza ronda 6, A3-R6-02.) TranslateVirtual never
+// validates and never returns null, so a guest pointer + length that
+// runs past the end of the mapping SIGSEGVs the host on the
+// memcpy/read/write. Same heap validation as A3-R4-09 (see xam_net.cpp
+// for the full comment), copied here because this file had no range
+// helper at all: reject a range that wraps past 4 GiB, starts or ends
+// outside any heap, or spans heaps of different kinds (or two physical
+// heaps); inside a single heap, require the pages to be accessible
+// (read/write for a destination, readable for a source).
+static bool GuestRangeAccessible(uint32_t guest_address, size_t length, bool writable) {
+  if (!length) {
+    return true;
+  }
+  if (length > UINT32_MAX - guest_address) {
+    return false;
+  }
+  uint32_t high_address = guest_address + static_cast<uint32_t>(length) - 1;
+  rex::memory::BaseHeap* start_heap = REX_KERNEL_MEMORY()->LookupHeap(guest_address);
+  rex::memory::BaseHeap* end_heap = REX_KERNEL_MEMORY()->LookupHeap(high_address);
+  if (!start_heap || !end_heap) {
+    return false;
+  }
+  bool start_physical =
+      start_heap->heap_type() == rex::memory::HeapType::kGuestPhysical;
+  bool end_physical = end_heap->heap_type() == rex::memory::HeapType::kGuestPhysical;
+  if (start_physical != end_physical || (start_physical && start_heap != end_heap)) {
+    return false;
+  }
+  if (start_heap == end_heap) {
+    auto access = start_heap->QueryRangeAccess(guest_address, high_address);
+    if (start_physical) {
+      return access == rex::memory::PageAccess::kReadWrite;
+    }
+    return writable ? access == rex::memory::PageAccess::kReadWrite
+                    : access != rex::memory::PageAccess::kNoAccess;
+  }
+  // (Hunt v1.4.6, ronda 8, A3-R8-13.) The range straddles a heap
+  // boundary -- legitimate allocations never do (each allocation
+  // lives in a single heap) -- and the old code returned true here
+  // without checking anything, so a buffer whose first page is
+  // uncommitted or NoAccess sailed through every GuestRange* check.
+  // Validate both ends instead: the tail of the start heap and the
+  // head of the end heap, with the same read/write rule as above.
+  // (Hunt v1.4.6, ronda 9, A3-R9-10.) A range spanning more than
+  // two heaps is rejected outright below: the middle heap would
+  // otherwise go unchecked, and no legitimate range spans even
+  // one boundary (see the R8-13 comment above).
+  auto range_ok = [&](rex::memory::PageAccess access) {
+    if (start_physical) {
+      return access == rex::memory::PageAccess::kReadWrite;
+    }
+    return writable ? access == rex::memory::PageAccess::kReadWrite
+                    : access != rex::memory::PageAccess::kNoAccess;
+  };
+  uint32_t start_heap_end = start_heap->heap_base() + start_heap->heap_size() - 1;
+  // (Hunt v1.4.6, ronda 9, A3-R9-10.) The heap right after the start
+  // heap must be the end heap: anything else means the range spans
+  // three or more heaps (or a gap in the heap map) and the middle heap
+  // would go unchecked. Reject outright instead of validating only
+  // the two ends.
+  if (REX_KERNEL_MEMORY()->LookupHeap(start_heap_end + 1) != end_heap) {
+    return false;
+  }
+  return range_ok(start_heap->QueryRangeAccess(guest_address, start_heap_end)) &&
+         range_ok(end_heap->QueryRangeAccess(end_heap->heap_base(), high_address));
+}
+
+static bool GuestRangeReadable(uint32_t guest_address, size_t length) {
+  return GuestRangeAccessible(guest_address, length, false);
+}
+
+static bool GuestRangeWritable(uint32_t guest_address, size_t length) {
+  return GuestRangeAccessible(guest_address, length, true);
+}
 
 static bool IsValidPath(const std::string_view s, bool is_pattern) {
   // TODO(gibbed): validate path components individually
@@ -116,7 +193,13 @@ u32 NtCreateFile_entry(mapped_u32 handle_out, u32 desired_access,
     // ..? Some games do this. This parameter is not optional.
     return X_STATUS_INVALID_PARAMETER;
   }
-  assert_not_null(handle_out);
+  // (Hunt v1.4.6, A2-R3-06.) assert_not_null is a no-op in Release; a
+  // NULL handle_out used to write the handle to guest address 0 and
+  // return SUCCESS, leaking the handle. Same guard R6-06 added to
+  // NtOpenSymbolicLinkObject and IoCreateDevice.
+  if (!handle_out) {
+    return X_STATUS_INVALID_PARAMETER;
+  }
 
   auto object_name = REX_KERNEL_MEMORY()->TranslateVirtual<X_ANSI_STRING*>(object_attrs->name_ptr);
 
@@ -164,7 +247,12 @@ u32 NtCreateFile_entry(mapped_u32 handle_out, u32 desired_access,
   if (object_attrs->root_directory != 0xFFFFFFFD &&  // ObDosDevices
       object_attrs->root_directory != 0) {
     auto root_file = REX_KERNEL_OBJECTS()->LookupObject<XFile>(object_attrs->root_directory);
-    assert_not_null(root_file);
+    // (Hunt v1.4.6, ronda 2, A3-R2-02.) LookupObject returns nullptr
+    // for an invalid/closed handle and assert_not_null is a no-op in
+    // Release; root_file->type() on null used to SIGSEGV the host.
+    if (!root_file) {
+      return X_STATUS_INVALID_HANDLE;
+    }
     assert_true(root_file->type() == XObject::Type::File);
 
     root_entry = root_file->entry();
@@ -201,9 +289,23 @@ u32 NtCreateFile_entry(mapped_u32 handle_out, u32 desired_access,
         static_cast<uint32_t>(rex::filesystem::FileDisposition::kOpen);
   }
 
+  // (Hunt v1.4.6, A2-R4-06.) FileDisposition only defines values 0-5; the
+  // unchecked cast below used to let any value through, and OpenFile's
+  // switches silently opened the file while leaving *out_action
+  // unwritten -- the iosb then reported kDoesNotExist for a successful
+  // open. Real NT rejects this with INVALID_PARAMETER.
+  if (creation_disposition > 5) {
+    return X_STATUS_INVALID_PARAMETER;
+  }
+
   // Attempt open (or create).
   rex::filesystem::File* vfs_file;
-  rex::filesystem::FileAction file_action;
+  // (Hunt v1.4.6, A2-R3-05.) OpenFile used to leave this unwritten on
+  // five failure paths, and the io_status_block write below copies it
+  // unconditionally -- so the guest read uninitialized stack as
+  // iosb->information. OpenFile now writes it on every exit; initialize
+  // it here too so no future path can ever leak a garbage value again.
+  rex::filesystem::FileAction file_action = rex::filesystem::FileAction::kDoesNotExist;
   X_STATUS result = REX_KERNEL_FS()->OpenFile(
       root_entry, target_path, rex::filesystem::FileDisposition((uint32_t)creation_disposition),
       desired_access, (create_options & CreateOptions::FILE_DIRECTORY_FILE) != 0,
@@ -307,8 +409,15 @@ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, mapped_void apc_routine_
           REXKRNL_IMPORT_TRACE("NtReadFile",
                                "queue_apc thid={} normal={:#x} ctx={:#x} arg1={:#x} arg2=0",
                                thread ? thread->thread_id() : 0, apc_routine, apc_ctx, apc_arg1);
-          thread->EnqueueApc(apc_routine, apc_ctx, apc_arg1, 0);
-          apc_queued = true;
+          // (Hunt v1.4.6, A2-R3-10.) GetCurrentThread() returns null on a
+          // non-guest thread; the trace above already null-checks, but
+          // the very next statement dereferenced it. No current thread
+          // means nobody to deliver the APC to: skip it, like
+          // NtDeviceIoControlFile's complete_io already does.
+          if (thread) {
+            thread->EnqueueApc(apc_routine, apc_ctx, apc_arg1, 0);
+            apc_queued = true;
+          }
         } else {
           REXKRNL_IMPORT_TRACE("NtReadFile",
                                "skip_apc_queue (no apc_context, status={:#x})", result);
@@ -347,6 +456,18 @@ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, mapped_void apc_routine_
   if (XFAILED(result) && io_status_block) {
     io_status_block->status = result;
     io_status_block->information = 0;
+  }
+
+  // (Hunt v1.4.6, A2-R6-12.) EOF backoff, lock-free: XFile::Read has
+  // returned by now, so no XFile lock is held (the old C-04 sleep ran
+  // inside ReadSync, under file_lock_). Only files that override
+  // EofBackoffMs() (the xbmovie probe) ever sleep here; every other file
+  // returns 0. The iosb already carries the real EOF status above.
+  if (file && result == X_STATUS_END_OF_FILE) {
+    uint32_t backoff_ms = file->file() ? file->file()->EofBackoffMs() : 0;
+    if (backoff_ms > 0) {
+      rex::thread::Sleep(std::chrono::milliseconds(backoff_ms));
+    }
   }
 
   if (ev && signal_event) {
@@ -404,12 +525,20 @@ u32 NtReadFileScatter_entry(u32 file_handle, u32 event_handle, mapped_void apc_r
       if ((uint32_t)apc_routine_ptr & ~1) {
         if (apc_context) {
           auto thread = XThread::GetCurrentThread();
-          thread->EnqueueApc(static_cast<uint32_t>(apc_routine_ptr) & ~1u,
-                             apc_context.guest_address(), io_status_block.guest_address(), 0);
+          // (Hunt v1.4.6, A2-R3-10.) Same null-thread guard as NtReadFile
+          // above: GetCurrentThread() is null on a non-guest thread.
+          if (thread) {
+            thread->EnqueueApc(static_cast<uint32_t>(apc_routine_ptr) & ~1u,
+                               apc_context.guest_address(), io_status_block.guest_address(), 0);
+          }
         }
       }
 
-      if (!file->is_synchronous()) {
+      // (Hunt v1.4.6, A2-R6-08.) Same EOF exemption as NtReadFile above:
+      // END_OF_FILE is terminal -- no more data is coming -- so an async
+      // handle must see EOF, not PENDING (a caller that reads PENDING as
+      // "data is on its way" retries the read forever).
+      if (!file->is_synchronous() && result != X_STATUS_END_OF_FILE) {
         result = X_STATUS_PENDING;
       }
 
@@ -444,6 +573,15 @@ u32 NtReadFileScatter_entry(u32 file_handle, u32 event_handle, mapped_void apc_r
   if (XFAILED(result) && io_status_block) {
     io_status_block->status = result;
     io_status_block->information = 0;
+  }
+
+  // (Hunt v1.4.6, A2-R6-12.) EOF backoff, lock-free -- same as NtReadFile
+  // above: XFile::ReadScatter has returned, so no XFile lock is held.
+  if (file && result == X_STATUS_END_OF_FILE) {
+    uint32_t backoff_ms = file->file() ? file->file()->EofBackoffMs() : 0;
+    if (backoff_ms > 0) {
+      rex::thread::Sleep(std::chrono::milliseconds(backoff_ms));
+    }
   }
 
   if (ev && signal_event) {
@@ -492,8 +630,12 @@ u32 NtWriteFile_entry(u32 file_handle, u32 event_handle, u32 apc_routine, mapped
       if ((uint32_t)apc_routine & ~1) {
         if (apc_context) {
           auto thread = XThread::GetCurrentThread();
-          thread->EnqueueApc(static_cast<uint32_t>(apc_routine) & ~1u, apc_context.guest_address(),
-                             io_status_block.guest_address(), 0);
+          // (Hunt v1.4.6, A2-R3-10.) Same null-thread guard as NtReadFile
+          // above: GetCurrentThread() is null on a non-guest thread.
+          if (thread) {
+            thread->EnqueueApc(static_cast<uint32_t>(apc_routine) & ~1u,
+                               apc_context.guest_address(), io_status_block.guest_address(), 0);
+          }
         }
       }
 
@@ -529,10 +671,15 @@ u32 NtWriteFile_entry(u32 file_handle, u32 event_handle, u32 apc_routine, mapped
 
 u32 NtCreateIoCompletion_entry(mapped_u32 out_handle, u32 desired_access,
                                mapped_void object_attribs, u32 num_concurrent_threads) {
-  auto completion = new XIOCompletion(REX_KERNEL_STATE());
-  if (out_handle) {
-    *out_handle = completion->handle();
+  // (Hunt v1.4.6, A2-R4-19.) The new used to run before this check, so a
+  // NULL out_handle leaked the object (registered in the object table,
+  // never handed out, never released). Validate first.
+  if (!out_handle) {
+    return X_STATUS_INVALID_PARAMETER;
   }
+
+  auto completion = new XIOCompletion(REX_KERNEL_STATE());
+  *out_handle = completion->handle();
 
   return X_STATUS_SUCCESS;
 }
@@ -562,7 +709,10 @@ u32 NtRemoveIoCompletion_entry(u32 handle, mapped_u32 key_context, mapped_u32 ap
 
   auto port = REX_KERNEL_OBJECTS()->LookupObject<XIOCompletion>(handle);
   if (!port) {
-    status = X_STATUS_INVALID_HANDLE;
+    // (Hunt v1.4.6, A2-R4-01.) The old code set INVALID_HANDLE here and
+    // fell through to port->WaitForNotification below -- a null deref
+    // on a host object_ref. Return the intended status instead.
+    return X_STATUS_INVALID_HANDLE;
   }
 
   uint64_t timeout_ticks = timeout ? static_cast<uint32_t>(*timeout)
@@ -589,6 +739,14 @@ u32 NtRemoveIoCompletion_entry(u32 handle, mapped_u32 key_context, mapped_u32 ap
 
 u32 NtQueryFullAttributesFile_entry(ppc_ptr_t<X_OBJECT_ATTRIBUTES> obj_attribs,
                                     ppc_ptr_t<X_FILE_NETWORK_OPEN_INFORMATION> file_info) {
+  // (Hunt v1.4.6, A2-R4-02.) A guest NULL arrives as a host null
+  // (function.h: the marshaller returns T(nullptr) for guest address 0),
+  // so dereferencing either out-pointer below used to SIGSEGV the host.
+  // Same guard NtCreateFile already has for object_attrs.
+  if (!obj_attribs || !file_info) {
+    return X_STATUS_INVALID_PARAMETER;
+  }
+
   auto object_name = REX_KERNEL_MEMORY()->TranslateVirtual<X_ANSI_STRING*>(obj_attribs->name_ptr);
   auto path_str = util::TranslateAnsiPath(REX_KERNEL_MEMORY(), object_name);
   REXKRNL_IMPORT_TRACE("NtQueryFullAttributesFile", "path={}", path_str);
@@ -597,7 +755,11 @@ u32 NtQueryFullAttributesFile_entry(ppc_ptr_t<X_OBJECT_ATTRIBUTES> obj_attribs,
   if (obj_attribs->root_directory != 0xFFFFFFFD &&  // ObDosDevices
       obj_attribs->root_directory != 0) {
     root_file = REX_KERNEL_OBJECTS()->LookupObject<XFile>(obj_attribs->root_directory);
-    assert_not_null(root_file);
+    // (Hunt v1.4.6, ronda 2, A3-R2-02.) Same as NtCreateFile above:
+    // a null root_file used to SIGSEGV the host on ->type().
+    if (!root_file) {
+      return X_STATUS_INVALID_HANDLE;
+    }
     assert_true(root_file->type() == XObject::Type::File);
     assert_always();
   }
@@ -648,6 +810,41 @@ u32 NtQueryDirectoryFile_entry(u32 file_handle, u32 event_handle, u32 apc_routin
     return X_STATUS_INFO_LENGTH_MISMATCH;
   }
 
+  // (Hunt v1.4.6, A2-R4-02.) A guest NULL file_info_ptr used to reach
+  // XFile::QueryDirectory, whose only guard was an assert (a no-op in
+  // Release) before the buffer was written through.
+  if (!file_info_ptr) {
+    return X_STATUS_INVALID_PARAMETER;
+  }
+
+  // (Hunt v1.4.6, caza ronda 6, A3-R6-02.) The NULL check above does
+  // not cover a non-NULL buffer at the end of the mapping: QueryDirectory
+  // writes length bytes (>= 72, guest-controlled, no upper bound) through
+  // it, which SIGSEGVs the host. Validate the output range first.
+  if (!GuestRangeWritable(file_info_ptr.guest_address(), length)) {
+    return X_STATUS_INVALID_PARAMETER;
+  }
+
+  // (Hunt v1.4.6, caza ronda 6, segundo barrido, V-R6-01.) Same class as
+  // A3-R6-02/A3-R6-04, in this same function: io_status_block is only
+  // null-checked but written (8 bytes) at the end, and file_name's struct
+  // (8 bytes) and its nested string (pointer + length) are read by
+  // TranslateAnsiPath with no range check. A non-NULL pointer at the end
+  // of the mapping SIGSEGVs the host. Validate both ranges first; a NULL
+  // file_name is a valid "no filter" (TranslateAnsiString returns ""), and
+  // length 0 reads nothing, so both skip the nested check.
+  if (io_status_block &&
+      !GuestRangeWritable(io_status_block.guest_address(), sizeof(X_IO_STATUS_BLOCK))) {
+    return X_STATUS_INVALID_PARAMETER;
+  }
+  if (file_name && !GuestRangeReadable(file_name.guest_address(), sizeof(X_ANSI_STRING))) {
+    return X_STATUS_INVALID_PARAMETER;
+  }
+  if (file_name && file_name->length &&
+      !GuestRangeReadable(static_cast<uint32_t>(file_name->pointer), file_name->length)) {
+    return X_STATUS_INVALID_PARAMETER;
+  }
+
   X_STATUS result = X_STATUS_UNSUCCESSFUL;
   uint32_t info = 0;
 
@@ -661,12 +858,17 @@ u32 NtQueryDirectoryFile_entry(u32 file_handle, u32 event_handle, u32 apc_routin
 
   if (file) {
     // X_FILE_DIRECTORY_INFORMATION dir_info = {0};
-    result = file->QueryDirectory(file_info_ptr, length, name, restart_scan != 0);
+    // (Hunt v1.4.6, A2-R4-17.) The iosb used to report the caller's
+    // whole buffer length, but QueryDirectory writes a single entry:
+    // report the bytes it actually wrote.
+    size_t bytes_written = 0;
+    result = file->QueryDirectory(file_info_ptr, length, name, restart_scan != 0, &bytes_written);
     if (XSUCCEEDED(result)) {
-      info = length;
+      info = static_cast<uint32_t>(bytes_written);
     }
   } else {
-    result = X_STATUS_NO_SUCH_FILE;
+    // (Hunt v1.4.6, A2-R4-18.) A bad handle is not a missing file.
+    result = X_STATUS_INVALID_HANDLE;
   }
 
   if (XFAILED(result)) {
@@ -682,7 +884,18 @@ u32 NtQueryDirectoryFile_entry(u32 file_handle, u32 event_handle, u32 apc_routin
 }
 
 u32 NtFlushBuffersFile_entry(u32 file_handle, ppc_ptr_t<X_IO_STATUS_BLOCK> io_status_block_ptr) {
+  // (Hunt v1.4.6, A2-R4-19.) This used to return SUCCESS without ever
+  // looking at the handle or flushing anything -- including for an
+  // invalid handle. Validate the handle and flush for real (HostPath
+  // files fsync; other files have nothing buffered, so their flush is
+  // a no-op -- but an invalid handle now fails honestly).
+  auto file = REX_KERNEL_OBJECTS()->LookupObject<XFile>(file_handle);
   auto result = X_STATUS_SUCCESS;
+  if (!file) {
+    result = X_STATUS_INVALID_HANDLE;
+  } else {
+    file->Flush();
+  }
 
   if (io_status_block_ptr) {
     io_status_block_ptr->status = result;
@@ -698,7 +911,11 @@ u32 NtOpenSymbolicLinkObject_entry(mapped_u32 handle_out,
   if (!object_attrs) {
     return X_STATUS_INVALID_PARAMETER;
   }
-  assert_not_null(handle_out);
+  // (Audit A3, ronda 6, R6-06.) assert_not_null is a no-op in Release;
+  // a NULL handle_out used to write the handle to guest address 0.
+  if (!handle_out) {
+    return X_STATUS_INVALID_PARAMETER;
+  }
 
   assert_true(object_attrs->attributes == 64);  // case insensitive
 
@@ -746,8 +963,27 @@ u32 NtQuerySymbolicLinkObject_entry(u32 handle, ppc_ptr_t<X_ANSI_STRING> target)
   if (!symlink) {
     return X_STATUS_NO_SUCH_FILE;
   }
+  // (Hunt v1.4.6, A2-R4-02.) A guest NULL target used to be dereferenced
+  // below (and its pointer passed to TranslateVirtual unchecked).
+  if (!target) {
+    return X_STATUS_INVALID_PARAMETER;
+  }
+  // (Hunt v1.4.6, caza ronda 6, A3-R6-02.) The NULL check does not cover
+  // a non-NULL struct at the end of the mapping: target->maximum_length
+  // is read and target->length written below, and target->pointer is
+  // memcpy'd into. Validate the 8-byte struct range before the first
+  // field access, and the target buffer range before the memcpy.
+  if (!GuestRangeWritable(target.guest_address(), sizeof(X_ANSI_STRING))) {
+    return X_STATUS_INVALID_PARAMETER;
+  }
   auto length = std::min(static_cast<size_t>(target->maximum_length), symlink->target().size());
   if (length > 0) {
+    if (!target->pointer) {
+      return X_STATUS_INVALID_PARAMETER;
+    }
+    if (!GuestRangeWritable(static_cast<uint32_t>(target->pointer), length)) {
+      return X_STATUS_INVALID_PARAMETER;
+    }
     auto target_buf = REX_KERNEL_MEMORY()->TranslateVirtual(target->pointer);
     std::memcpy(target_buf, symlink->target().c_str(), length);
   }
@@ -777,6 +1013,36 @@ u32 NtDeviceIoControlFile_entry(u32 handle, u32 event_handle, u32 apc_routine, u
   const uint32_t X_IOCTL_DISK_GET_DRIVE_GEOMETRY = 0x70000;
   const uint32_t X_IOCTL_DISK_GET_PARTITION_INFO = 0x74004;
 
+  // (Audit A-5.) Complete the call on every exit below (R7-D3): write the
+  // caller's IO_STATUS_BLOCK, signal its event and queue its APC. The disk
+  // branches used to return bare, so a caller waiting on any of the three
+  // would hang (or read a STALE iosb status left over from a previous call
+  // and believe the IOCTL succeeded). `information` is the bytes written
+  // to the output buffer on success, 0 on error. Defined before the
+  // xbmovie branch so that branch uses it too instead of duplicating the
+  // completion by hand.
+  auto complete_io = [&](X_STATUS status, uint32_t information) {
+    if (io_status_block) {
+      auto* iosb = REX_KERNEL_MEMORY()->TranslateVirtual<X_IO_STATUS_BLOCK*>(io_status_block);
+      if (iosb) {
+        iosb->status = status;
+        iosb->information = information;
+      }
+    }
+    if (event_handle) {
+      auto ev = REX_KERNEL_OBJECTS()->LookupObject<XEvent>(event_handle);
+      if (ev) {
+        ev->Set(0, false);
+      }
+    }
+    if ((apc_routine & ~1u) && apc_context) {
+      auto thread = XThread::GetCurrentThread();
+      if (thread) {
+        thread->EnqueueApc(apc_routine & ~1u, apc_context, io_status_block, 0);
+      }
+    }
+  };
+
   // (Audit C, ronda 2.) Probe for the xbmovie video device. This function
   // only knows the two disk IOCTLs above; any other code falls through to
   // REXKRNL_DEBUG (invisible at log_level=info) + assert_always (a no-op
@@ -786,77 +1052,116 @@ u32 NtDeviceIoControlFile_entry(u32 handle, u32 event_handle, u32 apc_routine, u
   // that can reveal them -- and answer NOT_IMPLEMENTED so the caller can
   // distinguish "unknown IOCTL on the video device" from "bad handle".
   // Handles for any other device take the historical path unchanged.
+  // (Hunt v1.4.6, A2-R6-01.) NOT_IMPLEMENTED forever was a trap, not a
+  // probe: a component that retries its start IOCTL until it succeeds
+  // spins with no sleep, no counter and no exit -- and every iteration
+  // used to emit an unthrottled WARN with a disk flush, so the log itself
+  // stole the guest thread. Now the streak is counted per handle with
+  // exponential backoff (1-8 ms, taken here -- this function holds no
+  // XFile lock), the log is throttled to the first 8 + every 16, and
+  // after 64 consecutive NOT_IMPLEMENTED answers to the SAME code the
+  // probe answers X_STATUS_END_OF_FILE instead: the probe's established
+  // "movie ended" signal (same as its reads), which lets a retrying
+  // component terminate and move on instead of spinning forever. The
+  // first 64 answers are still honest NOT_IMPLEMENTED, so a component
+  // that falls back to another method after a few failures never sees
+  // the terminal status. The call is still completed on every exit
+  // (iosb + event + APC, R7-D3) via complete_io above.
   {
     auto xbmovie_file = REX_KERNEL_OBJECTS()->LookupObject<XFile>(handle);
     if (xbmovie_file && xbmovie_file->device() &&
         xbmovie_file->device()->name() == "XbMovieDevice") {
-      REXKRNL_WARN("NtDeviceIoControlFile(xbmovie): ioctl={:#x} in_len={} out_len={}",
-                   io_control_code, input_buffer_len, output_buffer_len);
-      // (Audit D, ronda 7, R7-D3.) Complete the call instead of returning
-      // bare: before this fix the branch returned NOT_IMPLEMENTED without
-      // writing the caller's IO_STATUS_BLOCK, without signalling its event
-      // and without queueing its APC, so a caller that waits on any of the
-      // three would hang (or read a STALE iosb status -- e.g. SUCCESS left
-      // over from a previous read -- and believe the IOCTL succeeded).
-      // NtReadFile/NtWriteFile in this file all complete synchronously
-      // this way; the disk-IOCTL branches below keep their historical path
-      // unchanged. Latently unreachable today (the game never resolves
-      // NtDeviceIoControlFile, R4-D2), but the probe exists to reveal the
-      // protocol if the component ever reaches it, and a hung game would
-      // reveal nothing after the first line.
-      if (io_status_block) {
-        auto* iosb = REX_KERNEL_MEMORY()->TranslateVirtual<X_IO_STATUS_BLOCK*>(io_status_block);
-        if (iosb) {
-          iosb->status = X_STATUS_NOT_IMPLEMENTED;
-          iosb->information = 0;
-        }
+      auto* movie = xbmovie_file->file()
+                        ? static_cast<rex::filesystem::XbMovieFile*>(xbmovie_file->file())
+                        : nullptr;
+      bool terminate = false;
+      uint32_t backoff_ms = 0;
+      uint32_t streak = 0;
+      if (movie) {
+        terminate = movie->RecordUnimplementedIoctl(io_control_code);
+        backoff_ms = movie->IoctlBackoffMs();
+        streak = movie->ConsecutiveIoctlCount();
       }
-      if (event_handle) {
-        auto ev = REX_KERNEL_OBJECTS()->LookupObject<XEvent>(event_handle);
-        if (ev) {
-          ev->Set(0, false);
-        }
+      // (Round 2 second sweep, LOW-2.) Log the termination exactly once:
+      // 64 % 16 == 0, so a bare `streak == 64` term would repeat at 80, 96,
+      // ... — gate the throttled cadence on !terminate instead.
+      if ((streak <= 8 || streak % 16 == 0) && !terminate || streak == 64) {
+        REXKRNL_WARN(
+            "NtDeviceIoControlFile(xbmovie): ioctl={:#x} in_len={} out_len={} streak={}{}",
+            io_control_code, input_buffer_len, output_buffer_len, streak,
+            terminate ? " -> END_OF_FILE (start retry limit reached, movie ended)" : "");
       }
-      if ((apc_routine & ~1u) && apc_context) {
-        auto thread = XThread::GetCurrentThread();
-        if (thread) {
-          thread->EnqueueApc(apc_routine & ~1u, apc_context, io_status_block, 0);
-        }
+      X_STATUS status = terminate ? X_STATUS_END_OF_FILE : X_STATUS_NOT_IMPLEMENTED;
+      if (backoff_ms > 0) {
+        rex::thread::Sleep(std::chrono::milliseconds(backoff_ms));
       }
-      return X_STATUS_NOT_IMPLEMENTED;
+      complete_io(status, 0);
+      return status;
     }
   }
 
+  uint32_t bytes_written = 0;
   if (io_control_code == X_IOCTL_DISK_GET_DRIVE_GEOMETRY) {
     if (output_buffer_len < 0x8) {
       assert_always();
+      complete_io(X_STATUS_BUFFER_TOO_SMALL, 0);
       return X_STATUS_BUFFER_TOO_SMALL;
+    }
+    // (Hunt v1.4.6, A2-R4-11.) Only the length was checked: a NULL
+    // output buffer with a plausible length wrote 8 bytes to guest
+    // address 0 instead of failing.
+    if (!output_buffer) {
+      complete_io(X_STATUS_INVALID_PARAMETER, 0);
+      return X_STATUS_INVALID_PARAMETER;
     }
     memory::store_and_swap<uint32_t>(output_buffer, cache_size / 512);
     memory::store_and_swap<uint32_t>(output_buffer + 4, 512);
+    bytes_written = 0x8;
   } else if (io_control_code == X_IOCTL_DISK_GET_PARTITION_INFO) {
     if (output_buffer_len < 0x10) {
       assert_always();
+      complete_io(X_STATUS_BUFFER_TOO_SMALL, 0);
       return X_STATUS_BUFFER_TOO_SMALL;
+    }
+    // (Hunt v1.4.6, A2-R4-11.) Same NULL-output hole as the geometry
+    // branch above (16 bytes to guest address 0).
+    if (!output_buffer) {
+      complete_io(X_STATUS_INVALID_PARAMETER, 0);
+      return X_STATUS_INVALID_PARAMETER;
     }
     memory::store_and_swap<uint64_t>(output_buffer, 0);
     memory::store_and_swap<uint64_t>(output_buffer + 8, cache_size);
+    bytes_written = 0x10;
   } else {
     REXKRNL_DEBUG("NtDeviceIoControlFile(0x{:X}) - unhandled IOCTL!", uint32_t(io_control_code));
     assert_always();
+    complete_io(X_STATUS_INVALID_PARAMETER, 0);
     return X_STATUS_INVALID_PARAMETER;
   }
 
+  complete_io(X_STATUS_SUCCESS, bytes_written);
   return X_STATUS_SUCCESS;
 }
 
 u32 IoCreateDevice_entry(u32 device_struct, u32 r4, u32 r5, u32 r6, u32 r7, mapped_u32 out_struct) {
+  // (Audit A3, ronda 6, R6-06.) A NULL out_struct used to write the
+  // device pointer to guest address 0, after leaking two heap allocs.
+  if (!out_struct) {
+    return X_STATUS_INVALID_PARAMETER;
+  }
+
   // Called from XMountUtilityDrive XAM-task code
   // That code tries writing things to a pointer at out_struct+0x18
   // We'll alloc some scratch space for it so it doesn't cause any exceptions
 
   // 0x24 is guessed size from accesses to out_struct - likely incorrect
   auto out_guest = REX_KERNEL_MEMORY()->SystemHeapAlloc(0x24);
+  // (Second sweep, V-A2-04.) An exhausted system heap returns 0, and
+  // the memset below used to write 0x24 bytes to guest address 0
+  // (TranslateVirtual never returns null). Fail honestly instead.
+  if (!out_guest) {
+    return X_STATUS_NO_MEMORY;
+  }
 
   auto out = REX_KERNEL_MEMORY()->TranslateVirtual<uint8_t*>(out_guest);
   memset(out, 0, 0x24);
@@ -864,6 +1169,15 @@ u32 IoCreateDevice_entry(u32 device_struct, u32 r4, u32 r5, u32 r6, u32 r7, mapp
   // XMountUtilityDrive writes some kind of header here
   // 0x1000 bytes should be enough to store it
   auto out_guest2 = REX_KERNEL_MEMORY()->SystemHeapAlloc(0x1000);
+  // (Second sweep, V-A2-04.) Same unchecked alloc: the store below
+  // would write the second pointer into the first buffer's header
+  // slot, and the caller would read a NULL device pointer as valid.
+  // Give the first block back -- it is already allocated, and leaking
+  // it on this already-failing path would only shrink the heap further.
+  if (!out_guest2) {
+    REX_KERNEL_MEMORY()->SystemHeapFree(out_guest);
+    return X_STATUS_NO_MEMORY;
+  }
   memory::store_and_swap(out + 0x18, out_guest2);
 
   *out_struct = out_guest;
@@ -872,12 +1186,14 @@ u32 IoCreateDevice_entry(u32 device_struct, u32 r4, u32 r5, u32 r6, u32 r7, mapp
 
 u32 IoDismountVolumeByFileHandle_entry(u32 handle) {
   REXKRNL_WARN("IoDismountVolumeByFileHandle({:#x}) - stub", (uint32_t)handle);
-  return X_STATUS_SUCCESS;
+  // (Audit A3, ronda 6, R6-05.) Was SUCCESS without dismounting anything.
+  return X_STATUS_NOT_IMPLEMENTED;
 }
 
 u32 IoDismountVolumeByName_entry(ppc_ptr_t<X_ANSI_STRING> name) {
   REXKRNL_WARN("IoDismountVolumeByName - stub");
-  return X_STATUS_SUCCESS;
+  // (Audit A3, ronda 6, R6-05.) Was SUCCESS without dismounting anything.
+  return X_STATUS_NOT_IMPLEMENTED;
 }
 
 u32 IoSynchronousDeviceIoControlRequest_entry(u32 ioctl, mapped_void device_object,
@@ -885,19 +1201,32 @@ u32 IoSynchronousDeviceIoControlRequest_entry(u32 ioctl, mapped_void device_obje
                                               mapped_void output_buffer, u32 output_length,
                                               mapped_u32 returned_length, u32 unk) {
   REXKRNL_WARN("IoSynchronousDeviceIoControlRequest({:#x}) - stub", (uint32_t)ioctl);
-  return X_STATUS_SUCCESS;
+  // (Audit A3, ronda 6, R6-05.) Was SUCCESS without running the IOCTL or
+  // writing the out-params: callers believed the request ran and read
+  // output that was never produced. Fail honestly, and zero the byte
+  // count so a caller that ignores the status does not read a stale length.
+  if (returned_length) {
+    *returned_length = 0;
+  }
+  return X_STATUS_NOT_IMPLEMENTED;
 }
 
 u32 StfsCreateDevice_entry(mapped_void device_object, u32 flags, mapped_u32 out_device) {
   REXKRNL_WARN("StfsCreateDevice - stub");
-  // if (out_device) *out_device = 0;
-  return X_STATUS_SUCCESS;
+  // (Audit A3, ronda 6, R6-05.) Was SUCCESS without creating the device
+  // or writing *out_device (the write was commented out): callers used
+  // an uninitialized device pointer. Write NULL and fail honestly.
+  if (out_device) {
+    *out_device = 0;
+  }
+  return X_STATUS_NOT_IMPLEMENTED;
 }
 
 u32 StfsControlDevice_entry(mapped_void device_object, u32 ioctl, mapped_void input_buffer,
                             u32 input_length, mapped_void output_buffer, u32 output_length) {
   REXKRNL_WARN("StfsControlDevice({:#x}) - stub", (uint32_t)ioctl);
-  return X_STATUS_SUCCESS;
+  // (Audit A3, ronda 6, R6-05.) Was SUCCESS without running the IOCTL.
+  return X_STATUS_NOT_IMPLEMENTED;
 }
 
 }  // namespace rex::kernel::xboxkrnl
@@ -927,17 +1256,25 @@ REX_EXPORT(__imp__IoSynchronousDeviceIoControlRequest,
 REX_EXPORT(__imp__StfsCreateDevice, rex::kernel::xboxkrnl::StfsCreateDevice_entry)
 REX_EXPORT(__imp__StfsControlDevice, rex::kernel::xboxkrnl::StfsControlDevice_entry)
 
+// (Audit A-6.) Stub return values: a bare REX_STUB leaves r3 = arg0
+// (a guest pointer, 0x82...), which as NTSTATUS has the high bit set
+// (failure) and as a pointer is a bogus address. NTSTATUS routines
+// return X_STATUS_NOT_IMPLEMENTED (honest failure, no lie-success);
+// pointer routines return 0 (NULL). VOID routines keep the bare stub:
+// their r3 is ignored by the caller. Left pending (signature not
+// verified): IoInvalidDeviceRequest, IoAcquireCancelSpinLock,
+// IoReleaseCancelSpinLock, SataCdRomRecordReset.
 REX_EXPORT_STUB(__imp__IoAcquireDeviceObjectLock);
-REX_EXPORT_STUB(__imp__IoAllocateIrp);
-REX_EXPORT_STUB(__imp__IoBuildAsynchronousFsdRequest);
-REX_EXPORT_STUB(__imp__IoBuildDeviceIoControlRequest);
-REX_EXPORT_STUB(__imp__IoBuildSynchronousFsdRequest);
-REX_EXPORT_STUB(__imp__IoCallDriver);
-REX_EXPORT_STUB(__imp__IoCheckShareAccess);
+REX_EXPORT_STUB_RETURN(__imp__IoAllocateIrp, 0);
+REX_EXPORT_STUB_RETURN(__imp__IoBuildAsynchronousFsdRequest, 0);
+REX_EXPORT_STUB_RETURN(__imp__IoBuildDeviceIoControlRequest, 0);
+REX_EXPORT_STUB_RETURN(__imp__IoBuildSynchronousFsdRequest, 0);
+REX_EXPORT_STUB_RETURN(__imp__IoCallDriver, X_STATUS_NOT_IMPLEMENTED);
+REX_EXPORT_STUB_RETURN(__imp__IoCheckShareAccess, X_STATUS_NOT_IMPLEMENTED);
 REX_EXPORT_STUB(__imp__IoCompleteRequest);
-REX_EXPORT_STUB(__imp__IoCreateFile);
+REX_EXPORT_STUB_RETURN(__imp__IoCreateFile, X_STATUS_NOT_IMPLEMENTED);
 REX_EXPORT_STUB(__imp__IoDeleteDevice);
-REX_EXPORT_STUB(__imp__IoDismountVolume);
+REX_EXPORT_STUB_RETURN(__imp__IoDismountVolume, X_STATUS_NOT_IMPLEMENTED);
 REX_EXPORT_STUB(__imp__IoFreeIrp);
 REX_EXPORT_STUB(__imp__IoInitializeIrp);
 REX_EXPORT_STUB(__imp__IoInvalidDeviceRequest);
@@ -949,14 +1286,14 @@ REX_EXPORT_STUB(__imp__IoSetShareAccess);
 REX_EXPORT_STUB(__imp__IoStartNextPacket);
 REX_EXPORT_STUB(__imp__IoStartNextPacketByKey);
 REX_EXPORT_STUB(__imp__IoStartPacket);
-REX_EXPORT_STUB(__imp__IoSynchronousFsdRequest);
-REX_EXPORT_STUB(__imp__NtDeleteFile);
-REX_EXPORT_STUB(__imp__NtSetSystemTime);
-REX_EXPORT_STUB(__imp__NtWriteFileGather);
+REX_EXPORT_STUB_RETURN(__imp__IoSynchronousFsdRequest, X_STATUS_NOT_IMPLEMENTED);
+REX_EXPORT_STUB_RETURN(__imp__NtDeleteFile, X_STATUS_NOT_IMPLEMENTED);
+REX_EXPORT_STUB_RETURN(__imp__NtSetSystemTime, X_STATUS_NOT_IMPLEMENTED);
+REX_EXPORT_STUB_RETURN(__imp__NtWriteFileGather, X_STATUS_NOT_IMPLEMENTED);
 REX_EXPORT_STUB(__imp__IoAcquireCancelSpinLock);
 REX_EXPORT_STUB(__imp__IoReleaseCancelSpinLock);
-REX_EXPORT_STUB(__imp__NtCancelIoFile);
-REX_EXPORT_STUB(__imp__NtCancelIoFileEx);
-REX_EXPORT_STUB(__imp__SvodCreateDevice);
+REX_EXPORT_STUB_RETURN(__imp__NtCancelIoFile, X_STATUS_NOT_IMPLEMENTED);
+REX_EXPORT_STUB_RETURN(__imp__NtCancelIoFileEx, X_STATUS_NOT_IMPLEMENTED);
+REX_EXPORT_STUB_RETURN(__imp__SvodCreateDevice, X_STATUS_NOT_IMPLEMENTED);
 
 REX_EXPORT_STUB(__imp__SataCdRomRecordReset);

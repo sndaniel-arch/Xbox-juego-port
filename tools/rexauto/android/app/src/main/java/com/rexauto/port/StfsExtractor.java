@@ -18,6 +18,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -42,13 +43,28 @@ public final class StfsExtractor {
     public static final int VOLUME_STFS = 0;
     public static final int VOLUME_SVOD = 1;
 
-    /** Reads the first 0x400 bytes and tells whether this is a CON/LIVE/PIRS package. */
+    /** Reads the first 0x400 bytes and tells whether this is a CON/LIVE/PIRS package. Returns null when it is not a package. */
     public static ByteBuffer readHeader(FileChannel ch) throws IOException {
         if (ch.size() < 0x400) return null;
         ByteBuffer h = ByteBuffer.allocate(0x400).order(ByteOrder.BIG_ENDIAN);
-        while (h.hasRemaining()) { if (ch.read(h, h.position()) <= 0) break; }
+        // (Hunt v1.4.6 ronda 8, A4-R8-03.) Misma familia que A4-R7-05
+        // (magicAt): el break en lectura corta y el return null
+        // posterior no distinguian "no es un paquete" de "paquete
+        // truncado" -- un STFS/GoD truncado (o un provider SAF que
+        // entrega menos bytes de los que size() promete) caia en
+        // importPackage como null y terminaba en err_not_iso, el
+        // mensaje equivocado. Una lectura corta aqui es un paquete
+        // truncado: tirar con el motivo real, que importPackage
+        // propaga hasta fail() (SetupActivity). El guard de tamano de
+        // arriba se queda como null, igual que el de magicAt: un
+        // fichero que por su propio tamano no llega a 0x400 no puede
+        // ser un paquete. El chequeo de limit() posterior ya no hace
+        // falta: el bucle solo sale con el buffer lleno, o tirando.
+        while (h.hasRemaining()) {
+            if (ch.read(h, h.position()) <= 0)
+                throw new IOException("STFS: truncated package header (short read, file truncated?)");
+        }
         h.flip();
-        if (h.limit() < 0x400) return null;
         String magic = new String(h.array(), 0, 4, java.nio.charset.StandardCharsets.ISO_8859_1);
         if (!magic.equals("CON ") && !magic.equals("LIVE") && !magic.equals("PIRS")) return null;
         return h;
@@ -78,7 +94,24 @@ public final class StfsExtractor {
         private final int ftBlockCount, ftBlockNumber;
         private final long baseOff;
         private final long[] blockStep = new long[2];
-        private final Map<Long, ByteBuffer> hashCache = new HashMap<>();
+        // (Caza ronda 7, A4-R7-06.) Bounded LRU: the old unbounded HashMap
+        // kept one 4 KiB hash block per distinct hash-block offset visited
+        // until the Stfs was released at the end of the import -- ~43 MB
+        // on a very fragmented 7 GiB package (~10.8 K level-0 hash blocks:
+        // one hash block covers L[0] = 170 data blocks). 512 entries is
+        // 2 MiB worst case and still far above the live working set: a
+        // hash block is hit ~170 times in a row while its data blocks are
+        // walked, then abandoned, so only a handful of entries are hot at
+        // any moment and sequential imports never notice the eviction.
+        // Access-ordered so the eviction drops the least-recently-used
+        // entry, not an arbitrary one.
+        private static final int HASH_CACHE_MAX_ENTRIES = 512;
+        private final Map<Long, ByteBuffer> hashCache = new LinkedHashMap<Long, ByteBuffer>(64, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<Long, ByteBuffer> eldest) {
+                return size() > HASH_CACHE_MAX_ENTRIES;
+            }
+        };
 
         public Stfs(FileChannel ch, ByteBuffer d) {
             this.ch = ch;
@@ -193,7 +226,10 @@ public final class StfsExtractor {
                 String rel = relPath(entries, i);
                 if (rel.isEmpty()) continue;
                 File out = new File(dest, rel);
-                if (!out.getCanonicalPath().startsWith(dest.getCanonicalPath())) continue;
+                // (Caza ronda 6, A4-R6-06.) startsWith sin separador dejaba
+                // pasar un hermano con prefijo (game-evil pasa como game):
+                // exigir el separador tras el destino.
+                if (!out.getCanonicalPath().startsWith(dest.getCanonicalPath() + File.separator)) continue;
                 if (e.directory) { out.mkdirs(); continue; }
                 File parent = out.getParentFile();
                 if (parent != null && !parent.isDirectory() && !parent.mkdirs()) throw new IOException("mkdir " + parent);
@@ -203,13 +239,25 @@ public final class StfsExtractor {
                         while (remaining > 0 && bi != END) {
                             int n = (int) Math.min(BLOCK, remaining);
                             ByteBuffer b = readAt(blockToOffset(bi), n);
+                            // (Caza ronda 6, A4-R6-03.) La lectura corta y
+                            // la cadena de bloques rota terminaban el bucle
+                            // en silencio y dejaban un archivo corto que
+                            // pasaba la validacion de titulo (solo mira
+                            // 16 KiB de cabecera). El ISO y GoD SI tiran
+                            // en lectura corta (R7-F3 / R8-F3): misma
+                            // convencion aqui, antes de escribir nada.
+                            if (b.limit() < n) throw new IOException("STFS: short read at block " + bi + " (truncated package?)");
                             os.write(b.array(), 0, b.limit());
                             done += b.limit();
-                            if (b.limit() < n) break;
                             remaining -= n;
                             bi = e.contiguous ? bi + 1 : nextBlock(bi);
                         }
+                        if (remaining > 0) throw new IOException("STFS: truncated file " + rel + ": block chain ended at " + (e.length - remaining) + " of " + e.length + " bytes");
                     }
+                    // (Caza ronda 6, A4-R6-03.) Comprobacion final: el
+                    // archivo en disco debe medir exactamente lo que la
+                    // tabla promete, aunque el bucle de arriba no fallara.
+                    if (out.length() != e.length) throw new IOException("STFS: truncated file " + rel + ": wrote " + out.length() + " of " + e.length + " bytes");
                     if (progress != null) progress.onProgress(rel, done, total);
                 } else {
                     done += e.length;
@@ -261,12 +309,33 @@ public final class StfsExtractor {
             vd = ByteBuffer.allocate(0x800).order(ByteOrder.LITTLE_ENDIAN);
             while (vd.hasRemaining()) { if (f0.read(vd, magicOff + vd.position()) <= 0) break; }
             vd.flip();
+            // (Hunt v1.4.6 ronda 4, A4-R4-12.) Same truncated-descriptor
+            // hole as IsoExtractor.list(): a GoD cut short after the 20
+            // magic bytes left vd short, and the getInt(0x14/0x18) calls
+            // in list() threw BufferUnderflowException (unchecked). Fail
+            // here, at open time, with a clean IOException instead.
+            if (vd.limit() < 0x1C) throw new IOException("GoD: truncated volume descriptor");
         }
 
         private static boolean magicAt(FileChannel f, long off) throws IOException {
             if (off + 20 > f.size()) return false;
             ByteBuffer m = ByteBuffer.allocate(20);
-            f.read(m, off);
+            // (Caza ronda 7, A4-R7-05.) Same family as A4-R6-09: the old
+            // code ignored f.read()'s return, so a short read (a SAF
+            // provider handing back fewer bytes than f.size() promises)
+            // degraded to "no magic at this offset" and the Svod
+            // constructor ended up throwing "GDFX magic block not
+            // found" -- the wrong diagnosis for a truncated container.
+            // Loop until the 20 bytes are in, like readAt()/readHeader()
+            // do elsewhere in this file; a short read is a truncated
+            // file, so say so (distinct message from the constructor's
+            // "not found"). The size guard above still returns false
+            // when the offset is out of range by the file's own size.
+            while (m.hasRemaining()) {
+                if (f.read(m, off + m.position()) <= 0)
+                    throw new IOException("GoD: truncated GDFX magic block at offset 0x"
+                            + Long.toHexString(off) + " (short read, file truncated?)");
+            }
             m.flip();
             return IsoExtractor.isGdfxMagic(m);
         }
@@ -370,6 +439,19 @@ public final class StfsExtractor {
             try (ParcelFileDescriptor pfd = cr.openFileDescriptor(doc, "r")) {
                 if (pfd == null) continue;
                 try (FileChannel ch = new FileInputStream(pfd.getFileDescriptor()).getChannel()) {
+                    // (Hunt v1.4.6 ronda 8, A4-R8-03.) readHeader tira
+                    // IOException en lectura corta (paquete truncado);
+                    // aqui se traga a proposito y el archivo se salta,
+                    // igual que un no-paquete: esto es un escaneo de
+                    // carpeta buscando CUALQUIER paquete valido, y un
+                    // candidato truncado no debe abortar la busqueda de
+                    // los demas. Si la carpeta solo contiene el
+                    // truncado, el import termina en "no se encontro el
+                    // juego en la carpeta" -- diagnostico menos preciso
+                    // que en importPackage (fichero unico, donde el
+                    // throw si llega al usuario), pero abortar el
+                    // escaneo seria peor: una carpeta puede tener el
+                    // truncado Y el valido. Decision documentada.
                     hdr = readHeader(ch);
                 }
             } catch (Exception e) {
@@ -436,6 +518,18 @@ public final class StfsExtractor {
                 });
                 if (parts.size() != dataFileCount)
                     throw new IOException("GoD: header expects " + dataFileCount + " data files, folder holds " + parts.size() + " (incomplete copy?)");
+                // (Caza ronda 6, A4-R6-11.) El conteo solo no basta: una
+                // carpeta con el numero justo pero la secuencia rota (falta
+                // Data0000 y sobra Data0005) desplazaba todo el volumen
+                // sin error legible, porque Svod lee por orden de nombre.
+                // Exigir exactamente Data0000..Data{count-1}.
+                for (int i = 0; i < parts.size(); i++) {
+                    String num = Integer.toString(i);
+                    while (num.length() < 4) num = "0" + num;
+                    String want = "Data" + num;
+                    if (!want.equalsIgnoreCase(parts.get(i)[1]))
+                        throw new IOException("GoD: data files out of sequence: expected " + want + ", found " + parts.get(i)[1] + " (incomplete copy?)");
+                }
                 for (String[] part : parts) {
                     // (Ronda 5, auditor F — R5-F2.) Igual que el header: un pfd
                     // null aqui llegaba al constructor Svod y tiraba NPE.

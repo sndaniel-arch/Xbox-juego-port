@@ -13,7 +13,11 @@
 #include <array>
 #include <cstddef>
 #include <cstring>
+#include <memory>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include <rex/assert.h>
 #include <rex/bit.h>
@@ -31,7 +35,10 @@
 #include <rex/math.h>
 #include <rex/ui/vulkan/mem_alloc.h>
 #include <rex/ui/vulkan/ui_samplers.h>
+#include <rex/ui/vulkan/upload_buffer_pool.h>
 #include <rex/ui/vulkan/util.h>
+
+#include "etc2_encode.h"
 
 REXCVAR_DEFINE_BOOL(non_seamless_cube_map, false, "GPU", "Use non-seamless cube map sampling");
 
@@ -104,7 +111,326 @@ namespace {
 constexpr VkFormat kInvalidTextureFetchFallbackFormat = VK_FORMAT_R8G8B8A8_UNORM;
 const VkClearColorValue kInvalidTextureFetchFallbackColor = {{0.0f, 0.0f, 0.0f, 0.0f}};
 
+// (Run #11, F3, point 6.) Page size for the BC -> ETC2 staging pool
+// (member etc2_upload_pool_): the 2 MiB default page size would be too
+// small for a single 4096x4096 ETC2 RGBA level at 16 MB, so pages are
+// 16 MiB.
+constexpr VkDeviceSize kEtc2UploadPoolPageSize = VkDeviceSize(16) * 1024 * 1024;
+
+// (Audit A-3.) CPU BC -> ETC2 transcode budget + failure cooldown. The
+// transcode runs synchronously on the graphics thread inside
+// LoadTextureDataFromResidentMemoryImpl, so one 1024x1024 BC texture
+// (~65k blocks, decode + re-encode per block) can stall a whole frame.
+// 4096 blocks ~= one 256x256 texture: enough that a frame still makes
+// progress, small enough that the stall stays a fraction of a frame at
+// 60 fps (block counts, not measured timings -- see the evidence file).
+// A texture that fails to transcode 3 times in a row is served the 1x1
+// placeholder for 60 submissions (~1 s at 60 fps, same cooldown as the
+// R8-C1 pipeline retry) instead of retrying every frame.
+constexpr uint32_t kEtc2MaxBlocksPerSubmission = 4096;
+constexpr uint32_t kEtc2MaxConsecutiveFailures = 3;
+constexpr uint64_t kEtc2FailureCooldownSubmissions = 60;
+
+// (Audit A1-R6-04.) Cap on the DXT1 1-bit-alpha scan: at most this many
+// blocks of the base level are examined, spread over the whole level (see
+// Dxt1TextureHasOneBitAlpha). 4096 blocks ~= one 256x256 level, whatever
+// the texture size.
+constexpr uint32_t kDxt1AlphaScanMaxBlocks = 4096;
+
 }  // namespace
+
+// (Run #12 fix for run #11, F3 points 6-7.) The helpers below used to live
+// as free functions in the anonymous namespace above, but they take
+// TextureKey, a PROTECTED nested type of TextureCache: free functions
+// cannot name the type at all, which broke the run #12 build. They are
+// private static members of VulkanTextureCache now (declared in
+// rex/graphics/vulkan/texture_cache.h); all callers are members, so call
+// sites are unchanged.
+bool VulkanTextureCache::IsTexturePlaceholder(const TextureKey& key) {
+  return placeholder_texture_keys_.find(key) != placeholder_texture_keys_.end();
+}
+
+void VulkanTextureCache::MarkTexturePlaceholder(const TextureKey& key) {
+  // Placeholder textures: keys whose load failed deterministically (no load
+  // shader, or no load pipeline for the format). GetActiveBindingOrNullImageView()
+  // consults this set and serves the cache's 1x1 null image instead of the
+  // uninitialized image, so a format without a loader degrades to one valid
+  // texel instead of black or garbage. Only deterministic failures are
+  // marked: transient failures (scratch/descriptor allocation) keep retrying
+  // on the next frame. All callers run on the graphics thread (same as
+  // RequestTextures).
+  if (placeholder_texture_keys_.insert(key).second) {
+    REXGPU_WARN(
+        "VulkanTextureCache: Texture {}x{} {} (base at 0x{:08X}) has no loader "
+        "on this device; serving the 1x1 placeholder image",
+        key.GetWidth(), key.GetHeight(), FormatInfo::Get(key.format)->name, key.base_page << 12);
+  }
+}
+
+void VulkanTextureCache::ClearTexturePlaceholder(const TextureKey& key) {
+  placeholder_texture_keys_.erase(key);
+}
+
+// (Hunt v1.4.6 round 5, T-R5-02.) See texture_cache.h. The callback only
+// clears the texture's resume progress; the shared memory has already
+// cancelled the fired watch, so the fired handle is just forgotten, never
+// unwatched from here.
+// (Hunt v1.4.6 round 6, A2-R6-01.) The argument selects which range fired
+// (0 = base, 1 = mips) and is forwarded: FireWatches cancels only the
+// fired range, so the other handle must survive.
+void VulkanTextureCache::Etc2PartialLoadWatchCallback(
+    const std::unique_lock<std::recursive_mutex>& /*global_lock*/, void* context, void* /*data*/,
+    uint64_t argument, bool /*invalidated_by_gpu*/) {
+  VulkanTexture* texture = static_cast<VulkanTexture*>(context);
+  texture->NoteEtc2PartialLoadWatchFired(argument);
+}
+
+void VulkanTextureCache::VulkanTexture::ArmEtc2PartialLoadWatch(SharedMemory& shared_memory) {
+  // (Hunt v1.4.6 round 6, A2-R6-01.) Arm PER RANGE, not both-or-nothing:
+  // after one range fires, its handle is null while the other watch is
+  // still registered, and the old joint early-return would have re-armed
+  // the live range a second time (duplicate watch on the same range).
+  if (!etc2_partial_load_base_watch_handle_ && GetGuestBaseSize() != 0) {
+    etc2_partial_load_base_watch_handle_ = shared_memory.WatchMemoryRange(
+        key().base_page << 12, GetGuestBaseSize(),
+        VulkanTextureCache::Etc2PartialLoadWatchCallback, this, nullptr, 0);
+  }
+  if (!etc2_partial_load_mips_watch_handle_ && GetGuestMipsSize() != 0) {
+    etc2_partial_load_mips_watch_handle_ = shared_memory.WatchMemoryRange(
+        key().mip_page << 12, GetGuestMipsSize(),
+        VulkanTextureCache::Etc2PartialLoadWatchCallback, this, nullptr, 1);
+  }
+}
+
+void VulkanTextureCache::VulkanTexture::DisarmEtc2PartialLoadWatch(
+    [[maybe_unused]] const std::unique_lock<std::recursive_mutex>& global_lock,
+    SharedMemory& shared_memory) {
+  // (Hunt v1.4.6 round 8, A2-R8-01.) The caller holds the global critical
+  // region (see texture_cache.h): the handle reads below and the
+  // unwatches are atomic against FireWatches, so a guest write cannot
+  // fire a watch between the read and the unwatch and
+  // UnwatchMemoryRange can never unlink the same WatchRange twice. The
+  // lock is only a proof here -- UnwatchMemoryRange re-acquires the same
+  // (recursive) mutex -- and this function does nothing else while
+  // holding it.
+  if (etc2_partial_load_base_watch_handle_) {
+    shared_memory.UnwatchMemoryRange(etc2_partial_load_base_watch_handle_);
+    etc2_partial_load_base_watch_handle_ = nullptr;
+  }
+  if (etc2_partial_load_mips_watch_handle_) {
+    shared_memory.UnwatchMemoryRange(etc2_partial_load_mips_watch_handle_);
+    etc2_partial_load_mips_watch_handle_ = nullptr;
+  }
+}
+
+void VulkanTextureCache::RecordEtc2TranscodeFailure(const TextureKey& key,
+                                                    uint64_t submission) {
+  // (Audit A-3b.) A transcode failure is transient (staging allocation
+  // or a guest block with no data), so it retries next frame -- but a
+  // texture that fails every frame burns CPU in the transcode loop
+  // forever and never renders. After kEtc2MaxConsecutiveFailures
+  // failures in a row it is served the 1x1 placeholder for
+  // kEtc2FailureCooldownSubmissions, like MarkTexturePlaceholder above
+  // but for repeated transient failures instead of a deterministic
+  // missing loader. The cooldown is stamped here; the gate in
+  // LoadTextureDataFromResidentMemoryImpl erases the entry when the
+  // cooldown expires, and the success path erases it too.
+  Etc2TranscodeFailure& state = etc2_failed_textures_[key];
+  ++state.consecutive_failures;
+  state.last_failure_submission = submission;
+  if (state.consecutive_failures >= kEtc2MaxConsecutiveFailures &&
+      placeholder_texture_keys_.insert(key).second) {
+    REXGPU_WARN(
+        "VulkanTextureCache: Texture {}x{} {} (base at 0x{:08X}) failed to "
+        "transcode {} times in a row; serving the 1x1 placeholder image for "
+        "{} submissions",
+        key.GetWidth(), key.GetHeight(), FormatInfo::Get(key.format)->name,
+        key.base_page << 12, state.consecutive_failures,
+        kEtc2FailureCooldownSubmissions);
+  }
+}
+
+// Reads one BC block (8 bytes for BC1, 16 for BC3) of a texture level from
+// guest CPU memory, applying the fetch endianness swap.
+// (Hunt v1.4.6 round 3, A1-R3-07.) This always succeeds: guest physical
+// memory is fully mapped, and TranslatePhysical masks the address into
+// that 512 MiB mapping, so it never returns null -- there is no
+// "unreadable block" case. The old `if (!guest_block) return false` (and
+// the "fall back to the safe RGBA8 path" branches in both callers) could
+// never fire; the only real protection against a false "opaque" verdict
+// is the game writing the texture data before creating it, and the
+// memo-staleness caveat documented on Dxt1TextureHasOneBitAlpha below.
+void VulkanTextureCache::ReadGuestBcBlock(
+    const SharedMemory& shared_memory,
+    const texture_util::TextureGuestLayout::Level& level_layout, uint32_t guest_level_base,
+    const TextureKey& key, bool is_3d_tiling, uint32_t bx, uint32_t by, uint32_t bz,
+    uint32_t slice, uint8_t* block_out, uint32_t bytes_per_block) {
+  uint32_t bytes_per_block_log2 = rex::log2_floor(bytes_per_block);
+  uint32_t pitch_blocks = level_layout.row_pitch_bytes / bytes_per_block;
+  // (Hunt v1.4.6 round 6, A2-R6-04.) 64-bit block offset: the linear
+  // products below (by * pitch, bz * stride * pitch) overflow uint32_t
+  // for absurd extents and would wrap the read to a wrong guest block.
+  // The guest address itself stays 32-bit (TranslatePhysical masks it
+  // into the 512 MiB mapping), so this keeps the offset exact up to that
+  // final truncation instead of wrapping early in the products.
+  uint64_t block_offset;
+  if (key.tiled || is_3d_tiling) {
+    if (is_3d_tiling) {
+      // Height in blocks, like the 3D resolve path passes it.
+      block_offset = uint32_t(texture_util::GetTiledOffset3D(
+          int32_t(bx), int32_t(by), int32_t(bz), pitch_blocks, level_layout.y_extent_blocks,
+          bytes_per_block_log2));
+    } else {
+      block_offset = uint32_t(texture_util::GetTiledOffset2D(int32_t(bx), int32_t(by),
+                                                             pitch_blocks, bytes_per_block_log2));
+    }
+  } else {
+    block_offset = uint64_t(by) * level_layout.row_pitch_bytes + uint64_t(bx) * bytes_per_block +
+                   uint64_t(bz) * level_layout.z_slice_stride_block_rows *
+                       level_layout.row_pitch_bytes;
+  }
+  uint32_t guest_address = uint32_t(uint64_t(guest_level_base) + block_offset +
+                                    uint64_t(slice) * level_layout.array_slice_stride_bytes);
+  const uint8_t* guest_block = shared_memory.TranslatePhysicalForDebug(guest_address);
+  etc2::ApplyGuestEndian(uint32_t(key.endianness), block_out, guest_block, bytes_per_block);
+}
+
+// Whether a DXT1 texture uses 1-bit alpha anywhere in its base or mip
+// levels (a BC1 block with color0 <= color1 and a texel using index 3).
+// ETC2_RGB8 has no alpha, so such a texture must stay on the RGBA8
+// compute fallback.
+// Memoized per TextureKey on the cache instance: the decision has to agree
+// between CreateTexture (which picks the image format) and every later
+// GetHostFormatPair() call, and re-scanning on the draw path would be far
+// too expensive.
+// (Audit A1-R6-04.) The scan is a strided sample, not the whole level:
+// at most kDxt1AlphaScanMaxBlocks blocks, spread over the entire base
+// level, so a 1024x1024 texture costs ~4k block reads instead of ~65k on
+// the command processor thread. A cutout texture's alpha spans many
+// blocks, so the sample finds it; the documented tradeoff is that 1-bit
+// alpha confined to a handful of blocks that all fall between sampled
+// blocks is missed and renders opaque.
+// (Hunt v1.4.6 round 5, T-R5-08.) The sample spans the whole base level
+// in all three axes: z planes for 3D textures (a BC block is 4x4x1, so
+// z_extent is the number of z block-planes) and array slices for stacked
+// textures. Before this fix only slice 0 / z plane 0 was scanned, so
+// 1-bit alpha living only in a deeper slice rendered opaque. The cap is
+// still kDxt1AlphaScanMaxBlocks sampled blocks in total, so a big 3D or
+// array texture samples each plane more sparsely -- same tradeoff as
+// within one plane, now spread over the whole volume.
+// (Hunt v1.4.6 round 6, A2-R6-03.) The sample now spans the mip levels
+// too (same shared cap): a mip-only 1-bit alpha used to be missed, and
+// the whole texture went to ETC2_RGB8, turning cutouts opaque at a
+// distance.
+// Caveat: if a texture's contents change from opaque to 1-bit-alpha under
+// the same key (dynamic texture reuse), the memoized answer goes stale and
+// the transparent texels render opaque. Game textures are static data, so
+// this is accepted for run #11; the correct fix is storing the decision on
+// the Texture at creation (needs cache.h, out of scope here).
+bool VulkanTextureCache::Dxt1TextureHasOneBitAlpha(
+    const SharedMemory& shared_memory, const TextureKey& key,
+    const texture_util::TextureGuestLayout& guest_layout) const {
+  auto it = dxt1_alpha_memo_.find(key);
+  if (it != dxt1_alpha_memo_.end()) {
+    return it->second;
+  }
+  bool has_alpha = false;
+  const uint32_t guest_base = key.base_page << 12;
+  const uint32_t guest_mips = key.mip_page << 12;
+  bool is_3d = key.dimension == xenos::DataDimension::k3D;
+  uint8_t block[8];
+  // (Hunt v1.4.6 round 6, A2-R6-03.) Scan the mip levels too, not just the
+  // base: a cutout's mip keeps its 1-bit alpha, and GetHostFormatPair
+  // applies one host format to the whole texture, so a base-only scan sent
+  // alpha mips to ETC2_RGB8 (no alpha) and cutouts turned opaque at a
+  // distance. The levels scanned are exactly the stored ones: the base
+  // plus mips[1..min(max_level, packed_level)], or the packed tail
+  // mips[0] when packed_level == 0 (its layout already spans the whole
+  // tail, so every packed sublevel is covered). The sample budget stays
+  // shared across all levels: one stride over the grand total, so a big
+  // texture still costs at most kDxt1AlphaScanMaxBlocks block reads.
+  // (Hunt v1.4.6 round 5, T-R5-08.) Sample every z plane and every array
+  // slice, not just slice 0: for 3D textures the third axis is z_extent
+  // block-planes (BC blocks are 4x4x1); for stacked textures it is the
+  // array layers, addressed by the slice parameter of ReadGuestBcBlock.
+  const uint32_t array_slices =
+      is_3d ? UINT32_C(1) : std::max(key.GetDepthOrArraySize(), UINT32_C(1));
+  struct LevelScan {
+    const texture_util::TextureGuestLayout::Level* layout;
+    uint32_t guest_level_base;
+    uint64_t total_blocks;
+  };
+  LevelScan levels[xenos::kTextureMaxMips + 1];
+  uint32_t level_count = 0;
+  uint64_t total_blocks = 0;
+  auto add_level = [&](const texture_util::TextureGuestLayout::Level& level_layout,
+                       uint32_t guest_level_base) {
+    const uint32_t z_planes =
+        is_3d ? std::max(level_layout.z_extent, UINT32_C(1)) : UINT32_C(1);
+    const uint64_t level_total = uint64_t(level_layout.x_extent_blocks) *
+                                 level_layout.y_extent_blocks * z_planes * array_slices;
+    if (level_total == 0) {
+      return;
+    }
+    levels[level_count++] = LevelScan{&level_layout, guest_level_base, level_total};
+    total_blocks += level_total;
+  };
+  add_level(guest_layout.base, guest_base);
+  if (guest_layout.packed_level == 0) {
+    // Packed mip tail: the mips live in mips[0], at the mip base.
+    add_level(guest_layout.mips[0], guest_mips + guest_layout.mip_offsets_bytes[0]);
+  } else {
+    const uint32_t max_stored_level =
+        std::min(guest_layout.max_level, guest_layout.packed_level);
+    for (uint32_t level = 1; level <= max_stored_level; ++level) {
+      add_level(guest_layout.mips[level], guest_mips + guest_layout.mip_offsets_bytes[level]);
+    }
+  }
+  // 64-bit: a bogus fetch constant could make x*y*z*slices exceed 2^32
+  // (e.g. 8192x8192 x 2048 slices); the sampled loop below only ever
+  // visits kDxt1AlphaScanMaxBlocks of them, but the total itself must not
+  // wrap.
+  // Stride in blocks, row-major over all levels: 1 while everything fits
+  // in the cap, larger for big textures (1024x1024 -> stride 16).
+  // total_blocks == 0 skips the loop entirely (x_extent_blocks == 0).
+  const uint64_t stride = std::max(
+      (total_blocks + kDxt1AlphaScanMaxBlocks - 1) / kDxt1AlphaScanMaxBlocks, uint64_t(1));
+  for (uint64_t block_index = 0; block_index < total_blocks && !has_alpha;
+       block_index += stride) {
+    // Map the global index to its level: the first level whose range
+    // contains it. block_index < total_blocks guarantees one exists.
+    uint64_t level_first = 0;
+    uint32_t level_index = 0;
+    for (; level_index + 1 < level_count &&
+           block_index >= level_first + levels[level_index].total_blocks;
+         ++level_index) {
+      level_first += levels[level_index].total_blocks;
+    }
+    const LevelScan& level_scan = levels[level_index];
+    const texture_util::TextureGuestLayout::Level& level_layout = *level_scan.layout;
+    const uint64_t local_index = block_index - level_first;
+    const uint32_t plane_blocks = level_layout.x_extent_blocks * level_layout.y_extent_blocks;
+    const uint32_t z_planes =
+        is_3d ? std::max(level_layout.z_extent, UINT32_C(1)) : UINT32_C(1);
+    const uint32_t slice = uint32_t(local_index / (uint64_t(plane_blocks) * z_planes));
+    const uint32_t z_remainder =
+        uint32_t(local_index % (uint64_t(plane_blocks) * z_planes));
+    const uint32_t bz = z_remainder / plane_blocks;
+    const uint32_t xy_index = z_remainder % plane_blocks;
+    const uint32_t bx = xy_index % level_layout.x_extent_blocks;
+    const uint32_t by = xy_index / level_layout.x_extent_blocks;
+    // (Hunt v1.4.6 round 3, A1-R3-07.) No unreadable-block fallback: the
+    // read always succeeds (see ReadGuestBcBlock).
+    ReadGuestBcBlock(shared_memory, level_layout, level_scan.guest_level_base, key, is_3d, bx,
+                     by, bz, slice, block, 8);
+    if (etc2::Bc1BlockHasOneBitAlpha(block)) {
+      has_alpha = true;
+      break;
+    }
+  }
+  dxt1_alpha_memo_.emplace(key, has_alpha);
+  return has_alpha;
+}
 
 static_assert(VK_FORMAT_UNDEFINED == VkFormat(0),
               "Assuming that skipping a VkFormat in an initializer results in "
@@ -433,6 +759,15 @@ const VulkanTextureCache::HostFormatPair VulkanTextureCache::kHostFormatDXT5AUna
     false};
 
 VulkanTextureCache::~VulkanTextureCache() {
+  // (Hunt v1.4.6 round 7, A1-R7-01.) Drain the deferred 3D-as-2D
+  // destruction queues first, while the device and the VMA allocator
+  // are still alive: ShutdownContext awaited all queue operations
+  // before destroying the cache, so no submission can still reference
+  // these resources. Must run before DestroyAllTextures() /
+  // vmaDestroyAllocator() below, like
+  // VulkanCommandProcessor::ShutdownContext drains its destroy_* queues.
+  DestroyAllDeferred3DAs2DResources();
+
   const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
@@ -450,6 +785,9 @@ VulkanTextureCache::~VulkanTextureCache() {
 
   if (null_image_view_3d_ != VK_NULL_HANDLE) {
     dfn.vkDestroyImageView(device, null_image_view_3d_, nullptr);
+  }
+  if (null_image_view_2d_ != VK_NULL_HANDLE) {
+    dfn.vkDestroyImageView(device, null_image_view_2d_, nullptr);
   }
   if (null_image_view_cube_ != VK_NULL_HANDLE) {
     dfn.vkDestroyImageView(device, null_image_view_cube_, nullptr);
@@ -486,6 +824,10 @@ VulkanTextureCache::~VulkanTextureCache() {
   // textures before destroying VMA.
   DestroyAllTextures(true);
 
+  // (Run #11, F3, point 6.) Destroy the BC -> ETC2 staging pool with the
+  // cache; its pages are plain device memory, not VMA allocations.
+  etc2_upload_pool_.reset();
+
   if (vma_allocator_ != VK_NULL_HANDLE) {
     vmaDestroyAllocator(vma_allocator_);
   }
@@ -494,6 +836,11 @@ VulkanTextureCache::~VulkanTextureCache() {
 void VulkanTextureCache::BeginSubmission(uint64_t new_submission_index) {
   TextureCache::BeginSubmission(new_submission_index);
 
+  // (Run #11, F3, point 6.) Recycle the BC -> ETC2 staging pages whose
+  // submissions have completed, like the shared-memory upload pool does.
+  if (etc2_upload_pool_) {
+    etc2_upload_pool_->Reclaim(command_processor_.GetCompletedSubmission());
+  }
   if (!null_images_cleared_ && null_image_2d_array_cube_ != VK_NULL_HANDLE &&
       null_image_3d_ != VK_NULL_HANDLE) {
     VkImage null_images[] = {null_image_2d_array_cube_, null_image_3d_};
@@ -523,6 +870,73 @@ void VulkanTextureCache::BeginSubmission(uint64_t new_submission_index) {
     }
     null_images_cleared_ = true;
   }
+}
+
+void VulkanTextureCache::CompletedSubmissionUpdated(uint64_t completed_submission_index) {
+  TextureCache::CompletedSubmissionUpdated(completed_submission_index);
+
+  // (Hunt v1.4.6 round 7, A1-R7-01.) Reclaim the 3D-as-2D resources
+  // deferred by DeferDestroy3DAs2DImageView/DeferDestroy3DAs2DWrapper.
+  // The rule is the same as the normal texture eviction
+  // (pipeline/texture/cache.cpp: a texture is only destroyed once
+  // last_usage_submission_index() <= completed_submission_index) and as
+  // VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss reclaims
+  // its destroy_* queues: an entry stamped with submission S is
+  // destroyed only once completed_submission_index >= S. The stamp is
+  // GetCurrentSubmission() at defer time -- the index the currently
+  // open submission will get -- so this covers both UAF cases: draws
+  // already recorded in the open submission (same submission, no fence
+  // in between) and draws in any of the up to kMaxFramesInFlight = 3
+  // submissions already in flight (all stamped with a smaller index).
+  // Entries are appended in non-decreasing stamp order (like the
+  // command processor queues), so reclaiming from the front is enough.
+  // This runs on the command processor thread, like the enqueue sites,
+  // so no lock is needed.
+  const ui::vulkan::VulkanDevice* const vulkan_device =
+      command_processor_.GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+  while (!deferred_3d_as_2d_image_views_.empty()) {
+    const auto& destroy_pair = deferred_3d_as_2d_image_views_.front();
+    if (destroy_pair.first > completed_submission_index) {
+      break;
+    }
+    dfn.vkDestroyImageView(device, destroy_pair.second, nullptr);
+    deferred_3d_as_2d_image_views_.pop_front();
+  }
+  while (!deferred_3d_as_2d_wrappers_.empty()) {
+    const auto& destroy_pair = deferred_3d_as_2d_wrappers_.front();
+    if (destroy_pair.first > completed_submission_index) {
+      break;
+    }
+    // Destroying the unique_ptr runs ~VulkanTexture, which destroys the
+    // wrapper image (vmaDestroyImage), its views and its allocation.
+    deferred_3d_as_2d_wrappers_.pop_front();
+  }
+}
+
+void VulkanTextureCache::DeferDestroy3DAs2DImageView(VkImageView image_view) {
+  deferred_3d_as_2d_image_views_.emplace_back(command_processor_.GetCurrentSubmission(),
+                                              image_view);
+}
+
+void VulkanTextureCache::DeferDestroy3DAs2DWrapper(
+    std::unique_ptr<VulkanTexture> wrapper) {
+  deferred_3d_as_2d_wrappers_.emplace_back(command_processor_.GetCurrentSubmission(),
+                                           std::move(wrapper));
+}
+
+void VulkanTextureCache::DestroyAllDeferred3DAs2DResources() {
+  const ui::vulkan::VulkanDevice* const vulkan_device =
+      command_processor_.GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+  for (const auto& destroy_pair : deferred_3d_as_2d_image_views_) {
+    dfn.vkDestroyImageView(device, destroy_pair.second, nullptr);
+  }
+  deferred_3d_as_2d_image_views_.clear();
+  // Destroying the unique_ptrs runs ~VulkanTexture for each wrapper.
+  deferred_3d_as_2d_wrappers_.clear();
 }
 
 void VulkanTextureCache::BeginFrame() {
@@ -561,6 +975,28 @@ void VulkanTextureCache::EndFrame() {
                  unsupported_features & kUnsupportedUnormBit ? " unsigned" : "",
                  unsupported_features & kUnsupportedSnormBit ? " signed" : "");
   }
+}
+
+void VulkanTextureCache::ClearCache() {
+  // (Hunt v1.4.6 round 5, T-R5-09.) ClearCache destroys every texture, so
+  // every per-key side entry is stale: a recreated texture with the same
+  // key must re-scan DXT1 alpha, re-earn its ETC2 failure streak and
+  // re-mark its placeholder from scratch, instead of inheriting a
+  // decision made for a texture that no longer exists.
+  placeholder_texture_keys_.clear();
+  etc2_failed_textures_.clear();
+  dxt1_alpha_memo_.clear();
+  TextureCache::ClearCache();
+}
+
+void VulkanTextureCache::OnTextureEvicted(const TextureKey& key) {
+  // (Hunt v1.4.6 round 5, T-R5-09.) Same pruning as ClearCache, for one
+  // key: without this the three side maps grow without bound for the
+  // whole session (one entry per distinct key ever seen), even though the
+  // texture itself is long gone.
+  placeholder_texture_keys_.erase(key);
+  etc2_failed_textures_.erase(key);
+  dxt1_alpha_memo_.erase(key);
 }
 
 void VulkanTextureCache::RequestTextures(uint32_t used_texture_mask) {
@@ -667,6 +1103,12 @@ VkImageView VulkanTextureCache::GetActiveBindingOrNullImageView(uint32_t fetch_c
       image_view =
           is_signed ? vulkan_binding.image_view_signed : vulkan_binding.image_view_unsigned;
     }
+  }
+  // (Run #11, F3, point 7.) A texture whose load failed deterministically
+  // has no valid image contents: serve the cache's 1x1 null image instead of
+  // the uninitialized image, so the shader samples one valid texel.
+  if (binding && IsTexturePlaceholder(binding->key)) {
+    image_view = VK_NULL_HANDLE;
   }
   if (image_view != VK_NULL_HANDLE) {
     return image_view;
@@ -1026,7 +1468,44 @@ VkImageView VulkanTextureCache::RequestSwapTexture(uint32_t& width_scaled_out,
     return VK_NULL_HANDLE;
   }
   if (!LoadTextureData(*texture)) {
-    return VK_NULL_HANDLE;
+    // (Hunt v1.4.6 round 5, T-R5-03.) No fallback existed here: a load
+    // failure returned VK_NULL_HANDLE and IssueSwap aborted the present
+    // on every frame (permanent black screen for a deterministic failure,
+    // e.g. no loader for the format). Serve the cache's 1x1 null image
+    // instead, at the real frontbuffer size, so the present still runs
+    // and shows a degraded (black) frame. A plain 2D view is required:
+    // the swap gamma shaders declare `texture2D`, and the 2D_ARRAY null
+    // view used for shader fetches would be a view-type mismatch there.
+    // The texture is left outdated (and is NOT marked placeholder for a
+    // transient failure), so the next frame retries the load.
+    // Caveat: the swap gamma shaders texelFetch() by output pixel, so
+    // reads past (0,0) of this 1x1 image are out of bounds; the view
+    // swizzle is all-zero, so in practice they read black. A full-size
+    // black fallback image would need a per-present allocation and is
+    // out of scope for this fix.
+    if (null_image_view_2d_ == VK_NULL_HANDLE) {
+      return VK_NULL_HANDLE;
+    }
+    static bool swap_null_fallback_logged = false;
+    if (!swap_null_fallback_logged) {
+      swap_null_fallback_logged = true;
+      REXGPU_WARN(
+          "VulkanTextureCache: Frontbuffer texture failed to load; presenting "
+          "the 1x1 null image instead");
+    }
+    const TextureKey& texture_key = texture->key();
+    if (width_unscaled_out) {
+      *width_unscaled_out = texture_key.GetWidth();
+    }
+    if (height_unscaled_out) {
+      *height_unscaled_out = texture_key.GetHeight();
+    }
+    width_scaled_out =
+        texture_key.GetWidth() * (texture_key.scaled_resolve ? draw_resolution_scale_x() : 1);
+    height_scaled_out =
+        texture_key.GetHeight() * (texture_key.scaled_resolve ? draw_resolution_scale_y() : 1);
+    format_out = texture_key.format;
+    return null_image_view_2d_;
   }
   texture->MarkAsUsed();
   VulkanTexture::Usage old_usage = texture->SetUsage(VulkanTexture::Usage::kSwapSampled);
@@ -1243,11 +1722,501 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
       host_format_is_signed ? host_format_pair.format_signed : host_format_pair.format_unsigned;
   LoadShaderIndex load_shader = host_format.load_shader;
   if (load_shader == kLoadShaderIndexUnknown) {
+    // (Run #11, F3, point 7.) No loader for this format on this device:
+    // deterministic failure, serve the 1x1 placeholder from now on.
+    MarkTexturePlaceholder(texture_key);
     return false;
+  }
+  // (Run #11, F3, point 6.) CPU BC -> ETC2 transcode upload. The host format
+  // is an ETC2 block format (same bytes per 4x4 block as the guest BC format),
+  // so each guest block is decoded to RGBA and re-encoded to ETC2 on the CPU,
+  // then uploaded directly with vkCmdCopyBufferToImage - no compute load
+  // shader runs at all. The load shader index stored with the ETC2 host
+  // format (kLoadShaderIndex64bpb / kLoadShaderIndex128bpb) is only a
+  // bytes-per-block sentinel for the format tables; it is never dispatched.
+  // DXT1 with 1-bit alpha never reaches this branch: GetHostFormatPair()
+  // sends it to the RGBA8 compute fallback instead.
+  if (host_format.format == VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK ||
+      host_format.format == VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK) {
+    const bool is_etc2_rgba = host_format.format == VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK;
+    const uint32_t etc2_bytes_per_block = is_etc2_rgba ? 16 : 8;
+    // Scaled-resolve textures cannot be transcoded on the CPU: their data
+    // lives in the GPU scaled resolve buffer, not in guest memory. This
+    // cannot happen when the ETC2 gate in Initialize() ran (it requires
+    // unscaled draw resolution), but if the scale ever changes under a live
+    // cache, fail deterministically instead of reading garbage.
+    if (texture_key.scaled_resolve) {
+      MarkTexturePlaceholder(texture_key);
+      return false;
+    }
+
+    const texture_util::TextureGuestLayout& guest_layout = vulkan_texture.guest_layout();
+    xenos::DataDimension dimension = texture_key.dimension;
+    bool is_3d = dimension == xenos::DataDimension::k3D;
+    bool is_3d_tiling = is_3d || vulkan_texture.force_load_3d_tiling();
+    uint32_t width = texture_key.GetWidth();
+    uint32_t height = texture_key.GetHeight();
+    uint32_t depth_or_array_size = texture_key.GetDepthOrArraySize();
+    uint32_t depth = is_3d ? depth_or_array_size : 1;
+    uint32_t array_size = is_3d ? 1 : depth_or_array_size;
+    xenos::TextureFormat guest_format = texture_key.format;
+    const FormatInfo* guest_format_info = FormatInfo::Get(guest_format);
+    uint32_t block_width = guest_format_info->block_width;
+    uint32_t block_height = guest_format_info->block_height;
+    uint32_t guest_bytes_per_block = guest_format_info->bytes_per_block();
+    uint32_t level_first = load_base ? 0 : 1;
+    uint32_t level_last = load_mips ? texture_key.mip_max_level : 0;
+    assert_true(level_first <= level_last);
+    uint32_t level_packed = guest_layout.packed_level;
+    uint32_t level_stored_first = std::min(level_first, level_packed);
+    uint32_t level_stored_last = std::min(level_last, level_packed);
+    uint32_t loop_level_first, loop_level_last;
+    if (level_packed == 0) {
+      // Packed mip tail is the level 0 - loop iteration 0 is the base tail,
+      // loop iteration 1 is the mips tail.
+      loop_level_first = uint32_t(level_first != 0);
+      loop_level_last = uint32_t(level_last != 0);
+    } else {
+      loop_level_first = level_stored_first;
+      loop_level_last = level_stored_last;
+    }
+
+    // Lazily create the staging pool (16 MiB pages: one page holds a whole
+    // 4096x4096 ETC2 RGBA level; see the member comment in texture_cache.h).
+    if (!etc2_upload_pool_) {
+      etc2_upload_pool_ = std::make_unique<ui::vulkan::VulkanUploadBufferPool>(
+          command_processor_.GetVulkanDevice(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+          size_t(kEtc2UploadPoolPageSize));
+    }
+    const uint64_t submission_current = command_processor_.GetCurrentSubmission();
+
+    // (Audit A-3b.) Failure cooldown: a texture that failed to transcode
+    // kEtc2MaxConsecutiveFailures times in a row stays on the 1x1
+    // placeholder and does no work until the cooldown expires. Fewer
+    // failures than that are NOT on cooldown: the texture retries on the
+    // next submission, and the entry is kept so the streak can still
+    // reach the threshold -- erasing it on a below-threshold retry would
+    // reset the count to one every time and the placeholder could never
+    // trigger. The entry is erased only once the cooldown has expired
+    // (or by the success path below). The unsigned subtraction also
+    // handles a submission-counter reset (the difference wraps huge, so
+    // the entry is erased and the texture retries immediately instead of
+    // cooling down forever).
+    // (Hunt v1.4.6 round 2, A1-R2-01.) The gate used to fire on ANY
+    // recorded failure: one transient failure blacklisted the texture
+    // for 60 submissions, and consecutive_failures could never reach
+    // kEtc2MaxConsecutiveFailures because the gate returned before the
+    // texture could fail again.
+    auto failed_it = etc2_failed_textures_.find(texture_key);
+    if (failed_it != etc2_failed_textures_.end()) {
+      const bool on_cooldown =
+          failed_it->second.consecutive_failures >= kEtc2MaxConsecutiveFailures &&
+          submission_current - failed_it->second.last_failure_submission <=
+              kEtc2FailureCooldownSubmissions;
+      if (on_cooldown) {
+        return false;
+      }
+      if (failed_it->second.consecutive_failures >= kEtc2MaxConsecutiveFailures) {
+        // Cooldown expired: forget the streak and retry from scratch.
+        etc2_failed_textures_.erase(failed_it);
+      }
+      // Below the threshold: fall through and retry this submission,
+      // keeping the entry so consecutive failures keep counting.
+    }
+
+    // Transcode one loop level (or packed tail) per array slice into the
+    // staging pool, remembering where each upload landed for the copy below.
+    struct Etc2LevelUpload {
+      VkBuffer buffer;
+      VkDeviceSize offset;
+      uint32_t x_blocks;
+      uint32_t y_blocks;
+      uint32_t z_extent;
+      uint32_t loop_level;
+      uint32_t slice;
+    };
+    std::vector<Etc2LevelUpload> uploads;
+    const SharedMemory& guest_shared_memory = shared_memory();
+    // (Audit A1-R6-01.) Persistent per-texture progress. The loop below
+    // resumes where the previous submission stopped (next loop level and
+    // array slice not yet uploaded, stored on the texture), and the slices
+    // transcoded in this call are uploaded below even when the loop stops
+    // early, so completed work is kept instead of abandoned with the
+    // staging. A texture larger than the per-submission budget therefore
+    // completes over several submissions: each submission advances at
+    // least one slice (the `blocks_used > 0` guard lets the first slice
+    // through), and the texture is only marked up-to-date once every
+    // requested slice is uploaded.
+    // (Hunt v1.4.6 round 7, A2-R7-02.) Arm the partial-load watch BEFORE
+    // the resume read below and the transcode loop, and clear the
+    // invalidation flag first. Until now the watch was only armed when a
+    // load came out incomplete, so on the first submission -- and during
+    // the transcode of any submission -- no watch was registered at all:
+    // a guest write mid-loop mixed the old generation (blocks already
+    // transcoded) with the new one (blocks read after the write) and the
+    // load still completed as up-to-date. Arming here makes the write
+    // observable (NoteEtc2PartialLoadWatchFired sets the flag), and the
+    // checks after the loop discard the mixed work. The clear+arm go
+    // BEFORE the resume read on purpose: a write that fires between
+    // them is still observed, because the callback clears the progress
+    // and the resume read below then restarts from slice 0 (the flag
+    // itself is only needed for writes that land once the loop is
+    // running). Ordering otherwise: any write before the arm is fully
+    // visible to the whole loop (every block is read after it), and any
+    // write after the arm fires the callback. Arm is a no-op for a
+    // range whose watch survived the previous submission.
+    vulkan_texture.ClearEtc2TranscodeInvalidated();
+    vulkan_texture.ArmEtc2PartialLoadWatch(shared_memory());
+    uint32_t resume_loop_level = loop_level_first;
+    uint32_t resume_slice = 0;
+    if (vulkan_texture.etc2_progress_active()) {
+      const uint32_t saved_loop_level = vulkan_texture.etc2_next_loop_level();
+      const uint32_t saved_slice = vulkan_texture.etc2_next_slice();
+      if (saved_loop_level >= loop_level_first && saved_loop_level <= loop_level_last &&
+          saved_slice < array_size) {
+        resume_loop_level = saved_loop_level;
+        resume_slice = saved_slice;
+      } else {
+        // The requested range moved under a saved position (the texture
+        // was re-outdated after a completed load, or the request shrank):
+        // drop the stale position and start over. Restarting is always
+        // correct, it only redoes work.
+        vulkan_texture.ClearEtc2Progress();
+      }
+    }
+    // False when the loop stopped early: either the per-submission budget
+    // ran out (a deferral, not a failure) or a slice failed transiently
+    // (staging allocation, guest block with no data). Either way the
+    // slices transcoded in this call are uploaded below and the next call
+    // resumes at the saved position.
+    bool etc2_load_complete = true;
+    for (uint32_t loop_level = resume_loop_level;
+         loop_level <= loop_level_last && etc2_load_complete; ++loop_level) {
+      bool is_base = loop_level == 0;
+      uint32_t level = (level_packed == 0) ? 0 : loop_level;
+      const texture_util::TextureGuestLayout::Level& level_guest_layout =
+          is_base ? guest_layout.base : guest_layout.mips[level];
+      uint32_t level_width, level_height, level_depth;
+      if (level == level_packed) {
+        // Loading the packed tail - transcode the whole tail extent.
+        level_width = level_guest_layout.x_extent_blocks * block_width;
+        level_height = level_guest_layout.y_extent_blocks * block_height;
+        level_depth = level_guest_layout.z_extent;
+      } else {
+        level_width = std::max(width >> level, UINT32_C(1));
+        level_height = std::max(height >> level, UINT32_C(1));
+        level_depth = std::max(depth >> level, UINT32_C(1));
+      }
+      uint32_t x_blocks = (level_width + (block_width - 1)) / block_width;
+      uint32_t y_blocks = (level_height + (block_height - 1)) / block_height;
+      uint32_t guest_level_base =
+          is_base ? texture_key.base_page << 12
+                  : (texture_key.mip_page << 12) + guest_layout.mip_offsets_bytes[level];
+      VkDeviceSize slice_size =
+          VkDeviceSize(etc2_bytes_per_block) * x_blocks * y_blocks * level_depth;
+      for (uint32_t slice = (loop_level == resume_loop_level ? resume_slice : 0);
+           slice < array_size; ++slice) {
+        // (Hunt v1.4.6 round 2, A1-R2-02.) A slice that does not fit in
+        // one staging page can never be staged: for 3D textures a single
+        // slice spans the whole depth (level_depth > 1), so e.g. a
+        // 512x512x128 ETC2 RGBA level is 32 MiB against a 16 MiB page,
+        // and Request() below would return nullptr on every attempt.
+        // That failure is deterministic, not transient: serve the 1x1
+        // placeholder directly instead of spending three failure records
+        // and a cooldown on retries that can never succeed. The check
+        // runs before the budget below so an unstageable slice does not
+        // consume this submission's transcode budget, and it breaks
+        // (rather than returning) so slices already transcoded in this
+        // call are still uploaded below. 2D/cube/array slices stay
+        // within a page (level_depth == 1, at most 4096x4096 = 16 MiB).
+        if (slice_size > kEtc2UploadPoolPageSize) {
+          // Log once per texture (like MarkTexturePlaceholder below):
+          // a permanently oversized texture retries every submission,
+          // and a WARN per retry would flush to disk every frame.
+          if (!IsTexturePlaceholder(texture_key)) {
+            REXGPU_WARN(
+                "VulkanTextureCache: Texture {}x{} {} level {} slice ({}x{}x{}) is {} MiB, "
+                "larger than the 16 MiB staging page; serving the 1x1 placeholder image",
+                width, height, FormatInfo::Get(guest_format)->name, loop_level, level_width,
+                level_height, level_depth, slice_size / (1024 * 1024));
+          }
+          vulkan_texture.SetEtc2Progress(loop_level, slice);
+          MarkTexturePlaceholder(texture_key);
+          etc2_load_complete = false;
+          break;
+        }
+        // (Audit A-3a, fixed by A1-R6-01.) Per-submission transcode
+        // budget: the decode + re-encode below runs synchronously on the
+        // graphics thread, so an unbounded number of blocks in one
+        // submission stalls the frame. At most
+        // kEtc2MaxBlocksPerSubmission blocks per submission across all
+        // textures (the counter is shared, stamped by submission, and
+        // reset when the submission changes). The `blocks_used > 0` guard
+        // guarantees progress: at least one slice is transcoded per
+        // submission, so a single slice larger than the budget cannot
+        // livelock the texture. A budget deferral is NOT a failure: it is
+        // not recorded, and the texture retries next submission from the
+        // saved position, with the slices already transcoded in this call
+        // uploaded below.
+        // (Hunt v1.4.6 round 6, A2-R6-04.) 64-bit slice block count:
+        // x_blocks * y_blocks * level_depth overflows uint32_t for
+        // absurd extents, wrapping the budget check so one submission
+        // could transcode far past kEtc2MaxBlocksPerSubmission. (The
+        // first-slice guard below still lets a single oversized slice
+        // through once, so progress is guaranteed.)
+        const uint64_t slice_blocks = uint64_t(x_blocks) * y_blocks * level_depth;
+        if (etc2_budget_.submission != submission_current) {
+          etc2_budget_.submission = submission_current;
+          etc2_budget_.blocks_used = 0;
+        }
+        if (etc2_budget_.blocks_used > 0 &&
+            etc2_budget_.blocks_used + slice_blocks > kEtc2MaxBlocksPerSubmission) {
+          vulkan_texture.SetEtc2Progress(loop_level, slice);
+          etc2_load_complete = false;
+          break;
+        }
+        etc2_budget_.blocks_used += slice_blocks;
+        // One Request per (level, slice): a single level slice is at most
+        // one pool page for 2D/cube/array (4096x4096 ETC2 RGBA,
+        // level_depth == 1). A 3D slice can be larger -- it spans the
+        // whole depth -- and is caught by the oversized check above, so
+        // reaching this Request means the slice fits. A nullptr here is
+        // a transient staging failure, retried on the next frame like a
+        // scratch buffer allocation failure.
+        VkBuffer upload_buffer = VK_NULL_HANDLE;
+        VkDeviceSize upload_offset = 0;
+        uint8_t* upload_mapping = etc2_upload_pool_->Request(
+            submission_current, size_t(slice_size), size_t(16), upload_buffer, upload_offset);
+        if (!upload_mapping) {
+          // (Audit A-3b.) Staging allocation failure: transient, but
+          // count it -- a texture that fails every frame is served the
+          // 1x1 placeholder after N failures instead of retrying forever.
+          // The slices already transcoded in this call are still uploaded
+          // below; the next call resumes at this slice.
+          vulkan_texture.SetEtc2Progress(loop_level, slice);
+          RecordEtc2TranscodeFailure(texture_key, submission_current);
+          etc2_load_complete = false;
+          break;
+        }
+        for (uint32_t bz = 0; bz < level_depth; ++bz) {
+          for (uint32_t by = 0; by < y_blocks; ++by) {
+            for (uint32_t bx = 0; bx < x_blocks; ++bx) {
+              uint8_t guest_block[16];
+              // (Hunt v1.4.6 round 3, A1-R3-07.) No "block with no data"
+              // case: the read always succeeds (see ReadGuestBcBlock), so
+              // the old failure-counting branch here could never fire.
+              ReadGuestBcBlock(guest_shared_memory, level_guest_layout, guest_level_base,
+                               texture_key, is_3d_tiling, bx, by, bz, slice, guest_block,
+                               guest_bytes_per_block);
+              etc2::Rgba pixels[16];
+              uint8_t* etc2_block =
+                  upload_mapping +
+                  (VkDeviceSize(etc2_bytes_per_block) *
+                   ((uint64_t(bz) * y_blocks + by) * x_blocks + bx));
+              if (is_etc2_rgba) {
+                etc2::DecodeBc3Block(guest_block, pixels);
+                etc2::EncodeEtc2Rgba8(pixels, etc2_block);
+              } else {
+                etc2::DecodeBc1Block(guest_block, pixels);
+                etc2::EncodeEtc2Rgb8(pixels, etc2_block);
+              }
+            }
+          }
+        }
+        if (!etc2_load_complete) {
+          break;
+        }
+        uploads.push_back(Etc2LevelUpload{upload_buffer, upload_offset, x_blocks, y_blocks,
+                                          level_depth, loop_level, slice});
+      }
+    }
+    // (Hunt v1.4.6 round 7, A2-R7-02.) The guest rewrote the range while
+    // this call was transcoding: the slices in `uploads` mix the old
+    // guest generation (blocks read before the write) with the new one,
+    // and slices uploaded by earlier submissions are all old-generation.
+    // Drop this call's work entirely -- the staging pages are simply
+    // never copied -- and restart from slice 0 next submission. The
+    // progress is cleared HERE, on the graphics thread, because the
+    // callback's own clear can be masked by a SetEtc2Progress() on a
+    // budget-deferral break later in the same call (plain members, no
+    // ordering between the two threads); only this explicit clear makes
+    // the restart deterministic. The watch is re-armed (per-range
+    // no-op for the surviving range) so the next attempt is covered too.
+    if (vulkan_texture.etc2_transcode_invalidated()) {
+      vulkan_texture.ClearEtc2Progress();
+      vulkan_texture.ArmEtc2PartialLoadWatch(shared_memory());
+      return false;
+    }
+    // (Audit A1-R6-01.) Upload the slices transcoded in this call, if any
+    // -- including on a budget deferral or a transient failure, so
+    // completed work is kept. When the loop stopped at the very first
+    // slice (another texture already used this submission's budget),
+    // there is nothing to upload and the texture simply retries next
+    // submission.
+    if (uploads.empty()) {
+      // (Hunt v1.4.6 round 5, T-R5-02.) Nothing was transcoded this call
+      // and the load is incomplete: arm the partial-load watch so a guest
+      // rewrite before the next submission invalidates the saved resume
+      // position instead of silently mixing two guest generations.
+      if (vulkan_texture.etc2_progress_active()) {
+        vulkan_texture.ArmEtc2PartialLoadWatch(shared_memory());
+      }
+      return false;
+    }
+    // Make the CPU writes visible to the device before recording the copies
+    // (same pattern as VulkanSharedMemory::UploadRanges: flush, no extra
+    // barrier for the staging buffer).
+    etc2_upload_pool_->FlushWrites();
+
+    // Submit copying from the staging pool to the host texture, mirroring
+    // the tail of the compute path below (usage transition, barriers, one
+    // copy region per level and array slice).
+    vulkan_texture.MarkAsUsed();
+    VulkanTexture::Usage texture_old_usage =
+        vulkan_texture.SetUsage(VulkanTexture::Usage::kTransferDestination);
+    if (texture_old_usage != VulkanTexture::Usage::kTransferDestination) {
+      VkPipelineStageFlags texture_src_stage_mask, texture_dst_stage_mask;
+      VkAccessFlags texture_src_access_mask, texture_dst_access_mask;
+      VkImageLayout texture_old_layout, texture_new_layout;
+      GetTextureUsageMasks(texture_old_usage, texture_src_stage_mask, texture_src_access_mask,
+                           texture_old_layout);
+      GetTextureUsageMasks(VulkanTexture::Usage::kTransferDestination, texture_dst_stage_mask,
+                           texture_dst_access_mask, texture_new_layout);
+      command_processor_.PushImageMemoryBarrier(
+          vulkan_texture.image(), ui::vulkan::util::InitializeSubresourceRange(),
+          texture_src_stage_mask, texture_dst_stage_mask, texture_src_access_mask,
+          texture_dst_access_mask, texture_old_layout, texture_new_layout);
+    }
+    command_processor_.SubmitBarriers(true);
+    DeferredCommandBuffer& command_buffer = command_processor_.deferred_command_buffer();
+
+    // Group copy regions by staging buffer: regions sharing a buffer go in
+    // one CmdCopyBufferToImageEmplace call.
+    VkBuffer copy_buffer_current = VK_NULL_HANDLE;
+    std::vector<VkBufferImageCopy> copy_regions;
+    auto flush_copy_regions = [&]() {
+      if (copy_regions.empty()) {
+        return;
+      }
+      VkBufferImageCopy* regions = command_buffer.CmdCopyBufferToImageEmplace(
+          copy_buffer_current, vulkan_texture.image(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+          uint32_t(copy_regions.size()));
+      std::memcpy(regions, copy_regions.data(), sizeof(VkBufferImageCopy) * copy_regions.size());
+      copy_regions.clear();
+    };
+    for (uint32_t level = level_first; level <= level_last; ++level) {
+      uint32_t loop_level =
+          (level_packed == 0) ? (level == 0 ? 0 : 1) : std::min(level, level_packed);
+      for (uint32_t slice = 0; slice < array_size; ++slice) {
+        const Etc2LevelUpload* upload = nullptr;
+        for (const Etc2LevelUpload& candidate : uploads) {
+          if (candidate.loop_level == loop_level && candidate.slice == slice) {
+            upload = &candidate;
+            break;
+          }
+        }
+        if (!upload) {
+          // (Audit A1-R6-01.) This (level, slice) was uploaded by an
+          // earlier submission, or is still pending in a later one:
+          // nothing to copy for it in this call.
+          continue;
+        }
+        if (upload->buffer != copy_buffer_current) {
+          flush_copy_regions();
+          copy_buffer_current = upload->buffer;
+        }
+        VkBufferImageCopy& copy_region = copy_regions.emplace_back();
+        copy_region.bufferOffset = upload->offset;
+        if (level >= level_packed) {
+          uint32_t level_offset_blocks_x, level_offset_blocks_y, level_offset_z;
+          texture_util::GetPackedMipOffset(width, height, depth, guest_format, level,
+                                           level_offset_blocks_x, level_offset_blocks_y,
+                                           level_offset_z);
+          copy_region.bufferOffset +=
+              etc2_bytes_per_block *
+              (level_offset_blocks_x +
+               VkDeviceSize(upload->x_blocks) *
+                   (level_offset_blocks_y + VkDeviceSize(upload->y_blocks) * level_offset_z));
+        }
+        copy_region.bufferRowLength = upload->x_blocks * block_width;
+        copy_region.bufferImageHeight = upload->y_blocks * block_height;
+        copy_region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        copy_region.imageSubresource.mipLevel = level;
+        copy_region.imageSubresource.baseArrayLayer = is_3d ? 0 : slice;
+        copy_region.imageSubresource.layerCount = 1;
+        copy_region.imageOffset.x = 0;
+        copy_region.imageOffset.y = 0;
+        copy_region.imageOffset.z = 0;
+        copy_region.imageExtent.width = std::max(width >> level, UINT32_C(1));
+        copy_region.imageExtent.height = std::max(height >> level, UINT32_C(1));
+        copy_region.imageExtent.depth = std::max(depth >> level, UINT32_C(1));
+      }
+    }
+    flush_copy_regions();
+
+    // (Hunt v1.4.6 round 7, A2-R7-02.) A guest write may also have fired
+    // after the check above, while the copies were being recorded: the
+    // recorded copies are a self-consistent snapshot of the old
+    // generation, but the guest data has moved on. The resume position
+    // below would keep the already-uploaded old-generation slices and
+    // mix them with new-generation slices, so drop the progress and
+    // restart from slice 0 instead (the retry overwrites the recorded
+    // copies before the texture is ever marked up-to-date).
+    if (vulkan_texture.etc2_transcode_invalidated()) {
+      vulkan_texture.ClearEtc2Progress();
+      vulkan_texture.ArmEtc2PartialLoadWatch(shared_memory());
+      return false;
+    }
+
+    if (!etc2_load_complete) {
+      // Not done yet: more slices are pending, and the texture stays
+      // outdated so the next submission resumes at the saved position.
+      // (Hunt v1.4.6 round 5, T-R5-02.) Arm the partial-load watch (see
+      // above): a guest rewrite before the next submission must drop
+      // the saved position, or the resume would mix slices from two
+      // guest generations.
+      vulkan_texture.ArmEtc2PartialLoadWatch(shared_memory());
+      return false;
+    }
+
+    // (Audit A-3b.) Transcode succeeded: forget any earlier failures for
+    // this key so a later failure starts counting from zero again, and
+    // drop the progress -- the load is complete.
+    // (Hunt v1.4.6 round 8, A2-R8-01.) Disarm under the global critical
+    // region, covering the handle read and the unwatch: this load runs
+    // without the lock, so a guest write could otherwise fire the watch
+    // between the two and the range would be unlinked twice. The scope
+    // covers only the disarm -- the invalidation check below runs
+    // unlocked, as before, and still catches a write that fired before
+    // the disarm (its handle is already null, the disarm is a no-op, and
+    // the flag stays set).
+    {
+      auto global_lock = rex::thread::global_critical_region::AcquireDirect();
+      vulkan_texture.DisarmEtc2PartialLoadWatch(global_lock, shared_memory());
+    }
+    vulkan_texture.ClearEtc2Progress();
+    // (Hunt v1.4.6 round 7, A2-R7-02.) Same as the check above, for the
+    // last few statements: a guest write fired after that check but
+    // before the disarm. The recorded copies are a self-consistent
+    // snapshot of the old generation, but the guest data has moved on,
+    // so the texture must NOT be marked up-to-date. The progress is
+    // already cleared (restart from slice 0) and the retry overwrites
+    // the recorded copies before the texture is ever marked up-to-date;
+    // re-arm the partial watch so the retry is covered.
+    if (vulkan_texture.etc2_transcode_invalidated()) {
+      vulkan_texture.ArmEtc2PartialLoadWatch(shared_memory());
+      return false;
+    }
+    etc2_failed_textures_.erase(texture_key);
+    ClearTexturePlaceholder(texture_key);
+    return true;
   }
   VkPipeline pipeline = texture_key.scaled_resolve ? load_pipelines_scaled_[load_shader]
                                                    : load_pipelines_[load_shader];
   if (pipeline == VK_NULL_HANDLE) {
+    // (Run #11, F3, point 7.) The load pipeline was not created for this
+    // format: deterministic failure, serve the 1x1 placeholder.
+    MarkTexturePlaceholder(texture_key);
     return false;
   }
   const LoadShaderInfo& load_shader_info = GetLoadShaderInfo(load_shader);
@@ -1273,6 +2242,9 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
                                  ? load_pipelines_scaled_[load_shader_float_convert]
                                  : load_pipelines_[load_shader_float_convert];
     if (pipeline_float_convert == VK_NULL_HANDLE) {
+      // (Run #11, F3, point 7.) Deterministic failure, like the load
+      // pipeline above: serve the 1x1 placeholder.
+      MarkTexturePlaceholder(texture_key);
       return false;
     }
     load_shader_info_float_convert = &GetLoadShaderInfo(load_shader_float_convert);
@@ -1377,6 +2349,42 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
         level_host_layout.y_pitch_blocks * level_guest_z_extent_texels;
     host_buffer_size += level_host_layout.slice_size_bytes * array_size;
   }
+  // (Hunt v1.4.6 round 3, A1-R3-01.) The destination descriptor below
+  // covers the whole scratch buffer in one storage-buffer range, and the
+  // Vulkan spec requires range <= maxStorageBufferRange (128 MiB minimum,
+  // read from the real device limits -- vulkan_device.cpp fills it from
+  // VkPhysicalDeviceLimits). A stacked/array texture can exceed it
+  // (1024x1024 RGBA8 x 64 layers = 256 MiB): emitting that descriptor is
+  // invalid usage, so refuse deterministically instead -- the 1x1
+  // placeholder, the same treatment as a missing load pipeline above.
+  // Full per-layer/per-slice chunking (the upstream TODO below) is still
+  // open: it needs one fresh transient descriptor set per chunk (a set
+  // cannot be updated and re-bound mid-submission) plus offset-adjusted
+  // push constants in both dispatch loops and the float-convert pass,
+  // which is not safely verifiable without a device test.
+  const ui::vulkan::VulkanDevice* vulkan_device_for_range =
+      command_processor_.GetVulkanDevice();
+  const uint64_t max_storage_buffer_range =
+      vulkan_device_for_range
+          ? uint64_t(vulkan_device_for_range->properties().maxStorageBufferRange)
+          : (uint64_t(1) << 27);  // Vulkan minimum, device.h:61.
+  if (host_buffer_size > max_storage_buffer_range) {
+    // Log once: this is per-texture deterministic, and the load is
+    // retried every submission, so an unthrottled log would flush to disk
+    // every frame.
+    static bool storage_buffer_range_oversize_logged = false;
+    if (!storage_buffer_range_oversize_logged) {
+      storage_buffer_range_oversize_logged = true;
+      REXGPU_WARN(
+          "VulkanTextureCache: Texture {}x{} {} ({} layers) needs a {} MiB "
+          "storage buffer, over maxStorageBufferRange ({} MiB); serving the "
+          "1x1 placeholder",
+          width, height, FormatInfo::Get(texture_key.format)->name, array_size,
+          host_buffer_size >> 20, max_storage_buffer_range >> 20);
+    }
+    MarkTexturePlaceholder(texture_key);
+    return false;
+  }
   VulkanCommandProcessor::ScratchBufferAcquisition scratch_buffer_acquisition(
       command_processor_.AcquireScratchGpuBuffer(
           host_buffer_size, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT));
@@ -1386,8 +2394,11 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
   }
 
   // Begin loading.
-  // TODO(Triang3l): Going from one descriptor to another on per-array-layer
-  // or even per-8-depth-slices level to stay within maxStorageBufferRange.
+  // (Hunt v1.4.6 round 3, A1-R3-01.) TODO(Triang3l): Going from one
+  // descriptor to another on per-array-layer or even per-8-depth-slices
+  // level to stay within maxStorageBufferRange. Until that chunking lands,
+  // oversize textures are refused above (1x1 placeholder) instead of
+  // emitting an out-of-limit descriptor range.
   const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
@@ -1452,6 +2463,12 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
       }
       write_descriptor_set_source_base_buffer_info.buffer = vulkan_shared_memory.buffer();
     }
+    // (Hunt v1.4.6 round 3, A1-R3-01.) Same maxStorageBufferRange bound
+    // as the destination above: a stacked base level can exceed it too.
+    if (source_base_range > max_storage_buffer_range) {
+      MarkTexturePlaceholder(texture_key);
+      return false;
+    }
     write_descriptor_set_source_base_buffer_info.offset = source_base_start;
     write_descriptor_set_source_base_buffer_info.range = source_base_range;
     VkWriteDescriptorSet& write_descriptor_set_source_base =
@@ -1491,6 +2508,11 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
         return false;
       }
       write_descriptor_set_source_mips_buffer_info.buffer = vulkan_shared_memory.buffer();
+    }
+    // (Hunt v1.4.6 round 3, A1-R3-01.) Same bound as the base source.
+    if (source_mips_range > max_storage_buffer_range) {
+      MarkTexturePlaceholder(texture_key);
+      return false;
     }
     write_descriptor_set_source_mips_buffer_info.offset = source_mips_start;
     write_descriptor_set_source_mips_buffer_info.range = source_mips_range;
@@ -1796,6 +2818,10 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
     copy_region.imageExtent.depth = std::max(depth >> level, UINT32_C(1));
   }
 
+  // (Run #11, F3, point 7.) A successful load clears any placeholder mark
+  // from an earlier deterministic failure (e.g. the texture became loadable
+  // after a format fallback change).
+  ClearTexturePlaceholder(texture_key);
   return true;
 }
 
@@ -1855,8 +2881,29 @@ VulkanTextureCache::VulkanTexture::VulkanTexture(VulkanTextureCache& texture_cac
 }
 
 VulkanTextureCache::VulkanTexture::~VulkanTexture() {
+  // (Hunt v1.4.6 round 5, T-R5-02.) Drop the partial-load watch, if armed:
+  // the base Texture destructor below only unwatches the up-to-date
+  // base/mips watches, and a watch outliving its texture would fire into
+  // a destroyed object.
+  // (V-R5-01, second sweep: the Disarm must go through the
+  // VulkanTextureCache reference, not texture_cache().shared_memory():
+  // shared_memory() is protected in TextureCache and this destructor is a
+  // VulkanTexture member, so the base-class reference does not grant
+  // access; through the derived reference it does.)
   const VulkanTextureCache& vulkan_texture_cache =
       static_cast<const VulkanTextureCache&>(texture_cache());
+  // (Hunt v1.4.6 round 8, A2-R8-01.) Disarm under the global critical
+  // region, covering the handle read and the unwatch: without the lock a
+  // guest write can fire the watch between the read and the unwatch, and
+  // UnwatchMemoryRange would then unlink the same WatchRange a second
+  // time. The lock is the single process-wide recursive mutex, so taking
+  // it here cannot deadlock against FireWatches or any other holder of
+  // the same lock; the scope ends before the VkImageView / image
+  // destruction below, so no Vulkan call runs under the lock.
+  {
+    auto global_lock = rex::thread::global_critical_region::AcquireDirect();
+    DisarmEtc2PartialLoadWatch(global_lock, vulkan_texture_cache.shared_memory());
+  }
   const ui::vulkan::VulkanDevice* const vulkan_device =
       vulkan_texture_cache.command_processor_.GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
@@ -1963,13 +3010,49 @@ VkImageView VulkanTextureCache::VulkanTexture::GetOrCreate3DAs2DImageView(bool i
     return VK_NULL_HANDLE;
   }
 
+  VulkanTextureCache& vulkan_texture_cache = static_cast<VulkanTextureCache&>(texture_cache());
+
+  // (Hunt v1.4.6 round 6, A2-R6-02.) The wrapper is a real Texture: its
+  // load arms guest-memory watches via MakeUpToDateAndWatch, so a guest
+  // rewrite marks it outdated -- but nothing ever reset
+  // texture_3d_as_2d_loaded_, so the cached view kept serving the old
+  // texels forever. When the wrapper is outdated, drop the cached views
+  // and reload below through the same path as the first load, so the
+  // T-R5-01 retry still applies: a failed reload leaves loaded_ false
+  // and the next call retries. outdated_mask() is atomic, so no global
+  // lock is needed to read it here.
+  if (texture_3d_as_2d_ && texture_3d_as_2d_->outdated_mask() != 0) {
+    // (Hunt v1.4.6 round 7, A1-R7-01.) REGRESSION of the A2-R6-02 fix
+    // above: destroying the cached views here, immediately, is a
+    // use-after-free. The views were just bound by draws in the
+    // currently open submission (via UpdateTextureBindingsImpl), and up
+    // to kMaxFramesInFlight = 3 already-submitted submissions may still
+    // reference them; the outdated flag itself is set by a guest-memory
+    // watch, asynchronously with respect to the command processor
+    // thread. So the views are NOT destroyed here: they are handed to
+    // the deferred-destruction queue (stamped with the current
+    // submission) and destroyed once that submission has completed,
+    // with the same rule as the normal texture eviction
+    // (pipeline/texture/cache.cpp) and as the command processor's own
+    // destroy_image_views_ queue. The wrapper itself is kept, only
+    // texture_3d_as_2d_loaded_ is reset, so the reload below reuses it
+    // exactly as the A2-R6-02 fix intended.
+    if (image_view_3d_as_2d_unsigned_ != VK_NULL_HANDLE) {
+      vulkan_texture_cache.DeferDestroy3DAs2DImageView(image_view_3d_as_2d_unsigned_);
+      image_view_3d_as_2d_unsigned_ = VK_NULL_HANDLE;
+    }
+    if (image_view_3d_as_2d_signed_ != VK_NULL_HANDLE) {
+      vulkan_texture_cache.DeferDestroy3DAs2DImageView(image_view_3d_as_2d_signed_);
+      image_view_3d_as_2d_signed_ = VK_NULL_HANDLE;
+    }
+    texture_3d_as_2d_loaded_ = false;
+  }
+
   VkImageView& cached_view =
       is_signed ? image_view_3d_as_2d_signed_ : image_view_3d_as_2d_unsigned_;
   if (cached_view != VK_NULL_HANDLE) {
     return cached_view;
   }
-
-  VulkanTextureCache& vulkan_texture_cache = static_cast<VulkanTextureCache&>(texture_cache());
 
   if (!texture_3d_as_2d_) {
     const HostFormatPair& host_format_pair = vulkan_texture_cache.GetHostFormatPair(key());
@@ -2017,10 +3100,21 @@ VkImageView VulkanTextureCache::VulkanTexture::GetOrCreate3DAs2DImageView(bool i
     texture_3d_as_2d_.reset(
         new VulkanTexture(vulkan_texture_cache, key_2d, image_2d, allocation_2d, false));
     texture_3d_as_2d_->SetForceLoad3DTiling(true);
+  }
 
+  if (!texture_3d_as_2d_loaded_) {
+    // (Hunt v1.4.6 round 5, T-R5-01.) REGRESSION of the A1-R3-03 fix: R3-03
+    // kept the wrapper across a failed first load and promised a retry on
+    // the next submission, but the load only ran inside `if
+    // (!texture_3d_as_2d_)`, so a wrapper that failed once never loaded
+    // again -- and the code below then built and cached an image view over
+    // an image that was never loaded (layout UNDEFINED, texels
+    // uninitialized) forever. Retry the load on EVERY call until it
+    // succeeds; only then set texture_3d_as_2d_loaded_ and fall through
+    // to view creation. A deterministic failure just retries like any
+    // other unloaded texture (the wrapper is a single slice, so it
+    // completes as soon as budget or scratch is free).
     if (!vulkan_texture_cache.LoadTextureData(*texture_3d_as_2d_)) {
-      REXGPU_ERROR("VulkanTextureCache: Failed to load 3D-as-2D wrapper data");
-      texture_3d_as_2d_.reset();
       return VK_NULL_HANDLE;
     }
 
@@ -2029,10 +3123,20 @@ VkImageView VulkanTextureCache::VulkanTexture::GetOrCreate3DAs2DImageView(bool i
             VK_PIPELINE_STAGE_TRANSFER_BIT, vulkan_texture_cache.guest_shader_pipeline_stages_,
             VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)) {
-      texture_3d_as_2d_.reset();
+      // (Hunt v1.4.6 round 7, A1-R7-01.) Same deferred-destruction rule
+      // as for the views above: texture_3d_as_2d_.reset() would run
+      // ~VulkanTexture immediately, destroying the wrapper image while
+      // the views deferred above (which sample that image) and any
+      // in-flight draws are still using it. Move the whole wrapper to
+      // the deferred queue instead; it is destroyed once the current
+      // submission has completed, and the next call rebuilds it from
+      // scratch (texture_3d_as_2d_loaded_ is already false here, so the
+      // T-R5-01 retry still applies).
+      vulkan_texture_cache.DeferDestroy3DAs2DWrapper(std::move(texture_3d_as_2d_));
       return VK_NULL_HANDLE;
     }
     texture_3d_as_2d_->SetUsage(Usage::kGuestShaderSampled);
+    texture_3d_as_2d_loaded_ = true;
   }
 
   const HostFormatPair& host_format_pair = vulkan_texture_cache.GetHostFormatPair(key());
@@ -2474,7 +3578,12 @@ bool VulkanTextureCache::Initialize() {
   // TODO(Triang3l): Raise the host texture memory usage limit if S3TC has to be
   // decompressed.
   // TODO(Triang3l): S3TC -> 5551 or 4444 as an option.
-  // TODO(Triang3l): S3TC -> ETC2 / EAC (a huge research topic).
+  // (Run #11, F3, point 6.) S3TC -> ETC2 is done for DXT1 (opaque) and DXT5
+  // below: when the BC format is not linear-filterable, the texture is
+  // transcoded on the CPU to ETC2 at load time instead of being decompressed
+  // to RGBA8, keeping the 4x memory saving. DXT3, DXN and DXT5A still use the
+  // RGBA8 compute fallback (DXT3 has explicit alpha per texel, DXN/DXT5A are
+  // single/dual-channel and have no ETC2 equivalent worth the transcode).
   // One-shot diagnostic for BC fallbacks: decompressing BC textures to RGBA8
   // multiplies texture memory and re-upload bandwidth 4x (and adds a compute
   // decode pass on every invalidation). On mobile this alone can dominate
@@ -2492,15 +3601,50 @@ bool VulkanTextureCache::Initialize() {
   };
   HostFormatPair& host_format_dxt1 = host_formats_[uint32_t(xenos::TextureFormat::k_DXT1)];
   assert_true(host_format_dxt1.format_unsigned.format == VK_FORMAT_BC1_RGBA_UNORM_BLOCK);
+  VkFormatProperties format_properties_bc1;
   ifn.vkGetPhysicalDeviceFormatProperties(physical_device, VK_FORMAT_BC1_RGBA_UNORM_BLOCK,
-                                          &format_properties);
-  if ((format_properties.optimalTilingFeatures & kLinearFilterFeatures) != kLinearFilterFeatures) {
-    log_bc_fallback("k_DXT1", VK_FORMAT_BC1_RGBA_UNORM_BLOCK,
-                    format_properties.optimalTilingFeatures);
-    host_format_dxt1.format_unsigned.load_shader = kLoadShaderIndexDXT1ToRGBA8;
-    host_format_dxt1.format_unsigned.format = VK_FORMAT_R8G8B8A8_UNORM;
-    host_format_dxt1.format_unsigned.block_compressed = false;
-    host_formats_[uint32_t(xenos::TextureFormat::k_DXT1_AS_16_16_16_16)] = host_format_dxt1;
+                                          &format_properties_bc1);
+  // (Run #11, F3, point 6.) Whether the ETC2 transcode targets are usable:
+  // ETC2 is a core ES 3.0 format, but Vulkan makes it optional, so probe it
+  // like the BC formats above. Transcoding also requires unscaled draw
+  // resolution: with scaled resolve the guest data lives in the GPU scaled
+  // resolve buffer, which the CPU transcode path cannot read.
+  bool etc2_rgb8_supported = false;
+  bool etc2_rgba8_supported = false;
+  if (!IsDrawResolutionScaled()) {
+    ifn.vkGetPhysicalDeviceFormatProperties(physical_device, VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK,
+                                            &format_properties);
+    etc2_rgb8_supported =
+        (format_properties.optimalTilingFeatures & kLinearFilterFeatures) ==
+        kLinearFilterFeatures;
+    ifn.vkGetPhysicalDeviceFormatProperties(physical_device,
+                                            VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK,
+                                            &format_properties);
+    etc2_rgba8_supported =
+        (format_properties.optimalTilingFeatures & kLinearFilterFeatures) ==
+        kLinearFilterFeatures;
+  }
+  if ((format_properties_bc1.optimalTilingFeatures & kLinearFilterFeatures) !=
+      kLinearFilterFeatures) {
+    if (etc2_rgb8_supported) {
+      // Same 8 bytes per 4x4 block as BC1: the transcode is a block-for-block
+      // replacement, no buffer resizing anywhere.
+      REXGPU_INFO(
+          "VulkanTextureCache: Transcoding k_DXT1 to ETC2 "
+          "(VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK) on the CPU because BC1 is not "
+          "linear-filterable on this device");
+      host_format_dxt1.format_unsigned.load_shader = kLoadShaderIndex64bpb;
+      host_format_dxt1.format_unsigned.format = VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK;
+      host_format_dxt1.format_unsigned.block_compressed = true;
+      host_formats_[uint32_t(xenos::TextureFormat::k_DXT1_AS_16_16_16_16)] = host_format_dxt1;
+    } else {
+      log_bc_fallback("k_DXT1", VK_FORMAT_BC1_RGBA_UNORM_BLOCK,
+                      format_properties_bc1.optimalTilingFeatures);
+      host_format_dxt1.format_unsigned.load_shader = kLoadShaderIndexDXT1ToRGBA8;
+      host_format_dxt1.format_unsigned.format = VK_FORMAT_R8G8B8A8_UNORM;
+      host_format_dxt1.format_unsigned.block_compressed = false;
+      host_formats_[uint32_t(xenos::TextureFormat::k_DXT1_AS_16_16_16_16)] = host_format_dxt1;
+    }
   }
   HostFormatPair& host_format_dxt2_3 = host_formats_[uint32_t(xenos::TextureFormat::k_DXT2_3)];
   assert_true(host_format_dxt2_3.format_unsigned.format == VK_FORMAT_BC2_UNORM_BLOCK);
@@ -2519,12 +3663,25 @@ bool VulkanTextureCache::Initialize() {
   ifn.vkGetPhysicalDeviceFormatProperties(physical_device, VK_FORMAT_BC3_UNORM_BLOCK,
                                           &format_properties);
   if ((format_properties.optimalTilingFeatures & kLinearFilterFeatures) != kLinearFilterFeatures) {
-    log_bc_fallback("k_DXT4_5", VK_FORMAT_BC3_UNORM_BLOCK,
-                    format_properties.optimalTilingFeatures);
-    host_format_dxt4_5.format_unsigned.load_shader = kLoadShaderIndexDXT5ToRGBA8;
-    host_format_dxt4_5.format_unsigned.format = VK_FORMAT_R8G8B8A8_UNORM;
-    host_format_dxt4_5.format_unsigned.block_compressed = false;
-    host_formats_[uint32_t(xenos::TextureFormat::k_DXT4_5_AS_16_16_16_16)] = host_format_dxt4_5;
+    if (etc2_rgba8_supported) {
+      // Same 16 bytes per 4x4 block as BC3: the transcode is a block-for-block
+      // replacement, no buffer resizing anywhere.
+      REXGPU_INFO(
+          "VulkanTextureCache: Transcoding k_DXT4_5 to ETC2 "
+          "(VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK) on the CPU because BC3 is not "
+          "linear-filterable on this device");
+      host_format_dxt4_5.format_unsigned.load_shader = kLoadShaderIndex128bpb;
+      host_format_dxt4_5.format_unsigned.format = VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK;
+      host_format_dxt4_5.format_unsigned.block_compressed = true;
+      host_formats_[uint32_t(xenos::TextureFormat::k_DXT4_5_AS_16_16_16_16)] = host_format_dxt4_5;
+    } else {
+      log_bc_fallback("k_DXT4_5", VK_FORMAT_BC3_UNORM_BLOCK,
+                      format_properties.optimalTilingFeatures);
+      host_format_dxt4_5.format_unsigned.load_shader = kLoadShaderIndexDXT5ToRGBA8;
+      host_format_dxt4_5.format_unsigned.format = VK_FORMAT_R8G8B8A8_UNORM;
+      host_format_dxt4_5.format_unsigned.block_compressed = false;
+      host_formats_[uint32_t(xenos::TextureFormat::k_DXT4_5_AS_16_16_16_16)] = host_format_dxt4_5;
+    }
   }
   HostFormatPair& host_format_dxn = host_formats_[uint32_t(xenos::TextureFormat::k_DXN)];
   assert_true(host_format_dxn.format_unsigned.format == VK_FORMAT_BC5_UNORM_BLOCK);
@@ -3182,6 +4339,20 @@ bool VulkanTextureCache::Initialize() {
       return false;
     }
 
+    // (Hunt v1.4.6 round 5, T-R5-03.) Plain 2D view of the same 1x1 null
+    // image, for the swap path (see RequestSwapTexture): the swap gamma
+    // shaders declare `texture2D`, so the 2D_ARRAY view above cannot be
+    // bound there. The image has 6 layers (cube-compatible); a 2D view
+    // takes exactly layer 0.
+    null_image_view_create_info.image = null_image_2d_array_cube_;
+    null_image_view_create_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    null_image_view_create_info.subresourceRange.layerCount = 1;
+    if (dfn.vkCreateImageView(device, &null_image_view_create_info, nullptr,
+                              &null_image_view_2d_) != VK_SUCCESS) {
+      REXGPU_ERROR("VulkanTextureCache: Failed to create the null 2D image view");
+      return false;
+    }
+
     null_images_cleared_ = false;
   }
 
@@ -3220,6 +4391,18 @@ const VulkanTextureCache::HostFormatPair& VulkanTextureCache::GetHostFormatPair(
   // only select unaligned fallback mappings when block alignment is actually
   // violated for the current guest format.
   const FormatInfo* format_info = FormatInfo::Get(key.format);
+  // (Run #11, F3, point 6.) DXT1 with 1-bit alpha cannot use ETC2_RGB8 (no
+  // alpha channel): send it to the RGBA8 compute fallback instead. Only
+  // applies when the host format is the ETC2 transcode target; native BC1
+  // (desktop) handles 1-bit alpha itself, and misaligned textures already
+  // take the unaligned fallback in the switch below.
+  if ((key.format == xenos::TextureFormat::k_DXT1 ||
+       key.format == xenos::TextureFormat::k_DXT1_AS_16_16_16_16) &&
+      host_format_pair.format_unsigned.format ==
+          VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK &&
+      Dxt1TextureHasOneBitAlpha(shared_memory(), key, key.GetGuestLayout())) {
+    return kHostFormatDXT1Unaligned;
+  }
   if (!(key.GetWidth() & (format_info->block_width - 1)) &&
       !(key.GetHeight() & (format_info->block_height - 1))) {
     return host_format_pair;

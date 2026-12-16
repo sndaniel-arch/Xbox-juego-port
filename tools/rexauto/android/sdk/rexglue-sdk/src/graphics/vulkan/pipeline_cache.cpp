@@ -31,6 +31,7 @@
 #include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/thread.h>
+#include <rex/thread/big_core_affinity.h>
 #include <rex/memory.h>
 #include <rex/graphics/util/draw.h>
 #include <rex/graphics/flags.h>
@@ -63,6 +64,24 @@ REXCVAR_DEFINE_BOOL(vulkan_tessellation_wireframe, false, "GPU/Vulkan",
 namespace rex::graphics::vulkan {
 
 namespace {
+
+// (Ronda 5, C-R5-11.) Bound for the storage-write queues
+// (storage_write_shader_queue_ / storage_write_pipeline_queue_): each new
+// shader/pipeline enqueues one flash write, and the consumer writes
+// synchronously, so a burst (zone load creating hundreds of pipelines)
+// while flash is slow grew the queues without bound. 1024 entries is
+// ~10x any realistic burst -- the consumer drains continuously -- and
+// bounds the queues to ~1 MiB (pipeline entries are stored by value).
+// Dropping is safe: a dropped entry only loses a warm-cache write, the
+// shader/pipeline is re-derived on the next launch (the shader's
+// ucode_storage_index is a generation marker, not a file offset, so a
+// missing entry cannot corrupt the storage file). The oldest entries are
+// dropped, keeping the newest. Counters are file-scope: there is exactly
+// one VulkanPipelineCache per process, and the drop log is throttled
+// (first 8, then every 1024th) like the other throttled logs in this file.
+constexpr size_t kMaxStorageWriteQueueEntries = 1024;
+size_t storage_write_dropped_shader_count = 0;
+size_t storage_write_dropped_pipeline_count = 0;
 
 constexpr std::string_view kPlaceholderPixelShaderSource = R"(#version 460
 layout(location = 0) out vec4 oC0;
@@ -379,7 +398,16 @@ bool VulkanPipelineCache::Initialize() {
     }
     for (size_t i = 0; i < creation_thread_count; ++i) {
       std::unique_ptr<rex::thread::Thread> creation_thread =
-          rex::thread::Thread::Create({}, [this, i]() { CreationThread(i); });
+          rex::thread::Thread::Create({}, [this, i]() {
+            // (Run #11, F1.) vkCreateGraphicsPipelines is CPU-heavy; keep
+            // creation off the little cores like the guest main thread.
+            // Auto-detected mask: the pin_big_cores_mask cvar lives in
+            // libmain.so and this TU is in librexgpu-xenos.so, whose cvar
+            // registry copy cannot see it (see big_core_affinity.h).
+            rex::big_core::PinCurrentThreadToBigCores(
+                rex::big_core::ResolveBigCoreMask(0), "Vulkan Pipelines");
+            CreationThread(i);
+          });
       assert_not_null(creation_thread);
       creation_thread->set_name("Vulkan Pipelines");
       creation_threads_.push_back(std::move(creation_thread));
@@ -562,11 +590,13 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
     std::lock_guard<std::mutex> lock(creation_request_lock_);
     startup_loading_ = false;
   }
+  std::error_code ec_r316_1;
 
   auto shader_storage_root = cache_root / "shaders";
   auto shader_storage_shareable_root = shader_storage_root / "shareable";
-  if (!std::filesystem::exists(shader_storage_shareable_root)) {
-    if (!std::filesystem::create_directories(shader_storage_shareable_root)) {
+  if (!std::filesystem::exists(shader_storage_shareable_root, ec_r316_1)) {
+    std::error_code ec;
+    if (!std::filesystem::create_directories(shader_storage_shareable_root, ec)) {
       REXGPU_ERROR(
           "Failed to create the shareable shader storage directory, persistent "
           "shader storage will be disabled: {}",
@@ -718,6 +748,17 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
         break;
       }
       size_t ucode_byte_count = shader_header.ucode_dword_count * sizeof(uint32_t);
+      // (Hunt v1.4.6 round 3, A1-R3-04.) ucode_dword_count is a 31-bit field
+      // in the file header: without a bound a corrupt header makes the
+      // resize() below attempt a multi-GiB allocation (std::bad_alloc on
+      // the CP thread -> std::terminate at startup) before the fread that
+      // would expose it. The writer never stores more than 0xFFFF dwords
+      // (ucode_dwords.reserve(0xFFFF) above, same cap on the write side),
+      // so anything larger is corruption: stop and truncate, like the
+      // invalid-hash path below.
+      if (shader_header.ucode_dword_count > 0xFFFF) {
+        break;
+      }
       ucode_dwords.resize(shader_header.ucode_dword_count);
       if (shader_header.ucode_dword_count &&
           !fread(ucode_dwords.data(), ucode_byte_count, 1, shader_storage_file_)) {
@@ -851,8 +892,17 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
       std::vector<std::unique_ptr<rex::thread::Thread>> creation_threads;
       creation_threads.reserve(creation_thread_count);
       for (size_t i = 0; i < creation_thread_count; ++i) {
+        // (Run #11, F1.) Same big-core pin as the persistent creation pool
+        // above; the preload workers do the same vkCreateGraphicsPipelines
+        // work at startup. Wrapped in a lambda (not inside creation_worker
+        // itself) so the inline path below (count <= 1) does not pin the
+        // calling thread.
         std::unique_ptr<rex::thread::Thread> creation_thread =
-            rex::thread::Thread::Create({}, creation_worker);
+            rex::thread::Thread::Create({}, [&creation_worker]() {
+              rex::big_core::PinCurrentThreadToBigCores(
+                  rex::big_core::ResolveBigCoreMask(0), "Vulkan Pipelines");
+              creation_worker();
+            });
         assert_not_null(creation_thread);
         creation_thread->set_name("Vulkan Pipelines");
         creation_threads.push_back(std::move(creation_thread));
@@ -1327,7 +1377,18 @@ bool VulkanPipelineCache::EnsureShadersTranslated(VulkanShader::VulkanTranslatio
               register_file_.Get<reg::SQ_PROGRAM_CNTL>().vs_export_mode !=
                   xenos::VertexShaderExportMode::kPosition2VectorsEdgeKill);
   assert_false(register_file_.Get<reg::SQ_PROGRAM_CNTL>().gen_index_vtx);
-  if (!vertex_shader->is_translated()) {
+  // (Caza v1.4.6 ronda 5, S-R5-02.) A translation that is valid but has
+  // no module yet — vkCreateShaderModule failed transiently (e.g. driver
+  // OOM) and deliberately did not poison is_valid_ — must retry the
+  // module creation here instead of passing a VK_NULL_HANDLE downstream.
+  // Re-running TranslateAnalyzedShader is safe: the translator clears its
+  // error list and overwrites the binary on every run. The retry rate is
+  // bounded by the pipeline-creation cooldown (R8-C1) and the
+  // one-sync-retry-per-submission budget, like any other failing
+  // pipeline. A deterministically invalid translation (is_valid_ false,
+  // e.g. the spirv_patch rejection) never enters this branch.
+  if (!vertex_shader->is_translated() ||
+      (vertex_shader->is_valid() && vertex_shader->shader_module() == VK_NULL_HANDLE)) {
     vertex_shader->shader().AnalyzeUcode(ucode_disasm_buffer_);
     if (!TranslateAnalyzedShader(*shader_translator_, *vertex_shader)) {
       REXGPU_ERROR("Failed to translate the vertex shader!");
@@ -1339,7 +1400,8 @@ bool VulkanPipelineCache::EnsureShadersTranslated(VulkanShader::VulkanTranslatio
     return false;
   }
   if (pixel_shader != nullptr) {
-    if (!pixel_shader->is_translated()) {
+    if (!pixel_shader->is_translated() ||
+        (pixel_shader->is_valid() && pixel_shader->shader_module() == VK_NULL_HANDLE)) {
       pixel_shader->shader().AnalyzeUcode(ucode_disasm_buffer_);
       if (!TranslateAnalyzedShader(*shader_translator_, *pixel_shader)) {
         REXGPU_ERROR("Failed to translate the pixel shader!");
@@ -1396,6 +1458,19 @@ bool VulkanPipelineCache::ConfigurePipeline(
     {
       std::lock_guard<std::mutex> lock(storage_write_request_lock_);
       storage_write_shader_queue_.push_back(&vertex_shader->shader());
+      // (Ronda 5, C-R5-11.) Bound the queue: drop the oldest entries
+      // when the consumer falls behind. A dropped shader is simply not
+      // in the warm cache next launch; it is re-translated on demand.
+      while (storage_write_shader_queue_.size() > kMaxStorageWriteQueueEntries) {
+        storage_write_shader_queue_.pop_front();
+        if (++storage_write_dropped_shader_count < 8 ||
+            (storage_write_dropped_shader_count % 1024) == 0) {
+          REXGPU_WARN(
+              "Storage write shader queue full ({} entries) - dropping oldest shader write #{} "
+              "(flash is slower than shader creation; the shader is re-derived next launch)",
+              kMaxStorageWriteQueueEntries, storage_write_dropped_shader_count);
+        }
+      }
     }
     storage_write_request_cond_.notify_all();
   }
@@ -1407,6 +1482,17 @@ bool VulkanPipelineCache::ConfigurePipeline(
     {
       std::lock_guard<std::mutex> lock(storage_write_request_lock_);
       storage_write_shader_queue_.push_back(&pixel_shader->shader());
+      // (Ronda 5, C-R5-11.) Same bound as the vertex shader above.
+      while (storage_write_shader_queue_.size() > kMaxStorageWriteQueueEntries) {
+        storage_write_shader_queue_.pop_front();
+        if (++storage_write_dropped_shader_count < 8 ||
+            (storage_write_dropped_shader_count % 1024) == 0) {
+          REXGPU_WARN(
+              "Storage write shader queue full ({} entries) - dropping oldest shader write #{} "
+              "(flash is slower than shader creation; the shader is re-derived next launch)",
+              kMaxStorageWriteQueueEntries, storage_write_dropped_shader_count);
+        }
+      }
     }
     storage_write_request_cond_.notify_all();
   }
@@ -1725,6 +1811,21 @@ bool VulkanPipelineCache::ConfigurePipeline(
       PipelineStoredDescription& stored_description = storage_write_pipeline_queue_.back();
       stored_description.description_hash = description.GetHash();
       std::memcpy(&stored_description.description, &description, sizeof(description));
+      // (Ronda 5, C-R5-11.) Bound the queue: drop the oldest entries
+      // when the consumer falls behind. A dropped pipeline is simply not
+      // in the warm cache next launch; it is re-created on demand from
+      // its description.
+      while (storage_write_pipeline_queue_.size() > kMaxStorageWriteQueueEntries) {
+        storage_write_pipeline_queue_.pop_front();
+        if (++storage_write_dropped_pipeline_count < 8 ||
+            (storage_write_dropped_pipeline_count % 1024) == 0) {
+          REXGPU_WARN(
+              "Storage write pipeline queue full ({} entries) - dropping oldest pipeline write "
+              "#{} (flash is slower than pipeline creation; the pipeline is re-derived next "
+              "launch)",
+              kMaxStorageWriteQueueEntries, storage_write_dropped_pipeline_count);
+        }
+      }
     }
     storage_write_request_cond_.notify_all();
   }
@@ -1789,6 +1890,13 @@ bool VulkanPipelineCache::TranslateAnalyzedShader(SpirvShaderTranslator& transla
     REXGPU_ERROR("Shader {:016X} translation failed; marking as ignored", shader.ucode_data_hash());
     return false;
   }
+  // (Caza v1.4.6 ronda 5, S-R5-02.) A VK_NULL_HANDLE here means the
+  // module creation failed, not the translation: the translation stays
+  // valid and module-less (GetOrCreateShaderModule only invalidates on
+  // the deterministic spirv_patch rejection), and EnsureShadersTranslated
+  // retries the creation on the next call. Returning false without
+  // touching is_translated_ / is_valid_ is what makes that retry
+  // possible.
   if (translation.GetOrCreateShaderModule() == VK_NULL_HANDLE) {
     return false;
   }
@@ -1805,6 +1913,16 @@ bool VulkanPipelineCache::TranslateAnalyzedShader(SpirvShaderTranslator& transla
         shader.GetTextureBindingsAfterTranslation();
     size_t texture_binding_count = texture_bindings.size();
     if (texture_binding_count) {
+      // (Caza v1.4.6 ronda 4, V-A1-01, second sweep.) layouts_mutex_
+      // was declared but never taken, while this block reads and
+      // mutates texture_binding_layout_map_ / texture_binding_layouts_.
+      // Both are only touched on the command processor thread today
+      // (TranslateAnalyzedShader callers: shader-storage preload and
+      // EnsureShadersTranslated), so this is latent, not a live race —
+      // but the D3D12 twin already takes its layouts_mutex_ here, and
+      // taking it makes the declared intent true if translation ever
+      // moves off the processor thread.
+      std::lock_guard<std::mutex> layouts_lock(layouts_mutex_);
       size_t texture_binding_layout_bytes =
           texture_binding_count * sizeof(*texture_bindings.data());
       uint64_t texture_binding_layout_hash =
@@ -2156,6 +2274,21 @@ bool VulkanPipelineCache::ArePipelineRequirementsMet(const PipelineDescription& 
     return false;
   }
 
+  // (Caza v1.4.6 ronda 6, A1-R6-02.) sampleShadingEnable requires the
+  // sampleRateShading feature (VUID 00658): EnsurePipelineCreated sets it
+  // whenever the description asks for sample-rate shading with MSAA above
+  // 1x, so without the feature that vkCreateGraphicsPipelines would fail
+  // on every draw of the pipeline. Fail the pipeline here instead, like
+  // the depthClamp / fillModeNonSolid gates above — the msaa_samples !=
+  // k1X clause mirrors the creation condition exactly (at 1x the
+  // creation never sets the flag). The transfer path already checks the
+  // same feature (render_target_cache.cpp, masked samples); this is the
+  // draws path catching up.
+  if (!device_properties.sampleRateShading && description.sample_rate_shading &&
+      description.render_pass_key.msaa_samples != xenos::MsaaSamples::k1X) {
+    return false;
+  }
+
   // (Ronda 5, auditor E — R5-E1.) Real independentBlend gate, replacing
   // the dead assert_true (compiled out in Release builds by -DNDEBUG, so
   // it never gated anything shipped). Without independentBlend the Vulkan
@@ -2239,6 +2372,15 @@ uint32_t VulkanPipelineCache::GetTessellationPatchControlPointCount(
 }
 
 VkShaderModule VulkanPipelineCache::GetTessellationVertexShader(bool adaptive) {
+  // (Caza v1.4.6 ronda 4, A1-R4-01; corregido en ronda 5, S-R5-01.) This
+  // getter only runs on the command processor thread today: it is reached
+  // from TryGetPipelineCreationArgumentsForDescription (ConfigurePipeline /
+  // IssueDraw, and InitializeShaderStorage), never from the pipeline
+  // creation threads — EnsurePipelineCreated only consumes the
+  // pre-looked-up arguments. The lock stays as defense in depth: it
+  // serializes the attempted_ / shader_module_ pair if this path ever
+  // moves off the processor thread, and it is never contended today.
+  std::lock_guard<std::mutex> lock(lazy_shader_cache_mutex_);
   bool& attempted = adaptive ? tessellation_adaptive_vertex_shader_attempted_
                              : tessellation_indexed_vertex_shader_attempted_;
   VkShaderModule& shader_module =
@@ -2258,6 +2400,14 @@ VkShaderModule VulkanPipelineCache::GetTessellationVertexShader(bool adaptive) {
         "VulkanPipelineCache: Failed to compile tessellation {} vertex "
         "shader: {}",
         adaptive ? "adaptive" : "indexed", compile_error);
+    // (Caza v1.4.6 ronda 4, A1-R4-07, third site found on verification.)
+    // A failed creation must not be remembered: clear `attempted` so the
+    // next pipeline that needs this shader retries instead of returning
+    // the cached VK_NULL_HANDLE forever (e.g. after a transient driver
+    // OOM). The GLSL source is fixed, so a deterministic compile failure
+    // just retries and fails again, at the same bounded rate as any other
+    // failing pipeline creation.
+    attempted = false;
     shader_module = VK_NULL_HANDLE;
     return shader_module;
   }
@@ -2270,6 +2420,8 @@ VkShaderModule VulkanPipelineCache::GetTessellationVertexShader(bool adaptive) {
         "VulkanPipelineCache: Failed to create tessellation {} vertex "
         "shader module",
         adaptive ? "adaptive" : "indexed");
+    // (A1-R4-07, same as above: do not cache a transient failure.)
+    attempted = false;
   }
   return shader_module;
 }
@@ -2277,6 +2429,15 @@ VkShaderModule VulkanPipelineCache::GetTessellationVertexShader(bool adaptive) {
 VkShaderModule VulkanPipelineCache::GetTessellationControlShader(
     Shader::HostVertexShaderType host_vertex_shader_type,
     xenos::TessellationMode tessellation_mode) {
+  // (Caza v1.4.6 ronda 4, A1-R4-01; corregido en ronda 5, S-R5-01.) This
+  // getter only runs on the command processor thread today: it is reached
+  // from TryGetPipelineCreationArgumentsForDescription (ConfigurePipeline /
+  // IssueDraw, and InitializeShaderStorage), never from the pipeline
+  // creation threads — EnsurePipelineCreated only consumes the
+  // pre-looked-up arguments. The lock stays as defense in depth: it
+  // serializes the find + emplace below if this path ever moves off the
+  // processor thread, and it is never contended today.
+  std::lock_guard<std::mutex> lock(lazy_shader_cache_mutex_);
   TessellationControlShaderKey key;
   key.host_vertex_shader_type = host_vertex_shader_type;
   key.tessellation_mode = tessellation_mode;
@@ -2312,7 +2473,11 @@ VkShaderModule VulkanPipelineCache::GetTessellationControlShader(
         "VulkanPipelineCache: Failed to compile tessellation control shader "
         "0x{:08X}: {}",
         key.key, compile_error);
-    tessellation_control_shaders_.emplace(key, VK_NULL_HANDLE);
+    // (Caza v1.4.6 ronda 4, A1-R4-07.) Do NOT cache the failure: a
+    // transient failure (e.g. driver OOM) would otherwise poison this key
+    // with VK_NULL_HANDLE forever. The next pipeline that needs this
+    // shader retries the creation. Only the deterministic invalid-counts
+    // case above stays cached.
     return VK_NULL_HANDLE;
   }
 
@@ -2324,6 +2489,9 @@ VkShaderModule VulkanPipelineCache::GetTessellationControlShader(
         "VulkanPipelineCache: Failed to create tessellation control shader "
         "module 0x{:08X}",
         key.key);
+    // (A1-R4-07, same as above: a failed vkCreateShaderModule — e.g.
+    // transient driver OOM — must not be cached as VK_NULL_HANDLE.)
+    return VK_NULL_HANDLE;
   }
   tessellation_control_shaders_.emplace(key, shader_module);
   return shader_module;
@@ -2361,6 +2529,15 @@ bool VulkanPipelineCache::GetGeometryShaderKey(
 }
 
 VkShaderModule VulkanPipelineCache::GetGeometryShader(GeometryShaderKey key) {
+  // (Caza v1.4.6 ronda 4, A1-R4-01; corregido en ronda 5, S-R5-01.) This
+  // getter only runs on the command processor thread today: it is reached
+  // from TryGetPipelineCreationArgumentsForDescription (ConfigurePipeline /
+  // IssueDraw, and InitializeShaderStorage), never from the pipeline
+  // creation threads — EnsurePipelineCreated only consumes the
+  // pre-looked-up arguments. The lock stays as defense in depth: it
+  // serializes the find + emplace below if this path ever moves off the
+  // processor thread, and it is never contended today.
+  std::lock_guard<std::mutex> lock(lazy_shader_cache_mutex_);
   auto it = geometry_shaders_.find(key);
   if (it != geometry_shaders_.end()) {
     return it->second;
@@ -2397,7 +2574,15 @@ VkShaderModule VulkanPipelineCache::GetGeometryShader(GeometryShaderKey key) {
       output_max_vertices = 4;
       break;
     default:
+      // (Caza v1.4.6 ronda 5, S-R5-03.) No valid geometry-shader type:
+      // fail instead of building SPIR-V with zeroed execution modes.
+      // No live path produces another value today (the producer only
+      // emits kPointList/kRectangleList/kQuadList, kNone is filtered by
+      // GetGeometryShaderKey, and stored descriptions are XXH3-checked),
+      // so this is defense only — but without it an unexpected value
+      // silently builds a broken shader.
       assert_unhandled_case(key.type);
+      return VK_NULL_HANDLE;
   }
 
   uint32_t clip_distance_count = key.user_clip_plane_cull ? 0 : key.user_clip_plane_count;
@@ -3431,7 +3616,12 @@ VkShaderModule VulkanPipelineCache::GetGeometryShader(GeometryShaderKey key) {
     } break;
 
     default:
+      // (S-R5-03, same function, second switch.) Unreachable once the
+      // modes switch above returns: key.type is never reassigned between
+      // the two switches. Fail here too rather than emitting a main
+      // function for an unknown primitive type.
       assert_unhandled_case(key.type);
+      return VK_NULL_HANDLE;
   }
 
   // End the main function.
@@ -3441,8 +3631,15 @@ VkShaderModule VulkanPipelineCache::GetGeometryShader(GeometryShaderKey key) {
   std::vector<unsigned int> shader_code;
   builder.dump(shader_code);
 
-  // Create the shader module, and store the handle even if creation fails not
-  // to try to create it again later.
+  // (Caza v1.4.6 ronda 4, A1-R4-07, third site found on verification:
+  // the round-4 evidence claimed this function "only emplaces on
+  // success", but it emplaced unconditionally, including VK_NULL_HANDLE
+  // on failure.) Do NOT cache a failed creation: a transient failure
+  // (e.g. driver OOM) would otherwise poison this key with
+  // VK_NULL_HANDLE forever. Only a successfully created module is
+  // stored; the next pipeline that needs this shader retries. The
+  // retry rate is bounded by the pipeline-creation cooldown (R8-C1),
+  // so a deterministically failing shader cannot spin the creation.
   VkShaderModule shader_module = ui::vulkan::util::CreateShaderModule(
       command_processor_.GetVulkanDevice(), reinterpret_cast<const uint32_t*>(shader_code.data()),
       sizeof(uint32_t) * shader_code.size());
@@ -3451,6 +3648,7 @@ VkShaderModule VulkanPipelineCache::GetGeometryShader(GeometryShaderKey key) {
         "VulkanPipelineCache: Failed to create the primitive type geometry "
         "shader 0x{:08X}",
         key.key);
+    return VK_NULL_HANDLE;
   }
   geometry_shaders_.emplace(key, shader_module);
   return shader_module;
@@ -3485,7 +3683,8 @@ bool VulkanPipelineCache::TryGetPipelineCreationArgumentsForDescription(
   }
   auto* vertex_shader = static_cast<VulkanShader::VulkanTranslation*>(
       vertex_shader_it->second->GetTranslation(description.vertex_shader_modification));
-  if (!vertex_shader || !vertex_shader->is_translated() || !vertex_shader->is_valid()) {
+  if (!vertex_shader || !vertex_shader->is_translated() || !vertex_shader->is_valid() ||
+      vertex_shader->shader_module() == VK_NULL_HANDLE) {
     return fail("vertex_shader_translation_missing_or_invalid");
   }
   SpirvShaderTranslator::Modification vertex_shader_modification(
@@ -3502,7 +3701,8 @@ bool VulkanPipelineCache::TryGetPipelineCreationArgumentsForDescription(
     }
     pixel_shader = static_cast<VulkanShader::VulkanTranslation*>(
         pixel_shader_it->second->GetTranslation(description.pixel_shader_modification));
-    if (!pixel_shader || !pixel_shader->is_translated() || !pixel_shader->is_valid()) {
+    if (!pixel_shader || !pixel_shader->is_translated() || !pixel_shader->is_valid() ||
+        pixel_shader->shader_module() == VK_NULL_HANDLE) {
       return fail("pixel_shader_translation_missing_or_invalid");
     }
   }
@@ -4128,9 +4328,18 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
   } else {
     creation_arguments.pipeline->second.is_placeholder.store(false, std::memory_order_release);
     if (was_placeholder && old_pipeline != VK_NULL_HANDLE) {
+      // (Audit BL-2.) Do NOT stamp GetCurrentSubmission() here: this
+      // runs on the creation worker, and GetCurrentSubmission() reads
+      // submission_completed_ + submissions_in_flight_fences_.size(),
+      // both plain members mutated only by the CP thread (see the
+      // "cannot call GetCurrentSubmission(), it is not thread-safe"
+      // note in ConfigurePipeline). Enqueue unstamped; the CP thread
+      // stamps it in ProcessDeferredPipelineDestructions (EndSubmission)
+      // with the current submission, which is >= the install-time
+      // submission, so the old pipeline is never destroyed while a draw
+      // still references it.
       std::lock_guard<std::mutex> lock(deferred_destroy_lock_);
-      deferred_destroy_pipelines_.emplace_back(command_processor_.GetCurrentSubmission(),
-                                               old_pipeline);
+      deferred_destroy_pipelines_.emplace_back(kDeferredDestroyUnstamped, old_pipeline);
     }
   }
 
@@ -4281,6 +4490,17 @@ void VulkanPipelineCache::ProcessDeferredPipelineDestructions(bool force_all) {
     }
     auto it = deferred_destroy_pipelines_.begin();
     while (it != deferred_destroy_pipelines_.end()) {
+      // (Audit BL-2.) Stamp unstamped entries here, on the CP thread
+      // (EndSubmission), where GetCurrentSubmission() is legal. The stamp
+      // is taken after the install, so it is >= the submission in which
+      // the old pipeline was last drawn; the destroy below then waits for
+      // that submission to complete. Entries are stamped in queue order
+      // with non-decreasing submissions, so the sorted-queue assumption
+      // below keeps holding (an unstamped entry also implies every later
+      // entry is unstamped, so the break below stays correct).
+      if (it->first == kDeferredDestroyUnstamped) {
+        it->first = command_processor_.GetCurrentSubmission();
+      }
       if (force_all || it->first <= completed_submission) {
         pipelines_to_destroy.push_back(it->second);
         it = deferred_destroy_pipelines_.erase(it);

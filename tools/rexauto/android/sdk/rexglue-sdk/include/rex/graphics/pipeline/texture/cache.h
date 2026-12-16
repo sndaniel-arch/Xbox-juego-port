@@ -243,6 +243,22 @@ class TextureCache {
 
     void WatchCallback(const std::unique_lock<std::recursive_mutex>& global_lock, bool is_mip);
 
+    // (Hunt v1.4.6 round 7, A2-R7-01.) Unregisters the live page watch for
+    // one range, if any, and forgets its handle. Call only with the global
+    // critical region held: a non-null handle means the range is still
+    // registered ONLY under that lock, because the only paths that null
+    // the handle -- WatchCallback (via SharedMemory::FireWatches) and
+    // DisarmWatch itself -- run under the same lock. Used by the manual
+    // invalidation in PrepareTextureLoad and by ~Texture.
+    // (Hunt v1.4.6 round 8, A2-R8-02.) Correction to the R7-01 comment:
+    // FireWatches calls the callback FIRST and unlinks the range AFTER
+    // it (shared_memory.cpp:249-251), not the other way round -- so
+    // WatchCallback itself must NOT disarm: during the callback the range
+    // is still registered, and FireWatches unlinks it as soon as the
+    // callback returns, which would double-unlink it. UnwatchMemoryRange
+    // is not idempotent (it pushes the range back onto the free list).
+    void DisarmWatch(const std::unique_lock<std::recursive_mutex>& global_lock, bool is_mip);
+
     // For LRU caching - updates the last usage frame and moves the texture to
     // the end of the usage queue. Must be called any time the texture is
     // referenced by any GPU work in the implementation to make sure it's not
@@ -500,6 +516,12 @@ class TextureCache {
   // invalid if the implementation is destroyed before the texture.
   void DestroyAllTextures(bool from_destructor = false);
 
+  // (Hunt v1.4.6 round 5, T-R5-09.) Hook called by CompletedSubmissionUpdated
+  // when it evicts one texture: subclasses prune their per-key side state
+  // for that key (Vulkan: placeholder / ETC2-failure / DXT1-alpha maps).
+  // Default: nothing.
+  virtual void OnTextureEvicted(const TextureKey& /*key*/) {}
+
   // Whether the signed version of the texture has a different representation on
   // the host than its unsigned version (for example, if it's a fixed-point
   // texture emulated with a larger host pixel format).
@@ -644,6 +666,16 @@ class TextureCache {
   // Bit vector with bits reset on fetch constant writes to avoid parsing fetch
   // constants again and again.
   uint32_t texture_bindings_in_sync_ = 0;
+
+  // (Audit A1-R6-02.) Scratch vectors reused by RequestTextures (one call
+  // per draw on the command processor thread) instead of allocating two
+  // vectors plus a pairs vector per draw. clear() at entry, never
+  // shrink_to_fit: capacity is reused across draws. Not reentrant:
+  // RequestTextures never recurses -- the load paths it calls do not call
+  // it back -- and it only runs on the command processor thread.
+  std::vector<PendingTextureLoad> pending_texture_loads_scratch_;
+  std::vector<PendingSharedMemoryRange> pending_shared_memory_ranges_scratch_;
+  std::vector<std::pair<uint32_t, uint32_t>> pending_shared_memory_range_pairs_scratch_;
 };
 
 }  // namespace rex::graphics

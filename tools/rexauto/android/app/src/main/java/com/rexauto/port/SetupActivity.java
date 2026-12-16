@@ -1,6 +1,9 @@
 package com.rexauto.port;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ContentResolver;
+import android.content.Context;
 import android.content.Intent;
 import android.content.res.ColorStateList;
 import android.database.Cursor;
@@ -10,8 +13,10 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.StatFs;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
+import android.util.Log;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.Button;
@@ -19,14 +24,17 @@ import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.io.File;
 import java.io.FileWriter;
 import java.io.InputStream;
 import java.io.PrintWriter;
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.function.Consumer;
 
 /**
  * First-run router + minimal import screen. Official-port UX (v1.4): tapping
@@ -56,6 +64,15 @@ public class SetupActivity extends Activity {
     private Button pickBtn, pickDirBtn;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private volatile boolean busy;
+    // (Hunt v1.4.6 ronda 4, A4-R4-02.) Cross-instance import guard: busy
+    // is per-instance, so pressing Back mid-import and relaunching gave a
+    // fresh instance with busy=false that could start a second import over
+    // the first one's writes. This static flag is set on the UI thread
+    // before the worker starts and cleared in the worker's finally on
+    // every path; pickFile/pickFolder/onActivityResult check it as well
+    // as busy. Check+set happen on the main thread, so they cannot
+    // interleave between two instances.
+    private static volatile boolean sImportRunning;
 
     // --- palette: aurora boreal sobre negro AMOLED -------------------------
     // Azul hielo #8CCBEB, azul lavanda #6578B8, lavanda #A99ACD,
@@ -87,8 +104,19 @@ public class SetupActivity extends Activity {
         if (!new GraphicsSettings(this).experimentalGpuDriver()) {
             try {
                 GpuDriver gd = new GpuDriver(this);
-                if (gd.selected() != null) gd.select(null);
-            } catch (Exception ignored) {
+                // (Hunt v1.4.6 ronda 3, A4-R3-10.) Same stale-driver.txt
+                // clear as MainActivity: also clear when only the file
+                // survives (see GpuDriver.selected() fallback /
+                // driverConfigExists()).
+                if (gd.selected() != null || gd.driverConfigExists()) gd.select(null);
+            } catch (Exception e) {
+                // (Hunt v1.4.6, sweep of R-A-M1.) Same swallowed
+                // select(null) as MainActivity: say so instead of
+                // launching with a driver the switch claims is off.
+                Log.w("SetupActivity", "could not clear selected GPU driver", e);
+                Toast.makeText(this, getString(R.string.err_driver_disable,
+                        e.getMessage() == null ? e.toString() : e.getMessage()),
+                        Toast.LENGTH_LONG).show();
             }
         }
         // Crash guard for custom GPU drivers first (PanVK / Turnip): if the
@@ -121,9 +149,39 @@ public class SetupActivity extends Activity {
             finish();
             return;
         }
-        // Normal/dev build, or a full build whose asset is missing or for
-        // the wrong title (broken build): fall back to the manual picker.
+        // M-17 (auditoria run #16): en FULL el picker NO existe como opcion
+        // — un port oficial no importa el juego. Si el asset empaquetado
+        // falta, esta corrupto o es de otro titulo, la APK esta rota y lo
+        // unico que el jugador puede hacer es reinstalar. En builds
+        // normal/dev, el picker sigue siendo la pantalla de primera vez.
+        if (BuildConfig.FULL) {
+            showBundledAssetMissingError();
+            return;
+        }
+        // Normal/dev build: fall back to the manual picker.
         buildFirstRunScreen();
+    }
+
+    /**
+     * M-17: FULL build whose bundled asset is unusable (missing, corrupt
+     * or wrong title). Never offer the manual import picker: an official
+     * port has no import flow. The dialog stays up until the user
+     * dismisses it; either way the activity finishes — there is nothing
+     * else this screen can do for a broken FULL build.
+     */
+    private void showBundledAssetMissingError() {
+        // (Hunt v1.4.6 ronda 8, A4-R8-02.) Residuo de A4-R7-03: el
+        // guard exacto del patron A4-R6-07/A4-R7-03 (LogsDialog,
+        // GraphicsDialog). Sin el, un show() con la activity
+        // terminada/destruida tira WindowManager$BadTokenException.
+        // Corre en la cadena de onCreate, misma ventana estrecha que
+        // los dos gates que R7-03 si arreglo.
+        if (isFinishing() || isDestroyed()) return;
+        new AlertDialog.Builder(this)
+                .setMessage(R.string.err_full_missing_asset)
+                .setPositiveButton(android.R.string.ok, (d, w) -> finish())
+                .setOnCancelListener(d -> finish())
+                .show();
     }
 
     /**
@@ -133,22 +191,36 @@ public class SetupActivity extends Activity {
      * usable STFS package for this title, write the {@code asset:game.stfs}
      * marker into game_root.txt, and launch the game. Returns false when
      * there is no usable bundled asset — the caller falls back to the
-     * manual import screen.
+     * manual import screen (dev builds) or shows the reinstall error
+     * (FULL builds, M-17).
      */
     private boolean launchBundledAsset() {
         if (!StfsAsset.verifyUsable(getAssets(), BuildConfig.TITLE_ID)) return false;
         // The asset is fine on disk, but if its fd never reached native
         // code (the PortApp handover failed) the game cannot start from
-        // it: fall back to the picker instead of launching into a certain
-        // native failure (see GameFiles.hasValidGameRoot).
+        // it: return false instead of launching into a certain native
+        // failure (see GameFiles.hasValidGameRoot). The caller decides
+        // what false means: picker on dev, reinstall error on FULL (M-17).
         if (!StfsAsset.isHandedOver()) return false;
-        try (PrintWriter w = new PrintWriter(new FileWriter(GameFiles.configFile(this), false))) {
+        // (Hunt v1.4.6 ronda 2, A4-R2-02.) Tmp + rename, as GpuDriver.select()
+        // does for driver.txt: truncating game_root.txt in place left a torn
+        // file on a kill/crash mid-write, and the next launch showed the
+        // reinstall error instead of booting. The rename runs after the
+        // writer closes, so the file it installs is complete.
+        File config = GameFiles.configFile(this);
+        File tmp = new File(config.getParentFile(), config.getName() + ".tmp");
+        try (PrintWriter w = new PrintWriter(new FileWriter(tmp, false))) {
             w.println(GameFiles.ASSET_PREFIX + StfsAsset.ASSET_NAME);
             // (Ronda 5, auditor F — R5-F4.) PrintWriter traga los errores de
             // E/S en silencio: sin checkError() un disco lleno dejaba
             // game_root.txt vacio y el arranque siguiente caia al picker.
             if (w.checkError()) throw new java.io.IOException("write game_root.txt");
         } catch (Exception e) {
+            tmp.delete();
+            return false;
+        }
+        if (!tmp.renameTo(config)) {
+            tmp.delete();
             return false;
         }
         launchGame();
@@ -233,6 +305,10 @@ public class SetupActivity extends Activity {
 
     // --- input pickers ------------------------------------------------------
     private void pickFile() {
+        // (Hunt v1.4.6 ronda 4, A4-R4-02.) Disabled buttons were the only
+        // guard, and a fresh instance after Back has them enabled: refuse
+        // while any import runs, in this instance or another one.
+        if (busy || sImportRunning) return;
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         i.addCategory(Intent.CATEGORY_OPENABLE);
         i.setType("*/*");
@@ -241,6 +317,8 @@ public class SetupActivity extends Activity {
     }
 
     private void pickFolder() {
+        // (Hunt v1.4.6 ronda 4, A4-R4-02.) Same guard as pickFile().
+        if (busy || sImportRunning) return;
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
         i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         startActivityForResult(i, REQ_PICK_TREE);
@@ -250,6 +328,11 @@ public class SetupActivity extends Activity {
     protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
         if (res != RESULT_OK || data == null || data.getData() == null) return;
+        // (Hunt v1.4.6 ronda 4, A4-R4-02.) The picker result can arrive
+        // after Back + relaunch started another import: the buttons are
+        // gone in the new instance, but this callback is not — check the
+        // guard here too, not just in the pickers.
+        if (busy || sImportRunning) return;
         Uri uri = data.getData();
         if (req == REQ_PICK_FILE) importFile(uri);
         else if (req == REQ_PICK_TREE) importTree(uri);
@@ -263,10 +346,19 @@ public class SetupActivity extends Activity {
         progress.setIndeterminate(true);
     }
 
-    private void post(String s) { ui.post(() -> status.setText(s)); }
+    // (Caza ronda 7, A4-R7-04.) The progress posts below run from the
+    // import worker threads, which no longer hold the activity (see
+    // importFile()/importTree()): the runnable re-checks liveness on the
+    // UI thread before touching a view, so a post that lands after the
+    // activity died is dropped instead of poking dead views.
+    private void post(String s) { ui.post(() -> {
+        if (isFinishing() || isDestroyed() || status == null) return;
+        status.setText(s);
+    }); }
 
     private void postProgress(String s, long done, long total) {
         ui.post(() -> {
+            if (isFinishing() || isDestroyed() || status == null || progress == null) return;
             progress.setIndeterminate(total <= 0);
             if (total > 0) progress.setProgress((int) (done * 1000 / total));
             status.setText(String.format(Locale.US, "%s  %d / %d MB", s, done >> 20, total >> 20));
@@ -275,16 +367,66 @@ public class SetupActivity extends Activity {
 
     /** ISO or bare default.xex picked with the document picker. */
     private void importFile(Uri uri) {
+        // (Hunt v1.4.6 ronda 4, A4-R4-02.) Defence in depth: onActivityResult
+        // already guards, but importFile is the choke point — refuse here too.
+        if (busy || sImportRunning) return;
+        sImportRunning = true;
         setBusy(true);
         String name = displayName(uri);
         post(getString(R.string.status_reading, name));
+        // (Caza ronda 7, A4-R7-04.) The worker thread below used to capture
+        // this (the activity) through its lambda -- getContentResolver(),
+        // GameFiles.gameDir(this), this::postProgress -- so a destroyed
+        // activity (Back mid-import) could not be collected until a ~7 GB
+        // import finished. The thread now holds only a WeakReference to
+        // the activity plus the application context, which outlives any
+        // activity and is all the import needs: ContentResolver, files
+        // dir, strings, prefs. Progress posts go through the weak
+        // reference and postProgress() itself re-checks liveness on the
+        // UI thread before touching a view. The deliberate R9-F1 design
+        // is unchanged: Back does NOT cancel the import -- it completes,
+        // game_root.txt is written, and only the launch is suppressed
+        // (finish() checks the weak reference before launching).
+        final WeakReference<SetupActivity> selfRef = new WeakReference<>(this);
+        final Context appCtx = getApplicationContext();
+        final ContentResolver appResolver = appCtx.getContentResolver();
         new Thread(() -> {
-            File dest = GameFiles.gameDir(this);
+            File dest = GameFiles.gameDir(appCtx);
+            File staging = importStagingDir(dest);
+            // (Caza ronda 6, A4-R6-08.) Si la promocion falla, staging
+            // guarda la unica copia buena del import completo: el finally
+            // NO debe borrarlo (ver el catch de promoteStagedImport abajo).
+            boolean promotionFailed = false;
+            // Progress/status callbacks that never retain the activity:
+            // the weak reference is dereferenced per event, and a dead
+            // activity simply stops receiving updates (the import
+            // continues to completion).
+            IsoExtractor.Progress progress = (s, done, total) -> {
+                SetupActivity a = selfRef.get();
+                if (a != null) a.postProgress(s, done, total);
+            };
+            Consumer<String> poster = s -> {
+                SetupActivity a = selfRef.get();
+                if (a != null) a.post(s);
+            };
             try {
-                IsoExtractor iso = IsoExtractor.open(getContentResolver(), uri);
+                // (Hunt v1.4.6 ronda 4, A4-R4-02.) Everything below used to
+                // write straight into dest: a failure after default.xex
+                // landed left a partial folder that hasValidGameRoot
+                // accepted (it only checked existence), and the skip-by-size
+                // in the extractors meant a re-import never repaired it.
+                // Now the whole import lands in a fresh staging dir next
+                // to dest; dest is only replaced, atomically by rename,
+                // once the import is complete and the title is verified.
+                // A failure leaves dest untouched (previous install, or
+                // no install) and staging is deleted in the finally.
+                // A fresh staging dir also makes the skip-by-size moot:
+                // no output file exists yet, so nothing is ever skipped.
+                deleteTree(staging);
+                staging.mkdirs();
+                IsoExtractor iso = IsoExtractor.open(appResolver, uri);
                 File xex;
                 if (iso != null) {
-                    dest.mkdirs();
                     // (Ronda 7, auditor F — R7-F1.) Sin try/finally, un
                     // extractAll() que tira (ISO truncado, I/O del provider)
                     // dejaba el canal + PFD del ISO abiertos: iso.close()
@@ -292,34 +434,69 @@ public class SetupActivity extends Activity {
                     // importPackage/importTree SI cierran en finally; esta
                     // era la unica que no.
                     try {
-                        xex = iso.extractAll(dest, this::postProgress);
+                        // (Caza ronda 6, A4-R6-05.) Pre-cheque de espacio
+                        // libre con el total del listado, antes de escribir
+                        // nada. list() se recorre dos veces (aqui y en
+                        // extractAll): solo son metadatos de directorio.
+                        // Dentro del try para que un fallo aqui tambien
+                        // cierre el canal (R7-F1).
+                        long total = 0;
+                        for (IsoExtractor.Entry e : iso.list()) total += e.size;
+                        requireFreeSpace(staging, total);
+                        xex = iso.extractAll(staging, progress);
                     } finally {
                         iso.close();
                     }
-                    if (xex == null) throw new Exception(getString(R.string.err_no_xex_in_iso));
-                } else if ((xex = importPackage(uri, name, dest)) != null) {
+                    if (xex == null) throw new Exception(appCtx.getString(R.string.err_no_xex_in_iso));
+                } else if ((xex = importPackage(appCtx, appResolver, uri, name, staging, progress, poster)) != null) {
                     // CON/LIVE/PIRS handled
                 } else {
                     // not a disc: accept a raw default.xex
-                    try (InputStream probe = getContentResolver().openInputStream(uri)) {
+                    try (InputStream probe = appResolver.openInputStream(uri)) {
                         // (Ronda 5, auditor F — R5-F2.) openInputStream() puede
                         // devolver null (permiso SAF revocado): xexTitleId(null)
                         // tira NPE, que xexTitleId NO caza (solo IOException).
-                        if (probe == null) throw new Exception(getString(R.string.err_not_iso, name));
+                        if (probe == null) throw new Exception(appCtx.getString(R.string.err_not_iso, name));
                         if (GameFiles.xexTitleId(probe) == null)
-                            throw new Exception(getString(R.string.err_not_iso, name));
+                            throw new Exception(appCtx.getString(R.string.err_not_iso, name));
                     }
-                    xex = new File(dest, "default.xex");
-                    try (InputStream in = getContentResolver().openInputStream(uri)) {
+                    xex = new File(staging, "default.xex");
+                    // (Caza ronda 6, A4-R6-05.) Pre-cheque de espacio libre
+                    // con el tamano del documento (0 si el provider no lo
+                    // da: entonces solo se exige el margen).
+                    requireFreeSpace(staging, pickedFileSize(appResolver, uri));
+                    try (InputStream in = appResolver.openInputStream(uri)) {
                         // (Ronda 5, auditor F — R5-F2.) Igual que el probe de
                         // arriba: copyStream(null, ...) tira NPE en in.read().
-                        if (in == null) throw new Exception(getString(R.string.err_not_iso, name));
+                        if (in == null) throw new Exception(appCtx.getString(R.string.err_not_iso, name));
                         IsoExtractor.copyStream(in, xex);
                     }
                 }
-                finish(xex);
+                // Validate the title BEFORE promoting: finish() would only
+                // catch a wrong game after the new files already replaced
+                // the old install, while game_root.txt still points at the
+                // same path — a wrong-title import would then boot as valid.
+                checkXexTitle(appCtx, xex);
+                try {
+                    promoteStagedImport(staging, dest);
+                } catch (java.io.IOException e) {
+                    // (Caza ronda 6, A4-R6-08.) La promocion fallo con el
+                    // import completo en staging: conservarlo para un
+                    // reintento (el proximo import lo borra primero) en
+                    // vez de borrarlo en el finally.
+                    promotionFailed = true;
+                    throw e;
+                }
+                finish(appCtx, selfRef, promotedXex(staging, dest, xex));
             } catch (Exception e) {
-                fail(e.getMessage());
+                // (Caza ronda 7, A4-R7-04.) The worker holds no strong
+                // reference to the activity: fail() is only reached while
+                // it still lives.
+                SetupActivity a = selfRef.get();
+                if (a != null) a.fail(e.getMessage());
+            } finally {
+                sImportRunning = false;
+                if (!promotionFailed) deleteTree(staging);
             }
         }, "import").start();
     }
@@ -329,10 +506,16 @@ public class SetupActivity extends Activity {
      * unpacked entry by entry; a single-file Games-on-Demand image goes through
      * the GDFX path. A multi-part GoD needs its ".data" folder, so the user is
      * pointed at the folder picker. Returns null when the file is not a package.
+     * (Caza ronda 7, A4-R7-04.) Static with explicit context: it runs on the
+     * import worker thread, so it takes the application context, its
+     * ContentResolver and the progress/status callbacks as parameters
+     * instead of capturing the activity (getContentResolver(),
+     * this::postProgress, post()).
      */
-    private File importPackage(Uri uri, String name, File dest) throws Exception {
+    private static File importPackage(Context appCtx, ContentResolver cr, Uri uri, String name, File dest,
+            IsoExtractor.Progress progress, Consumer<String> poster) throws Exception {
         java.nio.ByteBuffer hdr;
-        android.os.ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(uri, "r");
+        android.os.ParcelFileDescriptor pfd = cr.openFileDescriptor(uri, "r");
         // (Ronda 6, auditor F — R6-F2.) Un fd que no se puede abrir no es
         // "no es un paquete": devolver null hacia que importFile lo tratase
         // como un .xex suelto y fallase con err_not_iso, el mensaje
@@ -355,70 +538,143 @@ public class SetupActivity extends Activity {
         if (StfsExtractor.volumeType(hdr) == StfsExtractor.VOLUME_SVOD) {
             ch.close(); pfd.close();
             if (hdr.getInt(0x39D) > 1)
-                throw new Exception(getString(R.string.err_god_needs_folder, name));
+                throw new Exception(appCtx.getString(R.string.err_god_needs_folder, name));
             StfsExtractor.Found f = new StfsExtractor.Found(uri, name, hdr, null);
-            post(getString(R.string.status_reading, name + " (Games on Demand)"));
-            IsoExtractor god = StfsExtractor.openSvod(getContentResolver(), f, null);
+            poster.accept(appCtx.getString(R.string.status_reading, name + " (Games on Demand)"));
+            IsoExtractor god = StfsExtractor.openSvod(cr, f, null);
             try {
-                File xex = god.extractAll(dest, this::postProgress);
-                if (xex == null) throw new Exception(getString(R.string.err_no_xex_in_iso));
+                // (Caza ronda 6, A4-R6-05.) Pre-cheque de espacio libre.
+                long total = 0;
+                for (IsoExtractor.Entry e : god.list()) total += e.size;
+                requireFreeSpace(dest, total);
+                File xex = god.extractAll(dest, progress);
+                if (xex == null) throw new Exception(appCtx.getString(R.string.err_no_xex_in_iso));
                 return xex;
             } finally { god.close(); }
         }
-        post(getString(R.string.status_reading, name + " (STFS)"));
+        poster.accept(appCtx.getString(R.string.status_reading, name + " (STFS)"));
         try {
-            File xex = new StfsExtractor.Stfs(ch, hdr).extractAll(dest, this::postProgress);
-            if (xex == null) throw new Exception(getString(R.string.err_no_xex_in_stfs, name));
+            // (Caza ronda 6, A4-R6-05.) Pre-cheque de espacio libre con el
+            // total de la tabla de archivos, antes de escribir nada.
+            // Dentro del try para que un fallo aqui tambien cierre el
+            // canal y el PFD (misma familia que R6-F2).
+            StfsExtractor.Stfs stfs = new StfsExtractor.Stfs(ch, hdr);
+            long total = 0;
+            for (StfsExtractor.Stfs.Entry e : stfs.fileTable()) total += e.length;
+            requireFreeSpace(dest, total);
+            File xex = stfs.extractAll(dest, progress);
+            if (xex == null) throw new Exception(appCtx.getString(R.string.err_no_xex_in_stfs, name));
             return xex;
         } finally { ch.close(); pfd.close(); }
     }
 
     /** Already-extracted folder picked with the tree picker: copy it in. */
     private void importTree(Uri tree) {
+        // (Hunt v1.4.6 ronda 4, A4-R4-02.) Same guard as importFile().
+        if (busy || sImportRunning) return;
+        sImportRunning = true;
         setBusy(true);
         post(getString(R.string.status_copying));
+        // (Caza ronda 7, A4-R7-04.) Same weak-reference + application-
+        // context split as importFile() above: the worker thread holds no
+        // strong reference to this activity (see there for the R9-F1 note).
+        final WeakReference<SetupActivity> selfRef = new WeakReference<>(this);
+        final Context appCtx = getApplicationContext();
+        final ContentResolver appResolver = appCtx.getContentResolver();
         new Thread(() -> {
-            File dest = GameFiles.gameDir(this);
+            File dest = GameFiles.gameDir(appCtx);
+            File staging = importStagingDir(dest);
+            // (Caza ronda 6, A4-R6-08.) Igual que en importFile: si la
+            // promocion falla, staging guarda la unica copia buena.
+            boolean promotionFailed = false;
+            IsoExtractor.Progress progress = (s, done, total) -> {
+                SetupActivity a = selfRef.get();
+                if (a != null) a.postProgress(s, done, total);
+            };
+            Consumer<String> poster = s -> {
+                SetupActivity a = selfRef.get();
+                if (a != null) a.post(s);
+            };
             try {
-                dest.mkdirs();
+                // (Hunt v1.4.6 ronda 4, A4-R4-02.) Staging dir, same as
+                // importFile: nothing is written into dest until the
+                // import is complete and the title verified.
+                deleteTree(staging);
+                staging.mkdirs();
                 File xex;
-                StfsExtractor.Found pkg = StfsExtractor.findInTree(getContentResolver(), tree, DocumentsContract.getTreeDocumentId(tree), 0);
+                StfsExtractor.Found pkg = StfsExtractor.findInTree(appResolver, tree, DocumentsContract.getTreeDocumentId(tree), 0);
                 if (pkg != null && pkg.volumeType() == StfsExtractor.VOLUME_SVOD) {
                     // Games on Demand dump: <id>/<header> + <header>.data/Data0000..
-                    post(getString(R.string.status_reading, pkg.name + " (Games on Demand)"));
-                    IsoExtractor god = StfsExtractor.openSvod(getContentResolver(), pkg, tree);
-                    try { xex = god.extractAll(dest, this::postProgress); } finally { god.close(); }
-                    if (xex == null) throw new Exception(getString(R.string.err_no_xex_in_iso));
+                    poster.accept(appCtx.getString(R.string.status_reading, pkg.name + " (Games on Demand)"));
+                    IsoExtractor god = StfsExtractor.openSvod(appResolver, pkg, tree);
+                    try {
+                        // (Caza ronda 6, A4-R6-05.) Pre-cheque de espacio libre.
+                        long total = 0;
+                        for (IsoExtractor.Entry e : god.list()) total += e.size;
+                        requireFreeSpace(staging, total);
+                        xex = god.extractAll(staging, progress);
+                    } finally { god.close(); }
+                    if (xex == null) throw new Exception(appCtx.getString(R.string.err_no_xex_in_iso));
                 } else if (pkg != null) {
-                    post(getString(R.string.status_reading, pkg.name + " (STFS)"));
-                    android.os.ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(pkg.headerDoc, "r");
+                    poster.accept(appCtx.getString(R.string.status_reading, pkg.name + " (STFS)"));
+                    android.os.ParcelFileDescriptor pfd = appResolver.openFileDescriptor(pkg.headerDoc, "r");
                     // (Ronda 5, auditor F — R5-F2.) openFileDescriptor() puede
                     // devolver null; IsoExtractor.open() SI lo comprueba (:54),
                     // esta rama no: pfd.getFileDescriptor() tira NPE y el
                     // import por carpeta de un STFS fallaba con err_generic.
                     if (pfd == null) throw new java.io.IOException("cannot open " + pkg.headerDoc);
                     java.nio.channels.FileChannel ch = new java.io.FileInputStream(pfd.getFileDescriptor()).getChannel();
-                    try { xex = new StfsExtractor.Stfs(ch, pkg.hdr).extractAll(dest, this::postProgress); }
+                    try {
+                        // (Caza ronda 6, A4-R6-05.) Pre-cheque de espacio
+                        // libre con el total de la tabla de archivos.
+                        StfsExtractor.Stfs stfs = new StfsExtractor.Stfs(ch, pkg.hdr);
+                        long total = 0;
+                        for (StfsExtractor.Stfs.Entry e : stfs.fileTable()) total += e.length;
+                        requireFreeSpace(staging, total);
+                        xex = stfs.extractAll(staging, progress);
+                    }
                     finally { ch.close(); pfd.close(); }
-                    if (xex == null) throw new Exception(getString(R.string.err_no_xex_in_stfs, pkg.name));
+                    if (xex == null) throw new Exception(appCtx.getString(R.string.err_no_xex_in_stfs, pkg.name));
                 } else {
                     long[] counter = {0};
-                    copyTree(tree, DocumentsContract.getTreeDocumentId(tree), dest, counter, 0);
-                    xex = findXex(dest, 0);
+                    // (Caza ronda 6, A4-R6-05.) Pre-cheque de espacio libre
+                    // con el tamano total del arbol (solo metadatos).
+                    requireFreeSpace(staging, treeSize(appResolver, tree, DocumentsContract.getTreeDocumentId(tree), 0));
+                    copyTree(appCtx, appResolver, poster, tree, DocumentsContract.getTreeDocumentId(tree), staging, counter, 0);
+                    xex = findXex(staging, 0);
                 }
-                if (xex == null) throw new Exception(getString(R.string.err_no_xex_in_folder));
-                finish(xex);
+                if (xex == null) throw new Exception(appCtx.getString(R.string.err_no_xex_in_folder));
+                checkXexTitle(appCtx, xex);
+                try {
+                    promoteStagedImport(staging, dest);
+                } catch (java.io.IOException e) {
+                    // (Caza ronda 6, A4-R6-08.) Igual que en importFile:
+                    // conservar staging para un reintento.
+                    promotionFailed = true;
+                    throw e;
+                }
+                finish(appCtx, selfRef, promotedXex(staging, dest, xex));
             } catch (Exception e) {
-                fail(e.getMessage());
+                // (Caza ronda 7, A4-R7-04.) Igual que en importFile: fail()
+                // solo se alcanza mientras la activity sigue viva.
+                SetupActivity a = selfRef.get();
+                if (a != null) a.fail(e.getMessage());
+            } finally {
+                sImportRunning = false;
+                if (!promotionFailed) deleteTree(staging);
             }
         }, "import-tree").start();
     }
 
-    private void copyTree(Uri tree, String docId, File dest, long[] counter, int depth) throws Exception {
+    // (Caza ronda 7, A4-R7-04.) Static with explicit context: runs on the
+    // import worker thread, so the resolver and the status callback come
+    // in as parameters instead of capturing the activity.
+    private static void copyTree(Context appCtx, ContentResolver cr, Consumer<String> poster,
+            Uri tree, String docId, File dest, long[] counter, int depth) throws Exception {
         if (depth > 12) return;
         Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, docId);
         List<String[]> rows = new ArrayList<>();
-        try (Cursor c = getContentResolver().query(children, new String[]{
+        try (Cursor c = cr.query(children, new String[]{
                 DocumentsContract.Document.COLUMN_DOCUMENT_ID,
                 DocumentsContract.Document.COLUMN_DISPLAY_NAME,
                 DocumentsContract.Document.COLUMN_MIME_TYPE}, null, null, null)) {
@@ -429,17 +685,17 @@ public class SetupActivity extends Activity {
             File out = new File(dest, name);
             if (DocumentsContract.Document.MIME_TYPE_DIR.equals(r[2])) {
                 out.mkdirs();
-                copyTree(tree, r[0], out, counter, depth + 1);
+                copyTree(appCtx, cr, poster, tree, r[0], out, counter, depth + 1);
             } else {
                 Uri doc = DocumentsContract.buildDocumentUriUsingTree(tree, r[0]);
-                try (InputStream in = getContentResolver().openInputStream(doc)) {
+                try (InputStream in = cr.openInputStream(doc)) {
                     // (Ronda 5, auditor F — R5-F2.) openInputStream() null ->
                     // NPE en copyStream; convertirlo en error con el doc.
                     if (in == null) throw new java.io.IOException("cannot open " + doc);
                     IsoExtractor.copyStream(in, out);
                 }
                 counter[0]++;
-                post(getString(R.string.status_copied, counter[0], name));
+                poster.accept(appCtx.getString(R.string.status_copied, counter[0], name));
             }
         }
     }
@@ -453,52 +709,214 @@ public class SetupActivity extends Activity {
         return null;
     }
 
+    // --- free-space pre-check (Caza ronda 6, A4-R6-05) --------------------
+    // Un ISO 360 ronda 7 GB y el import moria a mitad de copia con una
+    // IOException generica tras minutos de trabajo. El chequeo corre ANTES
+    // de escribir nada, con el tamano total que list()/fileTable()/el
+    // arbol SAF ya conocen, y el error dice "falta espacio" con cifras.
+    // UMBRAL: espacio libre >= tamano total + 256 MiB fijos. Fijos, no un
+    // %: un 10% de 7 GB (700 MB) castigaria al juego grande sin motivo, y
+    // 256 MiB cubren de sobra el resto de escrituras del import
+    // (game_root.txt, settings.txt) mas el primer arranque (shader cache).
+    // El staging es hermano del destino en el mismo almacenamiento, asi
+    // que el total extraido ES lo que tiene que caber; no hay copia
+    // temporal aparte. Si el tamano no se puede medir (0) el chequeo solo
+    // exige el margen. Si StatFs falla, no se bloquea el import: se sigue
+    // como antes (el fallo a mitad de copia sigue siendo posible, pero ya
+    // no es el camino normal).
+    private static final long FREE_SPACE_MARGIN_BYTES = 256L << 20;
+
+    private static void requireFreeSpace(File dir, long neededBytes) throws java.io.IOException {
+        long free;
+        try {
+            free = new StatFs(dir.getAbsolutePath()).getAvailableBytes();
+        } catch (Exception e) {
+            return;
+        }
+        long want = neededBytes + FREE_SPACE_MARGIN_BYTES;
+        if (free < want) throw new java.io.IOException("Falta espacio libre: hacen falta "
+                + (want >> 20) + " MB y quedan " + (free >> 20)
+                + " MB. Libera espacio e inténtalo de nuevo.");
+    }
+
+    /** Size of a picked document via OpenableColumns.SIZE; 0 when unknown. */
+    private static long pickedFileSize(ContentResolver cr, Uri uri) {
+        try (Cursor c = cr.query(uri, new String[]{OpenableColumns.SIZE}, null, null, null)) {
+            if (c != null && c.moveToFirst()) return c.getLong(0);
+        } catch (Exception ignored) { }
+        return 0;
+    }
+
+    /** Total bytes of a picked folder tree (metadata only, nothing is read). */
+    private static long treeSize(ContentResolver cr, Uri tree, String docId, int depth) {
+        if (depth > 12) return 0;
+        long total = 0;
+        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, docId);
+        try (Cursor c = cr.query(children, new String[]{
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                DocumentsContract.Document.COLUMN_SIZE}, null, null, null)) {
+            List<String[]> rows = new ArrayList<>();
+            while (c != null && c.moveToNext()) rows.add(new String[]{c.getString(0), c.getString(1), c.getString(2)});
+            for (String[] r : rows) {
+                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(r[1])) {
+                    total += treeSize(cr, tree, r[0], depth + 1);
+                } else {
+                    try { total += r[2] == null ? 0 : Long.parseLong(r[2]); } catch (NumberFormatException ignored) { }
+                }
+            }
+        } catch (Exception ignored) { }
+        return total;
+    }
+
+    // --- staged import (Hunt v1.4.6 ronda 4, A4-R4-02) ----------------------
+
+    /** Sibling of the game dir that holds an import in progress. */
+    private static File importStagingDir(File dest) {
+        return new File(dest.getParentFile(), dest.getName() + ".import-tmp");
+    }
+
+    /** Sibling holding the previous install while a promotion runs. */
+    private static File importBackupDir(File dest) {
+        return new File(dest.getParentFile(), dest.getName() + ".old");
+    }
+
+    private static void deleteTree(File f) {
+        if (f == null || !f.exists()) return;
+        if (f.isDirectory()) {
+            File[] kids = f.listFiles();
+            if (kids != null) for (File k : kids) deleteTree(k);
+        }
+        f.delete();
+    }
+
+    /**
+     * Promote a complete staged import to the game dir. The old install
+     * (if any) is first renamed aside, then staging takes its place by
+     * rename — both renames are within the same parent, so the swap never
+     * leaves a half-written game dir behind. On failure the old install
+     * is restored when possible. A stale backup from a killed import is
+     * dropped: the new import replaces it anyway.
+     *
+     * (Caza ronda 6, A4-R6-08.) El fallback viejo borraba el arbol viejo
+     * cuando el rename fallaba, y si ese borrado fallaba a medias la
+     * excepcion hacia que el finally del import borrase staging — la
+     * unica copia buena — y quedaba un gameDir parcial. Ahora NO hay
+     * fallback destructivo: si el rename a backup falla, se tira SIN
+     * tocar el destino (la instalacion anterior queda intacta) y el
+     * llamador conserva staging para un reintento (el proximo import lo
+     * borra primero). Si falla el rename de staging, el backup se
+     * restaura como antes y staging tambien se conserva.
+     */
+    private static void promoteStagedImport(File staging, File dest) throws java.io.IOException {
+        File backup = importBackupDir(dest);
+        deleteTree(backup);
+        boolean hadDest = dest.exists();
+        if (hadDest && !dest.renameTo(backup)) {
+            throw new java.io.IOException("cannot replace old game dir - the previous install was left untouched and the new import was kept for a retry");
+        }
+        if (!staging.renameTo(dest)) {
+            if (hadDest && backup.exists()) backup.renameTo(dest);
+            throw new java.io.IOException("cannot install imported game - the previous install was restored and the new import was kept for a retry");
+        }
+        deleteTree(backup);
+    }
+
+    /** Same file as xex, but under dest after promotion (xex lived in staging). */
+    private static File promotedXex(File staging, File dest, File xex) {
+        String rel = staging.toURI().relativize(xex.toURI()).getPath();
+        return new File(dest, rel);
+    }
+
+    /**
+     * Title-ID gate, factored out of finish() so the imports can run it on
+     * the staged xex BEFORE promoting: a wrong game must never replace a
+     * good install. finish() runs it again on the promoted xex before
+     * writing game_root.txt.
+     * (Caza ronda 7, A4-R7-04.) Static with explicit context: called from
+     * the import worker threads, so it takes the application context
+     * instead of capturing the activity.
+     */
+    private static void checkXexTitle(Context ctx, File xex) throws Exception {
+        String got = GameFiles.xexTitleId(xex);
+        String want = BuildConfig.TITLE_ID;
+        if (want != null && !want.isEmpty() && !want.equals("00000000")) {
+            if (got == null) {
+                throw new Exception(ctx.getString(R.string.err_xex_unreadable));
+            }
+            if (!got.equalsIgnoreCase(want)) {
+                String other = TitleDb.lookup(ctx, got);
+                throw new Exception(ctx.getString(R.string.err_wrong_game,
+                        other != null ? other : ("Title ID " + got), BuildConfig.GAME_TITLE, want));
+            }
+        }
+    }
+
     /**
      * Title-ID gate + write game_root.txt, then straight into the game.
      * Official-port UX: no "installed" screen, no JUGAR button — the game
      * starts right away. Called from import threads, so the launch runs on
      * the UI thread.
+     * (Caza ronda 7, A4-R7-04.) Static with explicit context: the import
+     * worker threads hold no reference to the activity, so the file work
+     * uses the application context and the launch goes through a static
+     * main-looper Handler that dereferences the weak reference (see the
+     * R9-F1 note in the runnable below).
      */
-    private void finish(File xex) throws Exception {
-        String got = GameFiles.xexTitleId(xex);
-        String want = BuildConfig.TITLE_ID;
-        if (want != null && !want.isEmpty() && !want.equals("00000000")) {
-            if (got == null) {
-                throw new Exception(getString(R.string.err_xex_unreadable));
-            }
-            if (!got.equalsIgnoreCase(want)) {
-                String other = TitleDb.lookup(this, got);
-                throw new Exception(getString(R.string.err_wrong_game,
-                        other != null ? other : ("Title ID " + got), BuildConfig.GAME_TITLE, want));
-            }
-        }
+    private static void finish(Context appCtx, WeakReference<SetupActivity> selfRef, File xex) throws Exception {
+        // Title gate runs here too (finish is also the last check before
+        // game_root.txt is written); the imports already ran it on the
+        // staged xex before promoting (A4-R4-02).
+        checkXexTitle(appCtx, xex);
         File root = xex.getParentFile();
-        try (PrintWriter w = new PrintWriter(new FileWriter(GameFiles.configFile(this), false))) {
+        // (Hunt v1.4.6 ronda 2, A4-R2-02.) Tmp + rename, as GpuDriver.select()
+        // does for driver.txt (same reason as launchBundledAsset above: a
+        // torn game_root.txt makes the next launch show the reinstall
+        // error). The rename runs after the writer closes.
+        File config = GameFiles.configFile(appCtx);
+        File tmp = new File(config.getParentFile(), config.getName() + ".tmp");
+        try (PrintWriter w = new PrintWriter(new FileWriter(tmp, false))) {
             w.println(root.getAbsolutePath());
             // (Ronda 5, auditor F — R5-F4.) Igual que en launchBundledAsset:
             // sin checkError() un fallo de escritura era invisible y el
             // siguiente arranque no encontraba el juego importado.
             if (w.checkError()) throw new java.io.IOException("write game_root.txt");
+        } catch (java.io.IOException e) {
+            // (Round 2 second sweep, LOW-3.) Don't leave a stale .tmp behind
+            // on the failure path, mirroring launchBundledAsset above.
+            tmp.delete();
+            throw e;
         }
-        new GraphicsSettings(this).write(this);
-        ui.post(() -> {
+        if (!tmp.renameTo(config)) {
+            tmp.delete();
+            throw new java.io.IOException("write game_root.txt");
+        }
+        new GraphicsSettings(appCtx).write(appCtx);
+        new Handler(Looper.getMainLooper()).post(() -> {
             // (Ronda 9, auditor F - R9-F1.) finish() corre en el hilo de
-            // import y el runnable llega por ui.post: si el usuario pulso
-            // Atras a mitad del import, la actividad ya esta destruida
-            // cuando corre, y launchGame() lanzaria el juego contra su
-            // voluntad (misma familia que R8-F2, en el otro sentido: alli
-            // era un Toast/dialogo, aqui un startActivity). Sin juego que
-            // lanzar: el import ya esta completo (game_root.txt escrito)
-            // y el proximo arranque entra directo al juego.
-            if (isFinishing() || isDestroyed()) return;
-            setBusy(false);
-            launchGame();
-            finish();
+            // import y el runnable llega por el main looper: si el usuario
+            // pulso Atras a mitad del import, la actividad ya esta
+            // destruida cuando corre, y launchGame() lanzaria el juego
+            // contra su voluntad (misma familia que R8-F2, en el otro
+            // sentido: alli era un Toast/dialogo, aqui un startActivity).
+            // Sin juego que lanzar: el import ya esta completo
+            // (game_root.txt escrito) y el proximo arranque entra directo
+            // al juego. (A4-R7-04:) el runnable solo retiene la referencia
+            // debil, asi que tampoco es el quien retiene la activity.
+            SetupActivity a = selfRef.get();
+            if (a == null || a.isFinishing() || a.isDestroyed()) return;
+            a.setBusy(false);
+            a.launchGame();
+            a.finish();
         });
     }
 
     private void fail(String msg) {
         ui.post(() -> {
+            // (Caza ronda 7, A4-R7-04.) Same liveness guard as post():
+            // the worker's catch reaches here after the activity may
+            // have died (Back mid-import); there is no UI left to update.
+            if (isFinishing() || isDestroyed() || status == null) return;
             setBusy(false);
             status.setText(msg == null ? getString(R.string.err_generic) : msg);
             status.setTextColor(COL_ERROR);
@@ -523,7 +941,19 @@ public class SetupActivity extends Activity {
     }
 
     private void launchGame() {
-        try { new GraphicsSettings(this).write(this); } catch (Exception ignored) { }
+        try {
+            new GraphicsSettings(this).write(this);
+        } catch (Exception e) {
+            // (Hunt v1.4.6, R-A-M1.) The write failure used to be swallowed
+            // and the game launched on a stale settings.txt (or SDK
+            // defaults) with no word to anyone. Warn and launch anyway: a
+            // stale settings.txt still boots, while refusing to launch
+            // would strand a FULL build on an activity with no UI at all.
+            Log.w("SetupActivity", "launchGame: settings write failed", e);
+            Toast.makeText(this, getString(R.string.err_settings_write,
+                    e.getMessage() == null ? e.toString() : e.getMessage()),
+                    Toast.LENGTH_LONG).show();
+        }
         startActivity(new Intent(this, MainActivity.class));
     }
 }

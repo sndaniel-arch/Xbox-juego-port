@@ -509,6 +509,23 @@ class VulkanPipelineCache {
   // Ucode hash -> shader.
   std::unordered_map<uint64_t, VulkanShader*, rex::IdentityHasher<uint64_t>> shaders_;
 
+  // (Caza v1.4.6 ronda 4, A1-R4-01; corregido en ronda 5, S-R5-01.)
+  // GetTessellationVertexShader, GetTessellationControlShader and
+  // GetGeometryShader below only run on the command processor thread
+  // today: they are reached from TryGetPipelineCreationArgumentsForDescription
+  // (ConfigurePipeline / IssueDraw, and InitializeShaderStorage), never
+  // from the pipeline creation threads — EnsurePipelineCreated only
+  // consumes the pre-looked-up arguments, so the race A1-R4-01 assumed
+  // never existed. The mutex stays as defense in depth: it serializes the
+  // lazy caches if these getters ever move off the processor thread, and
+  // it is never contended today. One mutex for the three caches: the
+  // getters never call each other, and the shader compile / module
+  // creation inside does not call back into this cache, so holding it
+  // across the creation is deadlock-free.
+  // (V-A1-01, same round, second sweep: layouts_mutex_ below is also
+  // taken for the texture-binding-layout map in TranslateAnalyzedShader.)
+  std::mutex lazy_shader_cache_mutex_;
+
   // Geometry shaders for Xenos primitive types not supported by Vulkan.
   // Stores VK_NULL_HANDLE if failed to create.
   std::unordered_map<GeometryShaderKey, VkShaderModule, GeometryShaderKey::Hasher>
@@ -551,7 +568,24 @@ class VulkanPipelineCache {
   // retry stamp, so plain (non-atomic) members.
   uint64_t synchronous_retry_budget_submission_ = 0;
   uint32_t synchronous_retries_this_submission_ = 0;
-  // <Submission index, pipeline>.
+  // <Submission index, pipeline>. The index is the submission after which
+  // the pipeline may be destroyed (ProcessDeferredPipelineDestructions
+  // destroys when index <= completed submission; the queue is sorted by
+  // index).
+  // (Audit BL-2.) Entries are stamped by the command-processor thread,
+  // not by the creation worker: EnsurePipelineCreated enqueues with
+  // kDeferredDestroyUnstamped and EndSubmission stamps it with
+  // GetCurrentSubmission() on first sight. GetCurrentSubmission() reads
+  // submission_completed_ (plain uint64_t) + submissions_in_flight_fences_
+  // .size() (plain vector), both mutated only by the CP thread, so the
+  // worker cannot call it (a torn/low stamp destroys a pipeline the GPU
+  // still uses; an out-of-order stamp leaks entries). Stamping in
+  // TryGetPipelineCreationArgumentsForDescription would be too early:
+  // the old placeholder keeps rendering in later submissions until the
+  // real pipeline is installed, so only a stamp taken at/after the
+  // install is safe. The CP-side stamp is taken later still, which only
+  // delays the destroy by at most one submission.
+  static constexpr uint64_t kDeferredDestroyUnstamped = UINT64_MAX;
   std::deque<std::pair<uint64_t, VkPipeline>> deferred_destroy_pipelines_;
   std::mutex deferred_destroy_lock_;
 
