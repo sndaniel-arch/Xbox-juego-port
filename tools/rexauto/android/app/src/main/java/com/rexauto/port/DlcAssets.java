@@ -13,7 +13,9 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -76,6 +78,68 @@ public final class DlcAssets {
     }
 
     private DlcAssets() { }
+
+    /** One known DLC package: content ID, display name, expected MD5. */
+    public static final class Info {
+        public final String contentId;
+        public final String name;
+        public final String md5;
+        Info(String contentId, String name, String md5) {
+            this.contentId = contentId; this.name = name; this.md5 = md5;
+        }
+    }
+
+    // Display order in the launcher. Content IDs and MD5s verified
+    // against the real packages (header parse + MD5); names are the
+    // store names shortened as the user asked for them.
+    private static final Info[] TABLE = {
+        new Info("59AAD9B1F3DD5A03D8EB66466FA476847498EFF4", "Golem's Plight", "a21e628bd06eed90e2529bb1ad25e676"),
+        new Info("83FEB636B64A47F8FEC9EA2A55E254DCE89D00C0", "Light", "9ec94e6183ebcc683135a4a56c1cd952"),
+        new Info("A199ACED8CEDB007C46061ABA294E05EA2E241EC", "Dark", "55493377f7dfa2413df13c2072f9cde7"),
+        new Info("52BFDD521AA72DE41A97B13C656332E79C093DAB", "Stardust", "bb2fbd72ab816b94b24537c27727bc1d"),
+        new Info("0811DFC11EC23BE00C74477AC169DA4F77A207C8", "Rough", "ed00afdffad0e25db0c902edd7bbaf4e"),
+        new Info("8841A722359BB5191DF248F105C09A57CE9E2619", "Faceted", "4ac8b8f015aa32e284e25f6965b9310f"),
+        new Info("10E4CBDC2A9A2F3C60A44FEC0A856A423CC627E4", "Tumbled", "94383465dcace58af95039ff22b090c8"),
+    };
+
+    public static List<Info> infos() {
+        List<Info> out = new ArrayList<>();
+        for (Info i : TABLE) out.add(i);
+        return out;
+    }
+
+    public static Info infoForContentId(String contentId) {
+        if (contentId == null) return null;
+        for (Info i : TABLE) if (i.contentId.equalsIgnoreCase(contentId)) return i;
+        return null;
+    }
+
+    /** Where staged DLC packages live: <external>/data/dlc/. */
+    public static File dlcDir(Context ctx) {
+        return new File(GameFiles.dataDir(ctx), ASSET_DIR);
+    }
+
+    /** Installed means staged with the exact expected MD5, not just present. */
+    public static boolean isInstalled(Context ctx, Info info) {
+        File f = new File(dlcDir(ctx), info.contentId);
+        return f.isFile() && info.md5.equals(md5Of(f));
+    }
+
+    public static int installedCount(Context ctx) {
+        int n = 0;
+        for (Info i : TABLE) if (isInstalled(ctx, i)) n++;
+        return n;
+    }
+
+    /** Remove the staged package; the native installer prunes the rest. */
+    public static boolean remove(Context ctx, Info info) {
+        File f = new File(dlcDir(ctx), info.contentId);
+        boolean ok = !f.exists() || f.delete();
+        new File(dlcDir(ctx), info.contentId + ".tmp").delete();
+        return ok;
+    }
+
+    public static String md5Hex(File file) { return md5Of(file); }
 
     /** MD5 (lowercase hex) of a file, or null if it cannot be read. */
     private static String md5Of(File file) {
@@ -148,9 +212,7 @@ public final class DlcAssets {
             }
         }
 
-        File ext = ctx.getExternalFilesDir(null);
-        File base = ext != null ? ext : ctx.getFilesDir();
-        File dlcDir = new File(new File(base, "data"), ASSET_DIR);
+        File dlcDir = dlcDir(ctx);
         if (!dlcDir.isDirectory() && !dlcDir.mkdirs()) {
             Log.w(TAG, "no se pudo crear " + dlcDir);
             return;

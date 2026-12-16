@@ -8,6 +8,7 @@ import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.CompoundButton;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.Switch;
 import android.widget.TextView;
@@ -186,7 +187,7 @@ final class PadSettingsDialog {
 
         final AlertDialog dialog = new AlertDialog.Builder(activity,
                 android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setView(root)
+                .setView(scrollWrap(activity, root))
                 .setCancelable(true)
                 .create();
 
@@ -257,51 +258,6 @@ final class PadSettingsDialog {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         hidden2.setPadding(0, (int) (8 * density), 0, 0);
 
-        final Button resetGame = new Button(activity);
-        resetGame.setText(R.string.reset);
-        resetGame.setOnClickListener(v -> {
-            // (Caza ronda 7, A4-R7-03.) Same guard as show() (A4-R6-07):
-            // no show() on a finishing/destroyed activity
-            // (WindowManager$BadTokenException).
-            if (activity.isFinishing() || activity.isDestroyed()) return;
-            new AlertDialog.Builder(activity)
-                .setMessage(R.string.reset_confirm)
-                .setPositiveButton(android.R.string.ok, (d, w) -> {
-                    // (Ronda 7, auditor F — R7-F7.) delete() devuelve
-                    // boolean, no tira: si el borrado fallaba (almacenamiento
-                    // retirado a mitad, fichero retenido), el reset se daba
-                    // por hecho igual — activity.finish() y el proximo toque
-                    // volvia a entrar al juego como si nada. Misma familia
-                    // que R6-F6 (renameTo ignorado), en el otro sentido: aqui
-                    // el silencio miente sobre un borrado, no sobre un
-                    // renombre. Solo se sale cuando todo se borro de verdad.
-                    boolean ok = false;
-                    try {
-                        ok = deleteRecursively(GameFiles.gameDir(activity));
-                        // Full builds have no extracted game files: the game
-                        // data lives in <external>/data (saves, installed
-                        // DLC, shader cache). Without this the reset was a
-                        // no-op there and the game came back on next launch.
-                        ok = deleteRecursively(GameFiles.dataDir(activity)) && ok;
-                        File cfg = GameFiles.configFile(activity);
-                        if (cfg.exists() && !cfg.delete()) ok = false;
-                    } catch (Exception e) {
-                        Toast.makeText(activity, e.toString(), Toast.LENGTH_LONG).show();
-                    }
-                    if (!ok) {
-                        Toast.makeText(activity, R.string.err_generic, Toast.LENGTH_LONG).show();
-                        return;
-                    }
-                    // Game files gone: back to the icon; next tap opens the
-                    // first-run import screen again.
-                    activity.finish();
-                })
-                .setNegativeButton(android.R.string.cancel, null)
-                .show();
-        });
-        hidden2.addView(resetGame, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
         if (GpuDriver.supportsCustomDriver()) {
             final Button driverBtn = new Button(activity);
             driverBtn.setText(R.string.gpu_driver);
@@ -327,6 +283,12 @@ final class PadSettingsDialog {
             }
         });
         dialog.show();
+    }
+
+    private static ScrollView scrollWrap(Activity activity, View root) {
+        ScrollView sv = new ScrollView(activity);
+        sv.addView(root);
+        return sv;
     }
 
     private static boolean deleteRecursively(File f) {

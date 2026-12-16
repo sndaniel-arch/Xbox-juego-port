@@ -112,9 +112,9 @@ public final class GraphicsDialog {
 
         label(activity, box, R.string.gfx_fps_cap);
         Spinner fps = new Spinner(activity);
-        int[] caps = {0, 30, 60};
+        int[] caps = {0, 30};
         fps.setAdapter(new ArrayAdapter<>(activity, android.R.layout.simple_spinner_dropdown_item,
-                new String[]{activity.getString(R.string.fps_off), activity.getString(R.string.fps_30), activity.getString(R.string.fps_60)}));
+                new String[]{activity.getString(R.string.fps_off), activity.getString(R.string.fps_30)}));
         final boolean[] fpsKnown = {false};
         for (int i = 0; i < caps.length; i++) if (caps[i] == gs.fpsCap()) { fps.setSelection(i); fpsKnown[0] = true; }
         box.addView(fps);
@@ -158,20 +158,6 @@ public final class GraphicsDialog {
             }
         });
 
-        label(activity, box, R.string.gfx_effect);
-        Spinner effect = new Spinner(activity);
-        // (Hunt v1.4.6 ronda 3, A4-R3-05.) CAS/FSR removed: the Android
-        // build has no FidelityFX (REXGLUE_ENABLE_FIDELITYFX OFF, no
-        // Gradle flag), so the present_effect cvar only accepts
-        // "bilinear" and a stored "cas"/"fsr" was rejected in silence.
-        // Bilinear is the only honest option until FidelityFX is enabled;
-        // a stored cas/fsr is migrated to bilinear by the OK handler.
-        String[] effects = {"bilinear"};
-        effect.setAdapter(new ArrayAdapter<>(activity, android.R.layout.simple_spinner_dropdown_item,
-                activity.getResources().getStringArray(R.array.gfx_effect_options)));
-        for (int i = 0; i < effects.length; i++) if (effects[i].equals(gs.presentEffect())) effect.setSelection(i);
-        box.addView(effect);
-
         label(activity, box, R.string.gfx_video_mode);
         Spinner mode = new Spinner(activity);
         int[][] modes = {{1280, 720}, {1920, 1080}, {1024, 576}, {960, 540}};
@@ -213,9 +199,18 @@ public final class GraphicsDialog {
         experimentalDriver.setChecked(gs.experimentalGpuDriver());
         box.addView(experimentalDriver);
 
+        label(activity, box, R.string.gfx_language);
+        Spinner language = new Spinner(activity);
+        String[] languages = {"es", "en", "fr", "de", "it", "pt", "ja", "ru", "pl", "ko"};
+        language.setAdapter(new ArrayAdapter<>(activity, android.R.layout.simple_spinner_dropdown_item,
+                new String[]{activity.getString(R.string.lang_es), activity.getString(R.string.lang_en), "Français", "Deutsch", "Italiano", "Português", "日本語", "Русский", "Polski", "한국어"}));
+        final boolean[] languageKnown = {false};
+        for (int i = 0; i < languages.length; i++) if (languages[i].equals(gs.language())) { language.setSelection(i); languageKnown[0] = true; }
+        box.addView(language);
+
         label(activity, box, R.string.gfx_extra);
         EditText extra = new EditText(activity);
-        extra.setHint("key=value");
+        extra.setHint("clave=valor");
         extra.setText(gs.extra());
         extra.setMinLines(2);
         box.addView(extra);
@@ -236,7 +231,7 @@ public final class GraphicsDialog {
                     if (presetKnown[0] || preset.getSelectedItemPosition() != 0) gs.setPreset(presets[preset.getSelectedItemPosition()]);
                     if (fpsKnown[0] || fps.getSelectedItemPosition() != 0) gs.setFpsCap(caps[fps.getSelectedItemPosition()]);
                     gs.setResolutionScale(scale.getSelectedItemPosition() + 1);
-                    gs.setPresentEffect(effects[effect.getSelectedItemPosition()]);
+                    gs.setPresentEffect("bilinear");
                     if (modeKnown[0] || mode.getSelectedItemPosition() != 0) {
                         int[] m = modes[mode.getSelectedItemPosition()];
                         gs.setVideoMode(m[0], m[1]);
@@ -246,6 +241,7 @@ public final class GraphicsDialog {
                     gs.setLetterbox(letterbox.isChecked());
                     gs.setTolerant(tolerant.isChecked());
                     gs.setExperimentalGpuDriver(experimentalDriver.isChecked());
+                    if (languageKnown[0] || language.getSelectedItemPosition() != 0) gs.setLanguage(languages[language.getSelectedItemPosition()]);
                     gs.setExtra(extra.getText().toString());
                     try {
                         gs.write(activity);
@@ -255,7 +251,11 @@ public final class GraphicsDialog {
                         // dialog said nothing at all. Offer the restart
                         // now instead of leaving the player believing the
                         // change applied.
-                        showRestartDialog(activity);
+                        if (activity instanceof MainActivity) {
+                            showRestartDialog(activity);
+                        } else {
+                            Toast.makeText(activity, R.string.gfx_saved, Toast.LENGTH_LONG).show();
+                        }
                     } catch (Exception e) { Toast.makeText(activity, e.toString(), Toast.LENGTH_LONG).show(); }
                 })
                 .setNegativeButton(android.R.string.cancel, null)
@@ -291,6 +291,7 @@ public final class GraphicsDialog {
      */
     private static void restartGame(Activity activity) {
         Intent i = new Intent(activity, MainActivity.class);
+        i.putExtra("play", true);
         i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
         activity.startActivity(i);
         activity.finish();

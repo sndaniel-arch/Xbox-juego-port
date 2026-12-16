@@ -43,6 +43,7 @@
 
         <activity
             android:name=".MainActivity"
+            android:enableOnBackInvokedCallback="false"
             android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenLayout|uiMode|screenSize|smallestScreenSize|density|locale|fontScale|layoutDirection"
             android:exported="true"
             android:launchMode="singleTask"

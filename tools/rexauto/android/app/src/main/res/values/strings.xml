@@ -2,7 +2,7 @@
 <resources>
     <!-- app_name is overridden per build from Gradle (resValue) -->
     <string name="edition">Edición Android · Title ID %1$s</string>
-    <string name="first_run_help">Añade tu copia de %1$s: toca «Elegir juego» y elige la imagen del disco (.iso), el paquete XBLA o su default.xex, o elige una carpeta ya extraída. Cualquier otro juego será rechazado.</string>
+    <string name="first_run_help">Añade tu copia de %1$s: toca «Elegir juego» y elige la imagen del disco (.iso), el paquete XBLA o su default.xex, o elige una carpeta ya extraída.</string>
     <string name="status_reading">Leyendo %1$s…</string>
     <string name="status_copying">Copiando carpeta…</string>
     <string name="status_copied">Copiados %1$d archivo(s)… %2$s</string>
@@ -27,7 +27,7 @@
     <string name="err_not_iso">%1$s no es ni una ISO de Xbox 360 ni un default.xex.</string>
     <string name="err_wrong_game">Eso es <b>%1$s</b>. Esta app está hecha para <b>%2$s</b> (Title ID %3$s): elige la imagen del disco de ese juego.</string>
     <string name="err_xex_unreadable">No se pudo leer el encabezado de default.xex (archivo dañado o incompleto).</string>
-    <string name="err_generic">La importación falló.</string>
+    <string name="err_generic">Algo falló. Inténtalo de nuevo.</string>
     <string name="err_full_missing_asset">Faltan los archivos del juego dentro de la app. Reinstala la app para volver a jugar.</string>
     <string name="err_no_xex_in_stfs">%1$s es un paquete de Xbox 360 pero no contiene default.xex (¿una partida guardada, un DLC o una actualización?).</string>
     <string name="err_god_needs_folder">%1$s es una imagen Games on Demand de varias partes. Usa <b>Elegir carpeta</b> y elige la carpeta que contiene este archivo y su carpeta «%1$s.data».</string>
@@ -40,10 +40,10 @@
     <string name="gfx_scale">Resolución interna</string>
     <string name="gfx_effect">Filtro de salida</string>
     <string name="gfx_video_mode">Modo de vídeo del juego</string>
-    <string name="gfx_vsync">V-Sync (más suave, limita los FPS)</string>
-    <string name="gfx_letterbox">Mantener proporción (bandas negras)</string>
+    <string name="gfx_vsync">Sincronizar con la pantalla (apagado: el juego puede ir acelerado)</string>
+    <string name="gfx_letterbox">Mantener proporción (apagado: estira para llenar)</string>
     <string name="gfx_tolerant">Modo tolerante (omitir funciones que faltan en vez de fallar)</string>
-    <string name="gfx_extra">Avanzado: opciones extra del runtime (clave=valor por línea)</string>
+    <string name="gfx_extra">Avanzado: opciones extra (clave=valor por línea)</string>
 
     <!-- Virtual gamepad -->
     <string name="pad_settings_title">Controles en pantalla</string>
@@ -79,16 +79,16 @@
     <string name="err_driver_disable">No se pudo quitar el controlador GPU seleccionado (%1$s). El juego puede arrancar con ese controlador.</string>
     <string name="preset_performance">Rendimiento (por defecto en teléfonos)</string>
     <string name="preset_balanced">Equilibrado</string>
-    <string name="preset_accuracy">Precisión (valores de escritorio)</string>
+    <string name="preset_accuracy">Precisión (sin atajos de rendimiento)</string>
     <string name="gfx_fps_cap">Límite de fotogramas</string>
-    <string name="fps_off">60 FPS (vblank del juego)</string>
+    <string name="fps_off">Sin límite (ritmo del juego)</string>
     <string name="fps_30">30 FPS (más fresco y estable)</string>
     <string name="fps_60">60 FPS</string>
 
     <string-array name="gfx_scale_options">
-        <item>1x (720p, la más rápida)</item>
-        <item>2x (1440p)</item>
-        <item>3x (2160p)</item>
+        <item>1x (la más rápida)</item>
+        <item>2x</item>
+        <item>3x</item>
     </string-array>
     <string-array name="gfx_effect_options">
         <!-- (Hunt v1.4.6 ronda 3, A4-R3-05.) CAS/FSR removed: no FidelityFX in the Android build. -->
@@ -96,8 +96,43 @@
     </string-array>
     <string-array name="gfx_mode_options">
         <item>1280x720 (por defecto)</item>
-        <item>1920x1080 (pesado)</item>
-        <item>1024x576 (más ligero)</item>
-        <item>960x540 (el más ligero)</item>
+        <item>1920x1080</item>
+        <item>1024x576</item>
+        <item>960x540</item>
     </string-array>
+    <string name="launcher_edition">Edición Xbox 360 · Title ID %1$s</string>
+    <string name="play">JUGAR</string>
+    <string name="game_ready">Tu copia: lista</string>
+    <string name="game_missing">Tu copia: sin añadir todavía</string>
+    <string name="reimport_game">Reimportar juego (ISO / XBLA / default.xex)</string>
+    <string name="reimport_folder">Reimportar desde carpeta</string>
+    <string name="dlc_title">Contenido adicional (DLC): %1$d de 7</string>
+    <string name="dlc_installed">%1$s — instalado</string>
+    <string name="dlc_missing">%1$s — falta</string>
+    <string name="dlc_add_files">Añadir DLC (archivos)</string>
+    <string name="dlc_add_folder">Añadir DLC desde carpeta</string>
+    <string name="dlc_remove">Quitar un DLC</string>
+    <string name="dlc_none_installed">No hay ningún DLC instalado.</string>
+    <string name="dlc_removed">%1$s quitado (%2$d de 7).</string>
+    <string name="dlc_ok">%1$s instalado (%2$d de 7).</string>
+    <string name="dlc_already">%1$s ya estaba instalado (%2$d de 7).</string>
+    <string name="dlc_not_dlc">%1$s no es un DLC de Child of Light.</string>
+    <string name="dlc_md5_bad">%1$s no coincide con el DLC %2$s (copia dañada o incompleta).</string>
+    <string name="dlc_summary">DLC: %1$d de 7 instalados.</string>
+    <string name="options_title">Opciones</string>
+    <string name="pad_options">Controles en pantalla</string>
+    <string name="delete_save">Borrar partida y caché</string>
+    <string name="delete_save_confirm">¿Borrar tu partida y la caché? Tu juego y tus DLC añadidos se conservan.</string>
+    <string name="delete_save_done">Partida y caché borradas. Tu juego y tus DLC se conservan.</string>
+    <string name="remove_game_dlc">Quitar juego y DLC</string>
+    <string name="remove_game_dlc_confirm">¿Quitar el juego importado y los DLC añadidos? Tu partida también se borrará.</string>
+    <string name="remove_game_dlc_done">Juego y DLC quitados.</string>
+    <string name="err_zip_unsupported">%1$s es un .zip y todavía no se puede usar así: elige el paquete XBLA, la ISO o la carpeta ya extraída.</string>
+    <string name="err_diag">Elegiste «%1$s» (%2$s, magia %3$s). %4$s</string>
+    <string name="err_copy_short">La copia de %1$s quedó incompleta: se esperaban %2$d bytes y llegaron %3$d.</string>
+    <string name="cooperative">Cooperativo: sí (segundo jugador con Igniculus)</string>
+    <string name="gfx_language">Idioma del juego</string>
+    <string name="lang_es">Español</string>
+    <string name="lang_en">English</string>
+    <string name="gfx_saved">Ajustes guardados. Se aplican al abrir el juego.</string>
 </resources>

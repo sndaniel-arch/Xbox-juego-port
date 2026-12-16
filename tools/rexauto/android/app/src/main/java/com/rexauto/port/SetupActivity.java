@@ -2,6 +2,7 @@ package com.rexauto.port;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ClipData;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
@@ -10,6 +11,7 @@ import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -18,6 +20,8 @@ import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.util.Log;
 import android.view.View;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.LinearLayout;
@@ -27,8 +31,10 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.FileWriter;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.io.PrintWriter;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
@@ -58,10 +64,15 @@ import java.util.function.Consumer;
 public class SetupActivity extends Activity {
     private static final int REQ_PICK_FILE = 1;
     private static final int REQ_PICK_TREE = 2;
+    private static final int REQ_DLC_FILES = 4;
+    private static final int REQ_DLC_TREE = 5;
 
     private TextView status;
+    private TextView gameStatus;
+    private TextView dlcStatus;
     private ProgressBar progress;
     private Button pickBtn, pickDirBtn;
+    private final List<Button> allButtons = new ArrayList<>();
     private final Handler ui = new Handler(Looper.getMainLooper());
     private volatile boolean busy;
     // (Hunt v1.4.6 ronda 4, A4-R4-02.) Cross-instance import guard: busy
@@ -138,7 +149,7 @@ public class SetupActivity extends Activity {
 
     /** Router: straight to the game when installed, else the import screen. */
     private void continueStart() {
-        if (GameFiles.hasValidGameRoot(this)) {
+        if (BuildConfig.FULL && GameFiles.hasValidGameRoot(this)) {
             launchGame();
             finish();
             return;
@@ -158,8 +169,9 @@ public class SetupActivity extends Activity {
             showBundledAssetMissingError();
             return;
         }
-        // Normal/dev build: fall back to the manual picker.
-        buildFirstRunScreen();
+        // Launcher build: home screen with game/DLC state and options,
+        // whether the game is already imported or not. JUGAR launches.
+        buildLauncherScreen();
     }
 
     /**
@@ -227,15 +239,37 @@ public class SetupActivity extends Activity {
         return true;
     }
 
-    /** The only screen this activity ever shows: pick the game, once. */
-    private void buildFirstRunScreen() {
+    /** Launcher home / first-run screen (non-FULL builds). */
+    private void buildLauncherScreen() {
+        applyImmersive();
+        allButtons.clear();
         float dp = getResources().getDisplayMetrics().density;
         int pad = (int) (20 * dp);
+        boolean gameReady = GameFiles.hasValidGameRoot(this);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(pad, (int) (12 * dp), pad, pad);
         root.setBackgroundColor(COL_BG);
+        // Real window insets (status/nav/cutout) as extra padding: in
+        // landscape the cutout or nav bar sits on a side and used to cut
+        // the content and overlap the title (phone screenshots).
+        final int basePad = pad, baseTop = (int) (12 * dp);
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            int l, t, r, b;
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets i = insets.getInsets(
+                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                l = i.left; t = i.top; r = i.right; b = i.bottom;
+            } else {
+                l = insets.getSystemWindowInsetLeft();
+                t = insets.getSystemWindowInsetTop();
+                r = insets.getSystemWindowInsetRight();
+                b = insets.getSystemWindowInsetBottom();
+            }
+            v.setPadding(basePad + l, baseTop + t, basePad + r, basePad + b);
+            return insets;
+        });
 
         TextView title = new TextView(this);
         title.setText(BuildConfig.GAME_TITLE);
@@ -245,22 +279,66 @@ public class SetupActivity extends Activity {
         root.addView(title);
 
         TextView edition = new TextView(this);
-        edition.setText(getString(R.string.edition, BuildConfig.TITLE_ID));
+        edition.setText(getString(R.string.launcher_edition, BuildConfig.TITLE_ID));
         edition.setTextSize(13);
         edition.setTypeface(Typeface.DEFAULT_BOLD);
         edition.setTextColor(COL_SILVER);
-        edition.setPadding(0, (int) (4 * dp), 0, (int) (12 * dp));
+        edition.setPadding(0, (int) (4 * dp), 0, (int) (8 * dp));
         root.addView(edition);
 
-        TextView help = new TextView(this);
-        help.setText(getString(R.string.first_run_help, BuildConfig.GAME_TITLE));
-        help.setTextSize(14);
-        help.setTextColor(COL_MUTED);
-        help.setPadding(0, 0, 0, (int) (16 * dp));
-        root.addView(help);
+        gameStatus = new TextView(this);
+        gameStatus.setText(gameReady ? R.string.game_ready : R.string.game_missing);
+        gameStatus.setTextSize(15);
+        gameStatus.setTextColor(gameReady ? COL_TURQUOISE : COL_LAVENDER);
+        root.addView(gameStatus);
 
-        pickBtn = button(root, R.string.pick_iso, v -> pickFile());
-        pickDirBtn = button(root, R.string.pick_folder, v -> pickFolder());
+        TextView coop = new TextView(this);
+        coop.setText(R.string.cooperative);
+        coop.setTextSize(13);
+        coop.setTextColor(COL_MUTED);
+        coop.setPadding(0, (int) (2 * dp), 0, (int) (8 * dp));
+        root.addView(coop);
+
+        if (gameReady) {
+            Button play = button(root, R.string.play, v -> { launchGame(); finish(); });
+            play.setTextSize(20);
+            play.setTypeface(Typeface.DEFAULT_BOLD);
+        } else {
+            TextView help = new TextView(this);
+            help.setText(getString(R.string.first_run_help, BuildConfig.GAME_TITLE));
+            help.setTextSize(14);
+            help.setTextColor(COL_MUTED);
+            help.setPadding(0, 0, 0, (int) (8 * dp));
+            root.addView(help);
+        }
+        pickBtn = button(root, gameReady ? R.string.reimport_game : R.string.pick_iso, v -> pickFile());
+        pickDirBtn = button(root, gameReady ? R.string.reimport_folder : R.string.pick_folder, v -> pickFolder());
+
+        // --- DLC section: state n/7 with every name, add/remove here. ---
+        dlcStatus = new TextView(this);
+        dlcStatus.setTextSize(15);
+        dlcStatus.setTextColor(COL_SILVER);
+        dlcStatus.setPadding(0, (int) (14 * dp), 0, (int) (4 * dp));
+        root.addView(dlcStatus);
+        button(root, R.string.dlc_add_files, v -> pickDlcFiles());
+        button(root, R.string.dlc_add_folder, v -> pickDlcFolder());
+        button(root, R.string.dlc_remove, v -> showRemoveDlcDialog());
+
+        // --- Options: the same dialogs that already work in game. ---
+        TextView options = new TextView(this);
+        options.setText(R.string.options_title);
+        options.setTextSize(15);
+        options.setTypeface(Typeface.DEFAULT_BOLD);
+        options.setTextColor(COL_SILVER);
+        options.setPadding(0, (int) (14 * dp), 0, (int) (4 * dp));
+        root.addView(options);
+        button(root, R.string.graphics, v -> GraphicsDialog.show(this));
+        button(root, R.string.pad_options, v ->
+                com.rexauto.port.gamepad.VirtualPadView.showSettings(this));
+        button(root, R.string.logs, v -> LogsDialog.show(this));
+        button(root, R.string.log_share_zip, v -> LogsDialog.shareLogZip(this));
+        button(root, R.string.delete_save, v -> confirmDeleteSave());
+        button(root, R.string.remove_game_dlc, v -> confirmRemoveGameAndDlc());
 
         status = new TextView(this);
         status.setTextSize(15);
@@ -282,6 +360,53 @@ public class SetupActivity extends Activity {
         sv.setBackgroundColor(COL_BG);
         sv.addView(root);
         setContentView(sv);
+        root.requestApplyInsets();
+        refreshDlcStatus();
+    }
+
+    /** Hide system bars (immersive sticky); insets still pad the content. */
+    private void applyImmersive() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController c = getWindow().getInsetsController();
+            if (c != null) {
+                c.hide(WindowInsets.Type.systemBars());
+                c.setSystemBarsBehavior(
+                        WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            }
+        } else {
+            getWindow().getDecorView().setSystemUiVisibility(
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                    | View.SYSTEM_UI_FLAG_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                    | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+        }
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) applyImmersive();
+    }
+
+    /** DLC n/7 with names, verified by MD5 off the UI thread. */
+    private void refreshDlcStatus() {
+        final Context appCtx = getApplicationContext();
+        new Thread(() -> {
+            StringBuilder sb = new StringBuilder();
+            int n = 0;
+            for (DlcAssets.Info info : DlcAssets.infos()) {
+                boolean ok = DlcAssets.isInstalled(appCtx, info);
+                if (ok) n++;
+                sb.append("\n").append(getString(ok ? R.string.dlc_installed : R.string.dlc_missing, info.name));
+            }
+            final String text = getString(R.string.dlc_title, n) + sb;
+            ui.post(() -> {
+                if (isFinishing() || isDestroyed() || dlcStatus == null) return;
+                dlcStatus.setText(text);
+            });
+        }, "dlc-status").start();
     }
 
     /** Boton secundario: superficie oscura, borde azul lavanda, texto plata. */
@@ -293,6 +418,7 @@ public class SetupActivity extends Activity {
         b.setAllCaps(false);
         b.setBackgroundResource(R.drawable.btn_secondary);
         b.setOnClickListener(l);
+        allButtons.add(b);
         float dp = getResources().getDisplayMetrics().density;
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -327,7 +453,49 @@ public class SetupActivity extends Activity {
     @Override
     protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
-        if (res != RESULT_OK || data == null || data.getData() == null) return;
+        if (req == GraphicsDialog.REQ_PICK_DRIVER && res == RESULT_OK && data != null) {
+            GraphicsDialog.onDriverPicked(this, data);
+            return;
+        }
+        if (res != RESULT_OK || data == null) return;
+        if (req == REQ_DLC_FILES) {
+            if (busy || sImportRunning) return;
+            List<String[]> docs = new ArrayList<>();
+            ClipData clip = data.getClipData();
+            if (clip != null) {
+                for (int i = 0; i < clip.getItemCount(); i++) {
+                    Uri u = clip.getItemAt(i).getUri();
+                    if (u != null) docs.add(new String[]{displayName(u), u.toString()});
+                }
+            } else if (data.getData() != null) {
+                docs.add(new String[]{displayName(data.getData()), data.getData().toString()});
+            }
+            if (!docs.isEmpty()) importDlcs(docs, null, false);
+            return;
+        }
+        if (data.getData() == null) return;
+        if (req == REQ_DLC_TREE) {
+            if (busy || sImportRunning) return;
+            Uri tree = data.getData();
+            List<String[]> docs = new ArrayList<>();
+            // Collect on a worker: a big folder tree query can be slow.
+            sImportRunning = true;
+            setBusy(true);
+            final WeakReference<SetupActivity> selfRef = new WeakReference<>(this);
+            final Context appCtx = getApplicationContext();
+            new Thread(() -> {
+                collectTreeFiles(appCtx.getContentResolver(), tree,
+                        DocumentsContract.getTreeDocumentId(tree), 0, docs);
+                sImportRunning = false;
+                SetupActivity a = selfRef.get();
+                if (a != null) a.ui.post(() -> {
+                    if (a.isFinishing() || a.isDestroyed()) return;
+                    a.setBusy(false);
+                    a.importDlcs(docs, tree, true);
+                });
+            }, "dlc-scan").start();
+            return;
+        }
         // (Hunt v1.4.6 ronda 4, A4-R4-02.) The picker result can arrive
         // after Back + relaunch started another import: the buttons are
         // gone in the new instance, but this callback is not — check the
@@ -340,8 +508,7 @@ public class SetupActivity extends Activity {
 
     private void setBusy(boolean b) {
         busy = b;
-        pickBtn.setEnabled(!b);
-        pickDirBtn.setEnabled(!b);
+        for (Button btn : allButtons) btn.setEnabled(!b);
         progress.setVisibility(b ? View.VISIBLE : View.GONE);
         progress.setIndeterminate(true);
     }
@@ -363,6 +530,254 @@ public class SetupActivity extends Activity {
             if (total > 0) progress.setProgress((int) (done * 1000 / total));
             status.setText(String.format(Locale.US, "%s  %d / %d MB", s, done >> 20, total >> 20));
         });
+    }
+
+    // --- DLC pickers --------------------------------------------------------
+    private void pickDlcFiles() {
+        if (busy || sImportRunning) return;
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        startActivityForResult(i, REQ_DLC_FILES);
+    }
+
+    private void pickDlcFolder() {
+        if (busy || sImportRunning) return;
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        startActivityForResult(i, REQ_DLC_TREE);
+    }
+
+    private void showRemoveDlcDialog() {
+        if (busy || sImportRunning) return;
+        final Context appCtx = getApplicationContext();
+        new Thread(() -> {
+            List<DlcAssets.Info> installed = new ArrayList<>();
+            for (DlcAssets.Info info : DlcAssets.infos())
+                if (DlcAssets.isInstalled(appCtx, info)) installed.add(info);
+            ui.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (installed.isEmpty()) {
+                    status.setText(R.string.dlc_none_installed);
+                    return;
+                }
+                String[] names = new String[installed.size()];
+                for (int i = 0; i < installed.size(); i++) names[i] = installed.get(i).name;
+                new AlertDialog.Builder(this)
+                        .setTitle(R.string.dlc_remove)
+                        .setItems(names, (d, w) -> {
+                            DlcAssets.Info info = installed.get(w);
+                            boolean ok = DlcAssets.remove(appCtx, info);
+                            refreshDlcStatus();
+                            new Thread(() -> {
+                                int n = DlcAssets.installedCount(appCtx);
+                                ui.post(() -> {
+                                    if (isFinishing() || isDestroyed() || status == null) return;
+                                    status.setText(ok ? getString(R.string.dlc_removed, info.name, n)
+                                            : getString(R.string.err_generic));
+                                });
+                            }, "dlc-count").start();
+                        })
+                        .setNegativeButton(android.R.string.cancel, null)
+                        .show();
+            });
+        }, "dlc-list").start();
+    }
+
+    /**
+     * Install every verified DLC found in {@code docs} (name -> document).
+     * Each package is checked before copying: STFS magic, Title ID,
+     * Content ID in the known table, then MD5 of the copied tmp file
+     * before the rename into data/dlc/<content_id>. Returns human
+     * messages, one per outcome that matters; unknown files in a folder
+     * scan are skipped silently only when {@code quietUnknown} is set
+     * (folder scans contain the game, nxeart and other files).
+     */
+    private static List<String> installDlcs(Context appCtx, ContentResolver cr,
+            List<String[]> docs, Uri tree, boolean quietUnknown,
+            Consumer<String> poster) {
+        List<String> messages = new ArrayList<>();
+        for (String[] doc : docs) {
+            String name = doc[0];
+            Uri uri = tree != null
+                    ? DocumentsContract.buildDocumentUriUsingTree(tree, doc[1])
+                    : Uri.parse(doc[1]);
+            try {
+                java.nio.ByteBuffer hdr;
+                try (android.os.ParcelFileDescriptor pfd = cr.openFileDescriptor(uri, "r")) {
+                    if (pfd == null) continue;
+                    try (java.nio.channels.FileChannel ch =
+                            new java.io.FileInputStream(pfd.getFileDescriptor()).getChannel()) {
+                        hdr = StfsExtractor.readHeader(ch);
+                    }
+                }
+                if (hdr == null || StfsExtractor.contentType(hdr) != StfsExtractor.CONTENT_DLC
+                        || !StfsExtractor.titleId(hdr).equalsIgnoreCase(BuildConfig.TITLE_ID)) {
+                    if (!quietUnknown) messages.add(appCtx.getString(R.string.dlc_not_dlc, name));
+                    continue;
+                }
+                DlcAssets.Info info = DlcAssets.infoForContentId(StfsExtractor.contentId(hdr));
+                if (info == null) {
+                    if (!quietUnknown) messages.add(appCtx.getString(R.string.dlc_not_dlc, name));
+                    continue;
+                }
+                if (DlcAssets.isInstalled(appCtx, info)) {
+                    messages.add(appCtx.getString(R.string.dlc_already, info.name,
+                            DlcAssets.installedCount(appCtx)));
+                    continue;
+                }
+                long pickedSize = tree != null ? 0 : pickedFileSize(cr, uri);
+                if (pickedSize > 64L * 1024 * 1024) {
+                    messages.add(appCtx.getString(R.string.dlc_md5_bad, name, info.name));
+                    continue;
+                }
+                poster.accept(appCtx.getString(R.string.status_reading, info.name));
+                File dir = DlcAssets.dlcDir(appCtx);
+                if (!dir.isDirectory() && !dir.mkdirs()) throw new java.io.IOException("mkdir " + dir);
+                File tmp = new File(dir, info.contentId + ".tmp");
+                File dest = new File(dir, info.contentId);
+                try (InputStream in = cr.openInputStream(uri);
+                     OutputStream out = new FileOutputStream(tmp)) {
+                    if (in == null) throw new java.io.IOException("cannot open " + name);
+                    byte[] buf = new byte[65536];
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                }
+                if (!info.md5.equals(DlcAssets.md5Hex(tmp))) {
+                    tmp.delete();
+                    messages.add(appCtx.getString(R.string.dlc_md5_bad, name, info.name));
+                    continue;
+                }
+                if (!tmp.renameTo(dest)) {
+                    tmp.delete();
+                    messages.add(appCtx.getString(R.string.err_generic));
+                    continue;
+                }
+                messages.add(appCtx.getString(R.string.dlc_ok, info.name,
+                        DlcAssets.installedCount(appCtx)));
+            } catch (Exception e) {
+                if (!quietUnknown) messages.add(appCtx.getString(R.string.dlc_not_dlc, name));
+                Log.w("SetupActivity", "DLC " + name + ": " + e);
+            }
+        }
+        return messages;
+    }
+
+    /** Every file document under a picked tree, depth-bounded. */
+    private static void collectTreeFiles(ContentResolver cr, Uri tree, String docId,
+            int depth, List<String[]> out) {
+        if (depth > 8) return;
+        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, docId);
+        List<String[]> rows = new ArrayList<>();
+        try (Cursor c = cr.query(children, new String[]{
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE}, null, null, null)) {
+            while (c != null && c.moveToNext()) rows.add(new String[]{c.getString(0), c.getString(1), c.getString(2)});
+        } catch (Exception e) {
+            return;
+        }
+        for (String[] r : rows) {
+            if (DocumentsContract.Document.MIME_TYPE_DIR.equals(r[2])) {
+                if (r[1] != null && r[1].endsWith(".data")) continue;
+                collectTreeFiles(cr, tree, r[0], depth + 1, out);
+            } else if (r[1] != null) {
+                out.add(new String[]{r[1], r[0]});
+            }
+        }
+    }
+
+    private void importDlcs(List<String[]> docs, Uri tree, boolean quietUnknown) {
+        if (busy || sImportRunning) return;
+        sImportRunning = true;
+        setBusy(true);
+        final WeakReference<SetupActivity> selfRef = new WeakReference<>(this);
+        final Context appCtx = getApplicationContext();
+        final ContentResolver cr = appCtx.getContentResolver();
+        new Thread(() -> {
+            try {
+                List<String> messages = installDlcs(appCtx, cr, docs, tree, quietUnknown,
+                        s -> { SetupActivity a = selfRef.get(); if (a != null) a.post(s); });
+                int n = DlcAssets.installedCount(appCtx);
+                StringBuilder sb = new StringBuilder(appCtx.getString(R.string.dlc_summary, n));
+                for (String m : messages) sb.append("\n").append(m);
+                SetupActivity a = selfRef.get();
+                if (a != null) a.ui.post(() -> {
+                    if (a.isFinishing() || a.isDestroyed() || a.status == null) return;
+                    a.setBusy(false);
+                    a.status.setTextColor(COL_LAVENDER);
+                    a.status.setText(sb.toString());
+                    a.refreshDlcStatus();
+                });
+            } finally {
+                sImportRunning = false;
+            }
+        }, "import-dlc").start();
+    }
+
+    // --- delete save / remove game ------------------------------------------
+    private void confirmDeleteSave() {
+        if (busy || sImportRunning) return;
+        new AlertDialog.Builder(this)
+                .setMessage(R.string.delete_save_confirm)
+                .setPositiveButton(android.R.string.ok, (d, w) -> runDelete(false))
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
+    }
+
+    private void confirmRemoveGameAndDlc() {
+        if (busy || sImportRunning) return;
+        new AlertDialog.Builder(this)
+                .setMessage(R.string.remove_game_dlc_confirm)
+                .setPositiveButton(android.R.string.ok, (d, w) -> runDelete(true))
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
+    }
+
+    /** Deletes run off the UI thread: the game dir is gigabytes. */
+    private void runDelete(boolean removeGame) {
+        if (busy || sImportRunning) return;
+        sImportRunning = true;
+        setBusy(true);
+        final Context appCtx = getApplicationContext();
+        final WeakReference<SetupActivity> selfRef = new WeakReference<>(this);
+        new Thread(() -> {
+            boolean ok = true;
+            if (removeGame) {
+                ok = deleteTreeOk(GameFiles.gameDir(appCtx));
+                ok = deleteTreeOk(GameFiles.dataDir(appCtx)) && ok;
+                File cfg = GameFiles.configFile(appCtx);
+                if (cfg.exists() && !cfg.delete()) ok = false;
+            } else {
+                File[] kids = GameFiles.dataDir(appCtx).listFiles();
+                if (kids != null) for (File k : kids) {
+                    if (k.getName().equals("dlc")) continue;
+                    ok = deleteTreeOk(k) && ok;
+                }
+            }
+            final boolean done = ok;
+            sImportRunning = false;
+            SetupActivity a = selfRef.get();
+            if (a != null) a.ui.post(() -> {
+                if (a.isFinishing() || a.isDestroyed()) return;
+                a.setBusy(false);
+                if (removeGame) a.buildLauncherScreen();
+                if (a.status != null) a.status.setText(done
+                        ? a.getString(removeGame ? R.string.remove_game_dlc_done : R.string.delete_save_done)
+                        : a.getString(R.string.err_generic));
+            });
+        }, "delete").start();
+    }
+
+    private static boolean deleteTreeOk(File f) {
+        if (f == null || !f.exists()) return true;
+        boolean ok = true;
+        if (f.isDirectory()) {
+            File[] kids = f.listFiles();
+            if (kids != null) for (File k : kids) ok = deleteTreeOk(k) && ok;
+        }
+        return f.delete() && ok;
     }
 
     /** ISO or bare default.xex picked with the document picker. */
@@ -410,6 +825,10 @@ public class SetupActivity extends Activity {
                 if (a != null) a.post(s);
             };
             try {
+                String magic = probeMagic(appResolver, uri);
+                if (magic.startsWith("PK")) {
+                    throw new Exception(appCtx.getString(R.string.err_zip_unsupported, name));
+                }
                 // (Hunt v1.4.6 ronda 4, A4-R4-02.) Everything below used to
                 // write straight into dest: a failure after default.xex
                 // landed left a partial folder that hasValidGameRoot
@@ -487,13 +906,10 @@ public class SetupActivity extends Activity {
                     promotionFailed = true;
                     throw e;
                 }
-                finish(appCtx, selfRef, promotedXex(staging, dest, xex));
+                finish(appCtx, selfRef, promotedXex(staging, dest, xex), null);
             } catch (Exception e) {
-                // (Caza ronda 7, A4-R7-04.) The worker holds no strong
-                // reference to the activity: fail() is only reached while
-                // it still lives.
                 SetupActivity a = selfRef.get();
-                if (a != null) a.fail(e.getMessage());
+                if (a != null) a.fail(diagMessage(appCtx, appResolver, uri, name, e));
             } finally {
                 sImportRunning = false;
                 if (!promotionFailed) deleteTree(staging);
@@ -534,6 +950,29 @@ public class SetupActivity extends Activity {
             throw e;
         }
         if (hdr == null) { ch.close(); pfd.close(); return null; }
+        // Only the game package itself: DLC and nxeart are valid LIVE
+        // packages with the same Title ID but no default.xex, and a
+        // package of another title must never be extracted as the game.
+        if (!StfsExtractor.titleId(hdr).equalsIgnoreCase(BuildConfig.TITLE_ID)) {
+            String other = TitleDb.lookup(appCtx, StfsExtractor.titleId(hdr));
+            ch.close(); pfd.close();
+            throw new Exception(appCtx.getString(R.string.err_wrong_game,
+                    other != null ? other : ("Title ID " + StfsExtractor.titleId(hdr)),
+                    BuildConfig.GAME_TITLE, BuildConfig.TITLE_ID));
+        }
+        int ctype = StfsExtractor.contentType(hdr);
+        boolean typeOk = StfsExtractor.volumeType(hdr) == StfsExtractor.VOLUME_SVOD
+                ? (ctype == StfsExtractor.CONTENT_GOD || ctype == StfsExtractor.CONTENT_XBLA)
+                : ctype == StfsExtractor.CONTENT_XBLA;
+        if (!typeOk) {
+            ch.close(); pfd.close();
+            throw new Exception(appCtx.getString(R.string.err_no_xex_in_stfs, name));
+        }
+        if (StfsExtractor.volumeType(hdr) == StfsExtractor.VOLUME_STFS
+                && !StfsExtractor.hasDefaultXex(ch, hdr)) {
+            ch.close(); pfd.close();
+            throw new Exception(appCtx.getString(R.string.err_no_xex_in_stfs, name));
+        }
         dest.mkdirs();
         if (StfsExtractor.volumeType(hdr) == StfsExtractor.VOLUME_SVOD) {
             ch.close(); pfd.close();
@@ -602,7 +1041,14 @@ public class SetupActivity extends Activity {
                 deleteTree(staging);
                 staging.mkdirs();
                 File xex;
-                StfsExtractor.Found pkg = StfsExtractor.findInTree(appResolver, tree, DocumentsContract.getTreeDocumentId(tree), 0);
+                // An extracted folder (default.xex + .ipk) wins over any
+                // package inside it: nxeart/DLC packages in the same
+                // folder must never hijack the import.
+                boolean extracted = treeHasExtractedGame(appResolver, tree,
+                        DocumentsContract.getTreeDocumentId(tree), 0);
+                StfsExtractor.Found pkg = extracted ? null
+                        : StfsExtractor.findInTree(appResolver, tree,
+                                DocumentsContract.getTreeDocumentId(tree), 0, BuildConfig.TITLE_ID);
                 if (pkg != null && pkg.volumeType() == StfsExtractor.VOLUME_SVOD) {
                     // Games on Demand dump: <id>/<header> + <header>.data/Data0000..
                     poster.accept(appCtx.getString(R.string.status_reading, pkg.name + " (Games on Demand)"));
@@ -648,15 +1094,18 @@ public class SetupActivity extends Activity {
                 try {
                     promoteStagedImport(staging, dest);
                 } catch (java.io.IOException e) {
-                    // (Caza ronda 6, A4-R6-08.) Igual que en importFile:
-                    // conservar staging para un reintento.
                     promotionFailed = true;
                     throw e;
                 }
-                finish(appCtx, selfRef, promotedXex(staging, dest, xex));
+                // Same folder, same scan: import every verified DLC
+                // found anywhere inside it, so game + 7 DLC in one
+                // folder need a single pick.
+                List<String[]> docs = new ArrayList<>();
+                collectTreeFiles(appResolver, tree,
+                        DocumentsContract.getTreeDocumentId(tree), 0, docs);
+                List<String> dlcMessages = installDlcs(appCtx, appResolver, docs, tree, true, poster);
+                finish(appCtx, selfRef, promotedXex(staging, dest, xex), dlcMessages);
             } catch (Exception e) {
-                // (Caza ronda 7, A4-R7-04.) Igual que en importFile: fail()
-                // solo se alcanza mientras la activity sigue viva.
                 SetupActivity a = selfRef.get();
                 if (a != null) a.fail(e.getMessage());
             } finally {
@@ -677,13 +1126,22 @@ public class SetupActivity extends Activity {
         try (Cursor c = cr.query(children, new String[]{
                 DocumentsContract.Document.COLUMN_DOCUMENT_ID,
                 DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                DocumentsContract.Document.COLUMN_MIME_TYPE}, null, null, null)) {
-            while (c != null && c.moveToNext()) rows.add(new String[]{c.getString(0), c.getString(1), c.getString(2)});
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                DocumentsContract.Document.COLUMN_SIZE}, null, null, null)) {
+            while (c != null && c.moveToNext()) rows.add(new String[]{c.getString(0), c.getString(1), c.getString(2), c.getString(3)});
         }
+        java.util.Set<String> seenNames = new java.util.HashSet<>();
         for (String[] r : rows) {
-            String name = r[1] == null ? "file" : r[1].replace("/", "_");
+            String name = r[1] == null ? "file" : r[1].replace("/", "_").replace("\\", "_");
+            if (name.equals(".") || name.equals("..") || name.isEmpty()) continue;
+            if (name.equalsIgnoreCase("nxeart")) continue;
+            if (!seenNames.add(name.toLowerCase(Locale.US))) {
+                throw new java.io.IOException("nombres duplicados en la carpeta: " + name);
+            }
             File out = new File(dest, name);
+            if (!out.getCanonicalPath().startsWith(dest.getCanonicalPath() + File.separator)) continue;
             if (DocumentsContract.Document.MIME_TYPE_DIR.equals(r[2])) {
+                if (name.endsWith(".data")) continue;
                 out.mkdirs();
                 copyTree(appCtx, cr, poster, tree, r[0], out, counter, depth + 1);
             } else {
@@ -694,6 +1152,15 @@ public class SetupActivity extends Activity {
                     if (in == null) throw new java.io.IOException("cannot open " + doc);
                     IsoExtractor.copyStream(in, out);
                 }
+                // A short SAF copy must fail loudly with numbers, not
+                // surface later as an unreadable default.xex header.
+                long expected = -1;
+                try { expected = r[3] == null ? -1 : Long.parseLong(r[3]); }
+                catch (NumberFormatException ignored) { }
+                if (expected >= 0 && out.length() != expected) {
+                    throw new java.io.IOException(appCtx.getString(
+                            R.string.err_copy_short, name, expected, out.length()));
+                }
                 counter[0]++;
                 poster.accept(appCtx.getString(R.string.status_copied, counter[0], name));
             }
@@ -701,12 +1168,79 @@ public class SetupActivity extends Activity {
     }
 
     private static File findXex(File dir, int depth) {
-        if (depth > 12) return null;
+        List<File> candidates = new ArrayList<>();
+        collectXex(dir, depth, candidates);
+        File first = null;
+        for (File f : candidates) {
+            if (first == null) first = f;
+            String tid = GameFiles.xexTitleId(f);
+            if (tid != null && tid.equalsIgnoreCase(BuildConfig.TITLE_ID)) return f;
+        }
+        return first;
+    }
+
+    private static void collectXex(File dir, int depth, List<File> out) {
+        if (depth > 12) return;
         File[] kids = dir.listFiles();
-        if (kids == null) return null;
-        for (File f : kids) if (f.isFile() && f.getName().equalsIgnoreCase("default.xex")) return f;
-        for (File f : kids) if (f.isDirectory()) { File x = findXex(f, depth + 1); if (x != null) return x; }
-        return null;
+        if (kids == null) return;
+        for (File f : kids) if (f.isFile() && f.getName().equalsIgnoreCase("default.xex")) out.add(f);
+        for (File f : kids) if (f.isDirectory()) collectXex(f, depth + 1, out);
+    }
+
+    /** True when the tree holds an extracted game: default.xex + an .ipk. */
+    private static boolean treeHasExtractedGame(ContentResolver cr, Uri tree, String docId, int depth) {
+        if (depth > 5) return false;
+        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, docId);
+        boolean hasXex = false, hasIpk = false;
+        List<String> subDirs = new ArrayList<>();
+        try (Cursor c = cr.query(children, new String[]{
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE}, null, null, null)) {
+            while (c != null && c.moveToNext()) {
+                String name = c.getString(1);
+                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(c.getString(2))) {
+                    if (name == null || !name.endsWith(".data")) subDirs.add(c.getString(0));
+                } else if (name != null) {
+                    if (name.equalsIgnoreCase("default.xex")) hasXex = true;
+                    if (name.toLowerCase(Locale.US).endsWith(".ipk")) hasIpk = true;
+                }
+            }
+        } catch (Exception e) {
+            return false;
+        }
+        if (hasXex && hasIpk) return true;
+        for (String sub : subDirs) if (treeHasExtractedGame(cr, tree, sub, depth + 1)) return true;
+        return false;
+    }
+
+    /** First 4 bytes of a picked document as printable magic, for errors. */
+    private static String probeMagic(ContentResolver cr, Uri uri) {
+        try (InputStream in = cr.openInputStream(uri)) {
+            if (in == null) return "?";
+            byte[] b = new byte[4];
+            int got = 0, n;
+            while (got < 4 && (n = in.read(b, got, 4 - got)) > 0) got += n;
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < got; i++) {
+                int c = b[i] & 0xFF;
+                sb.append(c >= 0x20 && c < 0x7F ? (char) c : '.');
+            }
+            return sb.length() == 0 ? "?" : sb.toString().trim();
+        } catch (Exception e) {
+            return "?";
+        }
+    }
+
+    /** Error with what was actually picked: name, size and magic. */
+    private static String diagMessage(Context appCtx, ContentResolver cr, Uri uri,
+            String name, Exception e) {
+        String detail = e.getMessage() == null ? appCtx.getString(R.string.err_generic) : e.getMessage();
+        long size = pickedFileSize(cr, uri);
+        String sizeText = size > 0 ? (size + " bytes") : "? bytes";
+        Log.w("SetupActivity", "import failed: " + name + " " + sizeText
+                + " magic=" + probeMagic(cr, uri) + " : " + detail);
+        return appCtx.getString(R.string.err_diag, name, sizeText, probeMagic(cr, uri), detail);
     }
 
     // --- free-space pre-check (Caza ronda 6, A4-R6-05) --------------------
@@ -813,11 +1347,11 @@ public class SetupActivity extends Activity {
         deleteTree(backup);
         boolean hadDest = dest.exists();
         if (hadDest && !dest.renameTo(backup)) {
-            throw new java.io.IOException("cannot replace old game dir - the previous install was left untouched and the new import was kept for a retry");
+            throw new java.io.IOException("No se pudo reemplazar el juego anterior; quedó intacto y la importación nueva se guardó para reintentarlo.");
         }
         if (!staging.renameTo(dest)) {
             if (hadDest && backup.exists()) backup.renameTo(dest);
-            throw new java.io.IOException("cannot install imported game - the previous install was restored and the new import was kept for a retry");
+            throw new java.io.IOException("No se pudo instalar el juego importado; se restauró el anterior y la importación nueva se guardó para reintentarlo.");
         }
         deleteTree(backup);
     }
@@ -842,7 +1376,8 @@ public class SetupActivity extends Activity {
         String want = BuildConfig.TITLE_ID;
         if (want != null && !want.isEmpty() && !want.equals("00000000")) {
             if (got == null) {
-                throw new Exception(ctx.getString(R.string.err_xex_unreadable));
+                throw new Exception(ctx.getString(R.string.err_xex_unreadable)
+                        + " (default.xex: " + xex.length() + " bytes)");
             }
             if (!got.equalsIgnoreCase(want)) {
                 String other = TitleDb.lookup(ctx, got);
@@ -863,7 +1398,8 @@ public class SetupActivity extends Activity {
      * main-looper Handler that dereferences the weak reference (see the
      * R9-F1 note in the runnable below).
      */
-    private static void finish(Context appCtx, WeakReference<SetupActivity> selfRef, File xex) throws Exception {
+    private static void finish(Context appCtx, WeakReference<SetupActivity> selfRef, File xex,
+            List<String> dlcMessages) throws Exception {
         // Title gate runs here too (finish is also the last check before
         // game_root.txt is written); the imports already ran it on the
         // staged xex before promoting (A4-R4-02).
@@ -892,6 +1428,7 @@ public class SetupActivity extends Activity {
             throw new java.io.IOException("write game_root.txt");
         }
         new GraphicsSettings(appCtx).write(appCtx);
+        final int dlcCount = DlcAssets.installedCount(appCtx);
         new Handler(Looper.getMainLooper()).post(() -> {
             // (Ronda 9, auditor F - R9-F1.) finish() corre en el hilo de
             // import y el runnable llega por el main looper: si el usuario
@@ -906,8 +1443,15 @@ public class SetupActivity extends Activity {
             SetupActivity a = selfRef.get();
             if (a == null || a.isFinishing() || a.isDestroyed()) return;
             a.setBusy(false);
-            a.launchGame();
-            a.finish();
+            // Back to the launcher home so the final state is visible:
+            // game ready + DLC n/7 with names, then JUGAR.
+            a.buildLauncherScreen();
+            int n = dlcCount;
+            StringBuilder sb = new StringBuilder(a.getString(R.string.game_ready));
+            sb.append("\n").append(a.getString(R.string.dlc_summary, n));
+            if (dlcMessages != null) for (String m : dlcMessages) sb.append("\n").append(m);
+            a.status.setTextColor(COL_TURQUOISE);
+            a.status.setText(sb.toString());
         });
     }
 
@@ -954,6 +1498,8 @@ public class SetupActivity extends Activity {
                     e.getMessage() == null ? e.toString() : e.getMessage()),
                     Toast.LENGTH_LONG).show();
         }
-        startActivity(new Intent(this, MainActivity.class));
+        Intent play = new Intent(this, MainActivity.class);
+        play.putExtra("play", true);
+        startActivity(play);
     }
 }

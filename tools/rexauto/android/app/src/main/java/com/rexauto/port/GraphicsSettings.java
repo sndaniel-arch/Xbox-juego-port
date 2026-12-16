@@ -37,7 +37,7 @@ public final class GraphicsSettings {
     // --- knobs (defaults tuned for a mid-range Adreno/Mali phone) -----------
     /** Internal render scale: 1 = native 720p (fastest), 2 = 2x, 3 = 3x. */
     public int resolutionScale() { return Math.max(1, Math.min(3, prefs.getInt("resolution_scale", 1))); }
-    public void setResolutionScale(int v) { prefs.edit().putInt("resolution_scale", Math.max(1, Math.min(3, v))).apply(); }
+    public void setResolutionScale(int v) { prefs.edit().putInt("resolution_scale", Math.max(1, Math.min(3, v))).commit(); }
 
     /**
      * (Ronda 5, C-R5-01.) Warning text for a resolution scale above 1x,
@@ -76,29 +76,29 @@ public final class GraphicsSettings {
     }
 
     public boolean vsync() { return prefs.getBoolean("vsync", true); }
-    public void setVsync(boolean v) { prefs.edit().putBoolean("vsync", v).apply(); }
+    public void setVsync(boolean v) { prefs.edit().putBoolean("vsync", v).commit(); }
 
     /** bilinear only: CAS/FSR need FidelityFX, which the Android build does not enable (A4-R3-05). */
     public String presentEffect() { return prefs.getString("present_effect", "bilinear"); }
-    public void setPresentEffect(String v) { prefs.edit().putString("present_effect", v).apply(); }
+    public void setPresentEffect(String v) { prefs.edit().putString("present_effect", v).commit(); }
 
     /** Guest video mode (what the game thinks the TV is). 720p is the safe pick. */
     public int videoWidth() { return prefs.getInt("video_mode_width", 1280); }
     public int videoHeight() { return prefs.getInt("video_mode_height", 720); }
-    public void setVideoMode(int w, int h) { prefs.edit().putInt("video_mode_width", w).putInt("video_mode_height", h).apply(); }
+    public void setVideoMode(int w, int h) { prefs.edit().putInt("video_mode_width", w).putInt("video_mode_height", h).commit(); }
 
     /** Keep 4:3/16:9 letterbox instead of stretching to the phone's aspect. */
     public boolean letterbox() { return prefs.getBoolean("present_letterbox", true); }
-    public void setLetterbox(boolean v) { prefs.edit().putBoolean("present_letterbox", v).apply(); }
+    public void setLetterbox(boolean v) { prefs.edit().putBoolean("present_letterbox", v).commit(); }
 
     /** Tolerant dispatcher: log-and-return on an unregistered indirect call
      *  instead of aborting (what the desktop `play <name>.cmd` does). */
     public boolean tolerant() { return prefs.getBoolean("tolerant", true); }
-    public void setTolerant(boolean v) { prefs.edit().putBoolean("tolerant", v).apply(); }
+    public void setTolerant(boolean v) { prefs.edit().putBoolean("tolerant", v).commit(); }
 
     /** Screen orientation while playing: landscape (default) | portrait | auto. */
     public String orientation() { return prefs.getString("orientation", "landscape"); }
-    public void setOrientation(String v) { prefs.edit().putString("orientation", v).apply(); }
+    public void setOrientation(String v) { prefs.edit().putString("orientation", v).commit(); }
 
     /**
      * Experimental GPU driver (PanVK on Mali, Turnip on Adreno): OFF by
@@ -108,7 +108,7 @@ public final class GraphicsSettings {
      * driver only loads when a zip was imported AND selected AND this is on.
      */
     public boolean experimentalGpuDriver() { return prefs.getBoolean("experimental_gpu_driver", false); }
-    public void setExperimentalGpuDriver(boolean v) { prefs.edit().putBoolean("experimental_gpu_driver", v).apply(); }
+    public void setExperimentalGpuDriver(boolean v) { prefs.edit().putBoolean("experimental_gpu_driver", v).commit(); }
 
     /**
      * True when the selected custom GPU driver is a PanVK (Mesa/Mali)
@@ -142,11 +142,11 @@ public final class GraphicsSettings {
         if (v == null) {
             v = Locale.getDefault().getLanguage();
             if (v == null || v.isEmpty()) v = "es";
-            prefs.edit().putString("language", v).apply();
+            prefs.edit().putString("language", v).commit();
         }
         return v;
     }
-    public void setLanguage(String v) { prefs.edit().putString("language", v == null ? "es" : v).apply(); }
+    public void setLanguage(String v) { prefs.edit().putString("language", v == null ? "es" : v).commit(); }
 
     /** XLanguage id for an ISO 639 code (xcontent.h: es=5, en=1, …). */
     public static int languageId(String lang) {
@@ -204,19 +204,18 @@ public final class GraphicsSettings {
      * never gets the overlay: it is the SDK defaults by definition.
      */
     public String preset() { return prefs.getString("preset", "performance"); }
-    public void setPreset(String v) { prefs.edit().putString("preset", v).apply(); }
+    public void setPreset(String v) { prefs.edit().putString("preset", v).commit(); }
 
     /** Frame-rate cap 0 = off. 30 halves GPU work for games that already ran at 30 on the 360. */
     public int fpsCap() { return prefs.getInt("fps_cap", 0); }
-    public void setFpsCap(int v) { prefs.edit().putInt("fps_cap", v).apply(); }
+    public void setFpsCap(int v) { prefs.edit().putInt("fps_cap", v).commit(); }
 
     /** Extra raw cvars (advanced): "key=value" per line. */
     public String extra() { return prefs.getString("extra", ""); }
-    public void setExtra(String v) { prefs.edit().putString("extra", v == null ? "" : v).apply(); }
+    public void setExtra(String v) { prefs.edit().putString("extra", v == null ? "" : v).commit(); }
 
     public Map<String, String> asCvars() {
         Map<String, String> m = new LinkedHashMap<>();
-        m.put("resolution_scale", Integer.toString(resolutionScale()));
         m.put("draw_resolution_scale_x", Integer.toString(resolutionScale()));
         m.put("draw_resolution_scale_y", Integer.toString(resolutionScale()));
         m.put("vsync", Boolean.toString(vsync()));

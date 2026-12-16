@@ -230,6 +230,14 @@ public class VirtualPadView extends View {
         return view;
     }
 
+    /**
+     * Open the pad settings from outside the game (launcher options).
+     * Same dialog as the in-game gear; no overlay needs to exist.
+     */
+    public static void showSettings(Activity activity) {
+        PadSettingsDialog.show(activity, PadSettings.get(activity), () -> { });
+    }
+
     // -------------------------------------------------------------------------
     // Layout / lifecycle
     // -------------------------------------------------------------------------
@@ -237,6 +245,12 @@ public class VirtualPadView extends View {
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
+        setOnApplyWindowInsetsListener((v, insets) -> {
+            readInsets();
+            rebuild();
+            return insets;
+        });
+        requestApplyInsets();
         readInsets();
         rebuild();
     }

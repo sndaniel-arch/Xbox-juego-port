@@ -77,6 +77,51 @@ public final class StfsExtractor {
         return String.format("%08X", hdr.getInt(0x360));
     }
 
+    /** Content ID from the package metadata (0x32C, 20 bytes, uppercase hex). */
+    public static String contentId(ByteBuffer hdr) {
+        StringBuilder sb = new StringBuilder(40);
+        for (int i = 0; i < 20; i++) sb.append(String.format("%02X", hdr.get(0x32C + i) & 0xFF));
+        return sb.toString();
+    }
+
+    /** Content type from the package metadata (0x344). Verified against
+     *  the real packages: game XBLA 0x000D0000, DLC 0x00000002,
+     *  nxeart 0x00030000. A title update carries default.xex too, so
+     *  Title ID + xex alone are not enough to call a package the game. */
+    public static int contentType(ByteBuffer hdr) { return hdr.getInt(0x344); }
+    public static final int CONTENT_DLC = 0x00000002;
+    public static final int CONTENT_XBLA = 0x000D0000;
+    public static final int CONTENT_GOD = 0x00007000;
+
+    /** Magic (CON /LIVE/PIRS) as text, for diagnostics. */
+    public static String magic(ByteBuffer hdr) {
+        return new String(hdr.array(), 0, 4, java.nio.charset.StandardCharsets.ISO_8859_1).trim();
+    }
+
+    /**
+     * True when this STFS package's file table contains a default.xex.
+     * This is what separates the game package from nxeart and from DLC
+     * packages (both valid LIVE packages with the same Title ID and no
+     * default.xex): a folder scan must never accept those as the game.
+     */
+    public static boolean hasDefaultXex(FileChannel ch, ByteBuffer hdr) {
+        if (volumeType(hdr) != VOLUME_STFS) return false;
+        try {
+            Stfs stfs = new Stfs(ch, hdr);
+            java.util.List<Stfs.Entry> entries = stfs.fileTable();
+            for (int i = 0; i < entries.size(); i++) {
+                if (entries.get(i).directory) continue;
+                String rel = Stfs.relPath(entries, i);
+                int slash = rel.lastIndexOf('/');
+                String base = slash >= 0 ? rel.substring(slash + 1) : rel;
+                if (base.equalsIgnoreCase("default.xex")) return true;
+            }
+        } catch (Exception e) {
+            return false;
+        }
+        return false;
+    }
+
     private static int u24le(ByteBuffer b, int off) {
         return (b.get(off) & 0xFF) | ((b.get(off + 1) & 0xFF) << 8) | ((b.get(off + 2) & 0xFF) << 16);
     }
@@ -414,6 +459,16 @@ public final class StfsExtractor {
      * preferring an SVOD header with its '.data' folder beside it (a GoD dump).
      */
     public static Found findInTree(ContentResolver cr, Uri tree, String docId, int depth) {
+        return findInTree(cr, tree, docId, depth, null);
+    }
+
+    /**
+     * As above, but only accepting packages that can really be the game
+     * {@code wantTitleId}: matching Title ID and, for STFS, a default.xex
+     * in the file table (nxeart and DLC packages are ignored, never
+     * hijack an extracted folder); for SVOD, its '.data' folder beside it.
+     */
+    public static Found findInTree(ContentResolver cr, Uri tree, String docId, int depth, String wantTitleId) {
         if (depth > 5) return null;
         Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, docId);
         List<String[]> rows = new ArrayList<>();
@@ -436,6 +491,7 @@ public final class StfsExtractor {
             if (size > 0 && size < 0x3B0) continue;
             Uri doc = DocumentsContract.buildDocumentUriUsingTree(tree, r[0]);
             ByteBuffer hdr;
+            boolean gamePackage;
             try (ParcelFileDescriptor pfd = cr.openFileDescriptor(doc, "r")) {
                 if (pfd == null) continue;
                 try (FileChannel ch = new FileInputStream(pfd.getFileDescriptor()).getChannel()) {
@@ -453,20 +509,32 @@ public final class StfsExtractor {
                     // escaneo seria peor: una carpeta puede tener el
                     // truncado Y el valido. Decision documentada.
                     hdr = readHeader(ch);
+                    // Filter while the channel is still open: checking
+                    // the file table needs it.
+                    gamePackage = hdr != null && (wantTitleId == null
+                            || (titleId(hdr).equalsIgnoreCase(wantTitleId)
+                                && ((volumeType(hdr) == VOLUME_SVOD
+                                        && (contentType(hdr) == CONTENT_GOD || contentType(hdr) == CONTENT_XBLA))
+                                    || (volumeType(hdr) == VOLUME_STFS
+                                        && contentType(hdr) == CONTENT_XBLA
+                                        && hasDefaultXex(ch, hdr)))));
                 }
             } catch (Exception e) {
                 continue;
             }
-            if (hdr == null) continue;
+            if (hdr == null || !gamePackage) continue;
             String dataDirId = dirs.get(r[1] + ".data");
             Uri dataDir = dataDirId == null ? null : DocumentsContract.buildDocumentUriUsingTree(tree, dataDirId);
             Found f = new Found(doc, r[1], hdr, dataDir);
             if (volumeType(hdr) == VOLUME_SVOD && dataDir != null) return f;
+            // A multi-part SVOD header without its '.data' folder cannot
+            // be imported; do not let it shadow a usable package.
+            if (volumeType(hdr) == VOLUME_SVOD && hdr.getInt(0x39D) > 1 && dataDir == null) continue;
             if (best == null) best = f;
         }
         for (String[] r : rows) {
             if (!DocumentsContract.Document.MIME_TYPE_DIR.equals(r[2]) || (r[1] != null && r[1].endsWith(".data"))) continue;
-            Found f = findInTree(cr, tree, r[0], depth + 1);
+            Found f = findInTree(cr, tree, r[0], depth + 1, wantTitleId);
             if (f != null && (f.volumeType() == VOLUME_SVOD && f.dataDirDoc != null)) return f;
             if (best == null) best = f;
         }

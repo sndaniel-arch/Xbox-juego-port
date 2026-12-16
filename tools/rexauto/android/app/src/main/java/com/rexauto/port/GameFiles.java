@@ -88,6 +88,15 @@ public final class GameFiles {
         }
         File xex = new File(root, "default.xex");
         if (!xex.isFile()) return false;
+        // A lone default.xex is not the game: the data bundles must be
+        // there too, and it must be this title.
+        String tid = xexTitleId(xex);
+        if (tid == null || !tid.equalsIgnoreCase(BuildConfig.TITLE_ID)) return false;
+        File[] kids = new File(root).listFiles();
+        boolean hasIpk = false;
+        if (kids != null) for (File k : kids)
+            if (k.isFile() && k.getName().toLowerCase(java.util.Locale.US).endsWith(".ipk")) hasIpk = true;
+        if (!hasIpk) return false;
         // (Hunt v1.4.6 ronda 4, A4-R4-02.) Existence alone declared a
         // half-imported folder valid: a failed import that already wrote
         // default.xex (even truncated) booted straight into a broken game
@@ -95,7 +104,7 @@ public final class GameFiles {
         // already trusts: a valid XEX2 header with a title-ID entry must
         // parse, not just exist. Reads at most 16 KiB. The asset: branch
         // above is untouched.
-        return xexTitleId(xex) != null;
+        return true;
     }
 
     /** True when game_root.txt points at a bundled asset instead of a folder. */
@@ -124,7 +133,7 @@ public final class GameFiles {
             if (cnt < 0 || cnt > 4096) return null;
             for (int i = 0; i < cnt && 0x18 + i * 8 + 8 <= got; i++) {
                 int key = b.getInt(0x18 + i * 8), val = b.getInt(0x1C + i * 8);
-                if (key == 0x00040006 && val >= 0 && val + 0x10 <= got) {
+                if (key == 0x00040006 && val >= 0 && val <= got - 0x10) {
                     return String.format("%08X", b.getInt(val + 0x0C));
                 }
             }

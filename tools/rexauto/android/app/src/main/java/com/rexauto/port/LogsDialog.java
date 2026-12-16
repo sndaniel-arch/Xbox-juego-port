@@ -277,10 +277,15 @@ public final class LogsDialog {
      * borra y se avisa con Toast, nunca se comparte un ZIP corrupto.
      * Sin registro (fichero ausente o vacío): Toast y nada más.
      */
+    private static final java.util.concurrent.atomic.AtomicBoolean sSharingZip =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+
     public static void shareLogZip(Activity activity) {
         if (activity.isFinishing() || activity.isDestroyed()) return;
+        if (!sSharingZip.compareAndSet(false, true)) return;
         File log = gameLog(activity);
         if (log == null || !log.isFile() || log.length() == 0) {
+            sSharingZip.set(false);
             Toast.makeText(activity, R.string.log_zip_missing, Toast.LENGTH_SHORT).show();
             return;
         }
@@ -302,6 +307,7 @@ public final class LogsDialog {
                 zip.delete();
             }
             final String failure = error;
+            sSharingZip.set(false);
             new Handler(Looper.getMainLooper()).post(() -> {
                 Activity a = selfRef.get();
                 // (Ronda 8, auditor F - R8-F2.) Si la activity murió a mitad
@@ -325,16 +331,32 @@ public final class LogsDialog {
         if (zip.exists() && !zip.delete()) {
             throw new java.io.IOException("no se pudo reemplazar el ZIP anterior");
         }
-        try (java.io.FileInputStream in = new java.io.FileInputStream(log);
-             java.io.FileOutputStream out = new java.io.FileOutputStream(zip);
+        // Complete log plus, when present, crash/profile/settings: a
+        // crash ZIP without crash.txt misses the point of sharing it.
+        java.util.List<File> files = new java.util.ArrayList<>();
+        files.add(log);
+        File dir = log.getParentFile();
+        if (dir != null) {
+            for (String name : new String[]{"crash.txt", "crash.prev.txt", "profile.txt"}) {
+                File f = new File(dir, name);
+                if (f.isFile() && f.length() > 0) files.add(f);
+            }
+            File settings = new File(dir.getParentFile(), "settings.txt");
+            if (settings.isFile() && settings.length() > 0) files.add(settings);
+        }
+        try (java.io.FileOutputStream out = new java.io.FileOutputStream(zip);
              java.util.zip.ZipOutputStream zos = new java.util.zip.ZipOutputStream(out)) {
-            java.util.zip.ZipEntry entry = new java.util.zip.ZipEntry(log.getName());
-            entry.setTime(log.lastModified());
-            zos.putNextEntry(entry);
             byte[] buf = new byte[8192];
-            int n;
-            while ((n = in.read(buf)) > 0) zos.write(buf, 0, n);
-            zos.closeEntry();
+            for (File f : files) {
+                java.util.zip.ZipEntry entry = new java.util.zip.ZipEntry(f.getName());
+                entry.setTime(f.lastModified());
+                zos.putNextEntry(entry);
+                try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
+                    int n;
+                    while ((n = in.read(buf)) > 0) zos.write(buf, 0, n);
+                }
+                zos.closeEntry();
+            }
         }
     }
 

@@ -46,10 +46,25 @@ public class MainActivity extends SDLActivity {
         // marcador asset:game.stfs y relanza; en la segunda entrada el root
         // ya es valido y se entra directo al juego.
         super.onCreate(savedInstanceState);
+        // Launcher builds open on the launcher home (game/DLC state and
+        // options); only JUGAR (or a settings restart) comes here with
+        // the play extra. FULL builds keep tap-and-play.
+        if (!BuildConfig.FULL && !getIntent().getBooleanExtra("play", false)) {
+            startActivity(new Intent(this, SetupActivity.class));
+            finish();
+            return;
+        }
         if (!GameFiles.hasValidGameRoot(this)) {
             startActivity(new Intent(this, SetupActivity.class));
             finish();
             return;
+        }
+        // Direct icon launch must not run on a stale settings.txt: prefs
+        // and the file can diverge when settings changed in the launcher.
+        try {
+            new GraphicsSettings(this).write(this);
+        } catch (Exception e) {
+            Log.w("MainActivity", "settings write failed", e);
         }
         // (Ronda 3, Auditor A, R3-A1.) Enforce the experimental switch HERE:
         // GraphicsSettings promises the custom driver "only loads when a zip
@@ -137,6 +152,7 @@ public class MainActivity extends SDLActivity {
             lp.preferredRefreshRate = 0;
             w.setAttributes(lp);
         }
+        applyImmersive();
         if (PadSettings.get(this).enabled()) {
             mGamepad = VirtualPadView.install(this);
         }
@@ -268,8 +284,28 @@ public class MainActivity extends SDLActivity {
      */
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
-        if (hasFocus) resumeEmulation(); else pauseEmulation();
+        if (hasFocus) { resumeEmulation(); applyImmersive(); } else pauseEmulation();
         super.onWindowFocusChanged(hasFocus);
+    }
+
+    /** Hide system bars in game (immersive sticky, swipe brings them back). */
+    private void applyImmersive() {
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            android.view.WindowInsetsController c = getWindow().getInsetsController();
+            if (c != null) {
+                c.hide(android.view.WindowInsets.Type.systemBars());
+                c.setSystemBarsBehavior(
+                        android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            }
+        } else {
+            getWindow().getDecorView().setSystemUiVisibility(
+                    android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                    | android.view.View.SYSTEM_UI_FLAG_FULLSCREEN
+                    | android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                    | android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    | android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    | android.view.View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+        }
     }
 
     @Override
