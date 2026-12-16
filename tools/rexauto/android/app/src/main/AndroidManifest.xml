@@ -35,24 +35,33 @@
              guardado perdido). CAMBIO DE COMPORTAMIENTO VISIBLE: la
              activity ya no se recrea en esos cambios; el onConfiguration-
              Changed de SDLActivity (onNativeLocaleChanged) por fin corre. -->
+        <!-- Launcher entry is SetupActivity, NOT the SDL activity:
+             SDLActivity marks the process as created in super.onCreate
+             and System.exit(0)s on a second creation in the same
+             process (recreate is disallowed by default), so routing
+             icon -> MainActivity -> SetupActivity poisoned every cold
+             start and JUGAR/re-tapping the icon exited instantly with
+             no UI. SetupActivity routes every case (FULL valid ->
+             game, FULL broken -> error, launcher -> home) and
+             MainActivity is created once per process, only to play. -->
         <activity
             android:name=".SetupActivity"
             android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenLayout|uiMode|screenSize|smallestScreenSize|density|locale|fontScale|layoutDirection"
-            android:exported="false"
-            android:screenOrientation="sensorLandscape" />
-
-        <activity
-            android:name=".MainActivity"
-            android:enableOnBackInvokedCallback="false"
-            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenLayout|uiMode|screenSize|smallestScreenSize|density|locale|fontScale|layoutDirection"
             android:exported="true"
-            android:launchMode="singleTask"
             android:screenOrientation="sensorLandscape">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <activity
+            android:name=".MainActivity"
+            android:enableOnBackInvokedCallback="false"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenLayout|uiMode|screenSize|smallestScreenSize|density|locale|fontScale|layoutDirection"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:screenOrientation="sensorLandscape" />
 
         <!-- (R39, "Compartir ZIP", portado de R35-B.) Sirve
              <cacheDir>/childoflight-log.zip a los destinos de

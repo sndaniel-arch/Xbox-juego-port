@@ -337,7 +337,7 @@ public final class LogsDialog {
         files.add(log);
         File dir = log.getParentFile();
         if (dir != null) {
-            for (String name : new String[]{"crash.txt", "crash.prev.txt", "profile.txt"}) {
+            for (String name : new String[]{"crash.txt", "crash.prev.txt", "profile.txt", "boot.txt"}) {
                 File f = new File(dir, name);
                 if (f.isFile() && f.length() > 0) files.add(f);
             }

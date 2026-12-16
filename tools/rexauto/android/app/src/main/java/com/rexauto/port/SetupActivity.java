@@ -84,6 +84,11 @@ public class SetupActivity extends Activity {
     // as busy. Check+set happen on the main thread, so they cannot
     // interleave between two instances.
     private static volatile boolean sImportRunning;
+    // SDLActivity cannot be created twice in one process (recreate is
+    // disallowed by default and the second onCreate System.exit(0)s).
+    // After a game session ends and the user returns to the launcher in
+    // the same process, JUGAR must relaunch in a fresh process instead.
+    private static boolean sGameLaunchedInProcess;
 
     // --- palette: aurora boreal sobre negro AMOLED -------------------------
     // Azul hielo #8CCBEB, azul lavanda #6578B8, lavanda #A99ACD,
@@ -98,6 +103,7 @@ public class SetupActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        bootMark("SetupActivity.onCreate");
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         // (Ronda 4, R4-B2 = R4-E4: mismo enforcement, dos auditores.)
         // Enforce the experimental GPU-driver switch HERE too, like
@@ -139,6 +145,22 @@ public class SetupActivity extends Activity {
         // continues on dismiss.
         if (LogsDialog.showDriverCrashGuardIfAny(this, this::continueStartAfterGuard)) return;
         continueStartAfterGuard();
+    }
+
+    /**
+     * Boot breadcrumb for instant-exit diagnosis: one line per startup
+     * stage in logs/boot.txt, included in Compartir ZIP. Never throws.
+     */
+    private void bootMark(String stage) {
+        try {
+            File ext = getExternalFilesDir(null);
+            File dir = new File(ext != null ? ext : getFilesDir(), "logs");
+            if (!dir.isDirectory() && !dir.mkdirs()) return;
+            try (FileWriter w = new FileWriter(new File(dir, "boot.txt"), true)) {
+                w.write(System.currentTimeMillis() + " " + stage + "\n");
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     /** After the driver crash guard: the generic crash report, then the router. */
@@ -241,7 +263,7 @@ public class SetupActivity extends Activity {
 
     /** Launcher home / first-run screen (non-FULL builds). */
     private void buildLauncherScreen() {
-        applyImmersive();
+        bootMark("buildLauncherScreen start");
         allButtons.clear();
         float dp = getResources().getDisplayMetrics().density;
         int pad = (int) (20 * dp);
@@ -360,12 +382,15 @@ public class SetupActivity extends Activity {
         sv.setBackgroundColor(COL_BG);
         sv.addView(root);
         setContentView(sv);
+        applyImmersive();
         root.requestApplyInsets();
         refreshDlcStatus();
+        bootMark("buildLauncherScreen done");
     }
 
     /** Hide system bars (immersive sticky); insets still pad the content. */
     private void applyImmersive() {
+        try {
         if (Build.VERSION.SDK_INT >= 30) {
             WindowInsetsController c = getWindow().getInsetsController();
             if (c != null) {
@@ -382,6 +407,9 @@ public class SetupActivity extends Activity {
                     | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
                     | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
         }
+        } catch (Throwable e) {
+            Log.w("SetupActivity", "applyImmersive failed", e);
+        }
     }
 
     @Override
@@ -394,17 +422,27 @@ public class SetupActivity extends Activity {
     private void refreshDlcStatus() {
         final Context appCtx = getApplicationContext();
         new Thread(() -> {
-            StringBuilder sb = new StringBuilder();
-            int n = 0;
-            for (DlcAssets.Info info : DlcAssets.infos()) {
-                boolean ok = DlcAssets.isInstalled(appCtx, info);
-                if (ok) n++;
-                sb.append("\n").append(getString(ok ? R.string.dlc_installed : R.string.dlc_missing, info.name));
+            // An uncaught exception here would kill the process right
+            // after the launcher paints: never let status refresh do that.
+            String text;
+            try {
+                StringBuilder sb = new StringBuilder();
+                int n = 0;
+                for (DlcAssets.Info info : DlcAssets.infos()) {
+                    boolean ok = DlcAssets.isInstalled(appCtx, info);
+                    if (ok) n++;
+                    sb.append("\n").append(appCtx.getString(
+                            ok ? R.string.dlc_installed : R.string.dlc_missing, info.name));
+                }
+                text = appCtx.getString(R.string.dlc_title, n) + sb;
+            } catch (Throwable e) {
+                Log.w("SetupActivity", "refreshDlcStatus failed", e);
+                text = appCtx.getString(R.string.dlc_title, 0);
             }
-            final String text = getString(R.string.dlc_title, n) + sb;
+            final String shown = text;
             ui.post(() -> {
                 if (isFinishing() || isDestroyed() || dlcStatus == null) return;
-                dlcStatus.setText(text);
+                dlcStatus.setText(shown);
             });
         }, "dlc-status").start();
     }
@@ -1500,6 +1538,18 @@ public class SetupActivity extends Activity {
         }
         Intent play = new Intent(this, MainActivity.class);
         play.putExtra("play", true);
+        if (sGameLaunchedInProcess) {
+            // Second game session in this process: SDLActivity would
+            // System.exit(0) on recreate. Queue the launch with the
+            // system and exit, so the game starts in a fresh process
+            // (same pattern as GraphicsDialog.restartGame).
+            play.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+            startActivity(play);
+            finish();
+            System.exit(0);
+            return;
+        }
+        sGameLaunchedInProcess = true;
         startActivity(play);
     }
 }
