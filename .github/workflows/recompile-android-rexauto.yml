@@ -6,10 +6,10 @@
 # Child of Light (Xbox 360 -> Android) en este repo.
 #
 # Uso: Actions -> "Recompile Child of Light for Android (rexauto)" -> Run workflow
-#   iso_url:    URL de la ISO del juego (directa, Google Drive o Dropbox).
-#               La ISO es la copia propia del usuario; nunca se commitea: solo
-#               vive en el runner y se borra al terminar cada job.
-#   iso_sha256: SHA-256 de la ISO (opcional, recomendado).
+#   La ISO se lee exclusivamente del secreto ISO_URL.
+#   Nunca se pasa como input visible ni se commitea: solo vive en el runner
+#   y se borra al terminar cada job. Ese mismo secreto cifra la transferencia
+#   interna del código generado entre jobs; no se publica código legible.
 #
 # Diferencias frente al android.yml original de rexauto (todas deliberadas,
 # documentadas en docs/REXAUTo.md):
@@ -77,14 +77,14 @@
 #   5. Modelo público (decisión del usuario 2026-11-13): el repo es PÚBLICO
 #      para tener minutos ilimitados + runners grandes. La APK NUNCA sale como
 #      Release público: solo como artefacto de Actions con retención corta
-#      (7 días), y el repo no contiene código ni datos del juego (ver
+#      (1 día), y el repo no contiene código ni datos del juego (ver
 #      docs/DMCA.md). El guard de repo privado de la versión anterior se quitó
 #      con esta decisión.
 #   6. Liberar disco + swap de 16 GB en el job `apk` (patrón UnleashedRecomp_Android):
 #      los runners tienen ~14 GB de SSD y la build es grande.
 #
 # TODO (ver docs/REXAUTo.md §9):
-#   - URL + SHA-256 de la ISO (input del usuario).
+#   - Secreto ISO_URL (nunca input visible).
 #   - Secretos CI_KEYSTORE_BASE64 + CI_KEYSTORE_STORE_PASSWORD +
 #     CI_KEYSTORE_KEY_PASSWORD (+ CI_KEYSTORE_KEY_ALIAS, opcional) antes
 #     del primer run de producción. (CI_KEYSTORE_PASSWORD es legado,
@@ -110,14 +110,6 @@ name: Recompile Child of Light for Android (rexauto)
 on:
   workflow_dispatch:
     inputs:
-      iso_url:
-        description: "Link to the Child of Light Xbox 360 ISO (direct, Google Drive or Dropbox)"
-        required: true
-        type: string
-      iso_sha256:
-        description: "Expected SHA-256 of the ISO (optional, recommended)"
-        required: false
-        type: string
       runheal:
         description: "Also run the Windows run-heal loop first (slower, more functions cured)"
         required: false
@@ -129,7 +121,7 @@ on:
         default: "6"
         type: string
       baseline_arm:
-        description: "Build for plain ARMv8.0 (older 2016-2017 SoCs) instead of ARMv8.2 (default, faster)"
+        description: "Sin efecto: el build ya es ARMv8.0 baseline siempre (universal)"
         required: false
         default: false
         type: boolean
@@ -154,6 +146,7 @@ env:
   REX_PROJECT: childoflight
   # Pinned rexauto commit (verified 2026-11-13; branch arena/01a07629-rexauto).
   REXAUTO_REF: dac49b331f2632f0b050f469e35747721300b8b2
+  HEAL_ITERS: ${{ inputs.heal_iters }}
 
 jobs:
   # ------------------------------------------------------------------ codegen
@@ -224,21 +217,30 @@ jobs:
           # 1_000_000 + major*10000 + minor*100 + patch (v1.4.6 FULL =
           # 1010406); a CI run_number >= 1_000_000 would ship a CI APK no
           # FULL release could update over (downgrade).
+          if ([int]"${{ github.run_number }}" -le 69) { Write-Host "::error::github.run_number ${{ github.run_number }} would not install over launcher 1.69"; exit 1 }
           if ([int]"${{ github.run_number }}" -ge 1000000) { Write-Host "::error::github.run_number ${{ github.run_number }} reached the FULL versionCode range (>= 1000000) -- CI codes must stay below 1_000_000; see the FULL versionCode scheme"; exit 1 }
           Write-Host "CI versionCode ${{ github.run_number }} < 1000000 (FULL range starts at 1000000)"
 
-      - name: Validate inputs
+      - name: Validate inputs and secrets
         shell: pwsh
+        env:
+          ISO_URL: ${{ secrets.ISO_URL }}
+          HEAL_ITERS: ${{ inputs.heal_iters }}
         run: |
-          if ("${{ inputs.iso_url }}".Trim() -notmatch '^https?://') { Write-Host "::error::iso_url must start with http(s)://"; exit 1 }
+          if (-not $env:ISO_URL -or $env:ISO_URL.Trim() -notmatch '^https://') { Write-Host "::error::ISO_URL secret is missing or not https"; exit 1 }
+          if ($env:HEAL_ITERS.Trim() -notmatch '^[0-9]+$' -or [int]$env:HEAL_ITERS.Trim() -gt 20) { Write-Host "::error::heal_iters must be an integer in 0..20"; exit 1 }
+          if ('${{ inputs.baseline_arm }}' -eq 'true') { Write-Host '::warning::baseline_arm has no effect: the build is always plain armv8-a (universal)' }
 
-      - uses: actions/checkout@v7
-        timeout-minutes: 10
-
-      - name: Checkout rexauto (pinned commit)
-        uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 10
         with:
+          persist-credentials: false
+
+      - name: Checkout rexauto (pinned commit)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 10
+        with:
+          persist-credentials: false
           repository: Player124413/rexauto
           ref: ${{ env.REXAUTO_REF }}
           path: rexauto
@@ -299,7 +301,7 @@ jobs:
           if ($codegen -ne $runtime) { Write-Host "::error::SDK major.minor skew: codegen bundle is $codegen but the Android runtime builds from $runtime -- generated code would be compiled against a different SDK than the one that generated it"; exit 1 }
           Write-Host "SDK major.minor match ($codegen); patch-level skew is known and accepted"
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         timeout-minutes: 10
         with:
           python-version: "3.12"
@@ -315,7 +317,7 @@ jobs:
           # TypeError), and an unpinned --upgrade installs 6.x, which
           # REMOVED fuzzy (run #3 died on the same TypeError). Verified
           # against the real wheels: 6.5.1 has no fuzzy, 5.2.0 has it.
-          python -m pip install -q --upgrade pip "pillow==13.0.0" "gdown==5.2.0"
+          python -m pip install -q "pillow==13.0.0" "gdown==5.2.0" # R42 no floating pip upgrade
           # (A5-R4-02, ronda 4.) pwsh only reports the LAST native
           # command's exit code ($LASTEXITCODE): a failed pip install used
           # to be masked by the import below succeeding against the
@@ -366,16 +368,18 @@ jobs:
           $url = (python tools/ci_sdk.py url)
           "url=$url" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-      - uses: actions/cache@v6
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: sdk-cache
         with:
           path: rexauto/rexglue
-          key: rexglue-sdk-${{ env.REXGLUE_BUNDLE_SHA256 }}-${{ hashFiles('rexauto/rexauto.py') }}-${{ steps.sdk.outputs.url }}
+          key: rexglue-sdk-${{ runner.os }}-${{ runner.arch }}-${{ env.REXAUTO_REF }}-${{ env.REXGLUE_BUNDLE_SHA256 }}-${{ hashFiles('.github/workflows/recompile-android-rexauto.yml', 'rexauto/rexauto.py', 'rexauto/tools/ci_sdk.py') }}-${{ steps.sdk.outputs.url }}
 
       - name: Verify ReXGlue SDK bundle SHA-256
         if: steps.sdk-cache.outputs.cache-hit != 'true'
         shell: pwsh
         timeout-minutes: 10
+        env:
+          SDK_URL: ${{ steps.sdk.outputs.url }}
         run: |
           # (A-2.) The install step downloads the zip into a temp file and
           # DELETES it (gui/setup.py), so the hash cannot be checked after
@@ -384,14 +388,11 @@ jobs:
           # still downloads its own copy afterwards; the double download is
           # the price of not editing upstream setup.py.
           $zip = "$env:RUNNER_TEMP\rexglue-sdk-verify.zip"
-          curl.exe --fail -L --retry 3 --retry-delay 10 -o "$zip" "${{ steps.sdk.outputs.url }}"
+          curl.exe --fail -L --retry 3 --retry-delay 10 -o "$zip" "$env:SDK_URL"
           if ($LASTEXITCODE -ne 0) { Write-Host "::error::could not download the SDK bundle for hash verification"; exit 1 }
-          $expected = "${{ env.REXGLUE_BUNDLE_SHA256 }}".Trim().ToUpper()
+          $expected = $env:REXGLUE_BUNDLE_SHA256.Trim().ToUpper()
           $actual = (Get-FileHash -Algorithm SHA256 $zip).Hash
-          Write-Host "expected: $expected"
-          Write-Host "actual:   $actual"
-          Remove-Item $zip -Force
-          if ($actual -ne $expected) { Write-Host "::error::SDK bundle SHA-256 mismatch: the release asset is not the audited sdk-v0.10.1-repack zip (re-uploaded, or wrong URL). Refusing to build with an unverified SDK."; exit 1 }
+          if ($actual -ne $expected) { Remove-Item $zip -Force; Write-Host "::error::SDK bundle SHA-256 mismatch: the release asset is not the audited sdk-v0.10.1-repack zip (re-uploaded, or wrong URL). Refusing to build with an unverified SDK."; exit 1 }
           Write-Host "SDK bundle SHA-256 OK"
 
       - name: Install ReXGlue SDK
@@ -399,9 +400,9 @@ jobs:
         shell: pwsh
         working-directory: rexauto
         timeout-minutes: 30
-        env:
-          REXGLUE_BUNDLE_URL: ${{ steps.sdk.outputs.url }}
         run: |
+          # R23: install the exact zip hashed above (no TOCTOU/2nd download)
+          $env:REXGLUE_BUNDLE_URL = 'file:///' + (("$env:RUNNER_TEMP\rexglue-sdk-verify.zip") -replace '\\','/')
           # (J-8.) gui/setup.py:install_rexglue does urlopen(..., timeout=60)
           # with a single attempt; setup.py is upstream (NOT tracked), so the
           # retry with backoff lives here. Only matters on cache-miss runs.
@@ -421,6 +422,7 @@ jobs:
           # and fails if it is missing or does not match
           # REXGLUE_BUNDLE_SHA256 -- a restored cache entry is only
           # trusted if it proves it came from the audited bundle.
+          Remove-Item "$env:RUNNER_TEMP\rexglue-sdk-verify.zip" -Force -ErrorAction SilentlyContinue
           "${{ env.REXGLUE_BUNDLE_SHA256 }}" | Out-File -FilePath "rexglue/.bundle-sha256" -Encoding utf8 -NoNewline
           Write-Host "SDK integrity marker written: rexglue/.bundle-sha256"
 
@@ -466,7 +468,7 @@ jobs:
           foreach ($f in @("rexauto/rexglue/tool/rexglue.exe", "rexauto/rexglue/tool/rexruntime.dll")) { if (-not (Test-Path $f -PathType Leaf) -or (Get-Item $f).Length -eq 0) { Write-Host "::error::cached SDK integrity: key file $f is missing or empty in the restored rexauto/rexglue tree -- the cache entry is truncated. Delete the rexglue-sdk cache entry (gh cache delete) and re-run."; exit 1 } }
           $xenos = @("rexauto/rexglue/tool/rexgpu-xenos.dll", "rexauto/rexglue/sdk/bin/rexgpu-xenos.dll", "rexauto/rexglue/bin/rexgpu-xenos.dll") | Where-Object { (Test-Path $_ -PathType Leaf) -and (Get-Item $_).Length -gt 0 }
           if (-not $xenos) { Write-Host "::error::cached SDK integrity: rexgpu-xenos.dll is missing or empty in the restored rexauto/rexglue tree (looked in tool/, sdk/bin/ and bin/) -- the cache entry is truncated. Delete the rexglue-sdk cache entry (gh cache delete) and re-run."; exit 1 }
-          Write-Host "cached SDK integrity OK: marker $marked matches the audited bundle SHA-256 ($count files under rexauto/rexglue; key binaries present)" 
+          Write-Host "cached SDK integrity OK: marker $marked matches the audited bundle SHA-256 ($count files under rexauto/rexglue; key binaries present)"
 
       - name: Verify SDK pin
         shell: pwsh
@@ -478,6 +480,8 @@ jobs:
         id: fetch
         timeout-minutes: 60
         shell: pwsh
+        env:
+          ISO_URL: ${{ secrets.ISO_URL }}
         working-directory: rexauto
         run: |
           # (V-A5-02, ronda 4.) ci_fetch.py is single-attempt on all three
@@ -493,7 +497,7 @@ jobs:
           $attempt = 0
           while ($true) {
             $attempt++
-            python tools/ci_fetch.py "${{ inputs.iso_url }}" "${{ runner.temp }}\input"
+            python tools/ci_fetch.py "$env:ISO_URL" "${{ runner.temp }}\input"
             if ($LASTEXITCODE -eq 0) { break }
             if ($attempt -ge 3) { Write-Host "::error::game input download failed after 3 attempts"; exit 1 }
             Write-Host "::warning::game input download attempt $attempt failed, wiping partial input and retrying in 30s..."
@@ -501,49 +505,25 @@ jobs:
             Start-Sleep -Seconds 30
           }
 
-      - name: Verify ISO SHA-256 (if provided)
-        if: inputs.iso_sha256 != ''
+      - name: Verify game container
         shell: pwsh
-        timeout-minutes: 10
+        env:
+          CONTAINER: ${{ steps.fetch.outputs.container }}
         run: |
-          $expected = "${{ inputs.iso_sha256 }}".Trim().ToUpper()
-          # (A-1.) The tracked ci_fetch.py (see "Overlay tracked ci_fetch.py")
-          # hashes the downloaded FILE before unpacking and exports it as
-          # downloaded_sha256, so the check below runs on the real input for
-          # EVERY input kind -- including the STFS-by-Drive case, where the
-          # old code only saw a directory. The hash is of the file as
-          # downloaded (an archive URL hashes the archive, not its contents).
-          $downloadedSha = "${{ steps.fetch.outputs.downloaded_sha256 }}"
-          if ($downloadedSha -ne "") {
-            Write-Host "expected: $expected"
-            Write-Host "actual (downloaded file ${{ steps.fetch.outputs.downloaded_file }}):   $downloadedSha"
-            if ($downloadedSha.ToUpper() -ne $expected) { Write-Host "::error::SHA-256 mismatch: the downloaded game input is not the expected one"; exit 1 }
-            Write-Host "iso_sha256 verified against the downloaded file"
-            exit 0
-          }
-          # Fallback (upstream ci_fetch.py, no downloaded_sha256 output):
-          # (Ronda 4, G-F1.) pick_container returns a DIRECTORY for .xex /
-          # .zip inputs (it renames to default.xex and returns the folder),
-          # and Get-FileHash cannot hash a directory: PowerShell 7 errors
-          # with "Access to the path ... is denied" and 5.1 returns nothing,
-          # so .Hash is $null either way and the comparison below would fail
-          # with a false "SHA-256 mismatch" on a correct download. Skip the
-          # check with a warning instead of failing the job. .iso / STFS
-          # inputs still return a file and are verified as before.
-          $container = "${{ steps.fetch.outputs.container }}"
-          if (Test-Path $container -PathType Container) {
-            Write-Host "::warning::iso_sha256 skipped: the game input is a directory ($container), not a single file -- Get-FileHash cannot hash it"
-            exit 0
-          }
-          $actual = (Get-FileHash -Algorithm SHA256 $container).Hash
-          Write-Host "expected: $expected"
-          Write-Host "actual:   $actual"
-          if ($actual -ne $expected) { Write-Host "::error::SHA-256 mismatch: the downloaded ISO is not the expected one"; exit 1 }
+          if (-not $env:CONTAINER -or -not (Test-Path $env:CONTAINER -PathType Leaf)) { Write-Host "::error::downloaded game container missing"; exit 1 }
+          $item = Get-Item $env:CONTAINER
+          if ($item.Length -ne 1585451008) { Write-Host "::error::unexpected game container size $($item.Length)"; exit 1 }
+          $fs = [IO.File]::OpenRead($env:CONTAINER)
+          try { $magic = New-Object byte[] 4; [void]$fs.Read($magic, 0, 4) } finally { $fs.Dispose() }
+          if ([Text.Encoding]::ASCII.GetString($magic) -ne 'LIVE') { Write-Host "::error::game container is not an Xbox LIVE STFS package"; exit 1 }
+          Write-Host "Game container size and STFS magic OK"
 
       - name: Recompile (extract + init)
         shell: pwsh
         timeout-minutes: 60
         working-directory: rexauto
+        env:
+          CONTAINER: ${{ steps.fetch.outputs.container }}
         run: |
           # Phase 1 of the two-phase recompile: run rexauto only up to the
           # init stage, so the next step can inject the register-as-local
@@ -553,8 +533,8 @@ jobs:
           # NOTE: --until init here must be the ONLY --until flag: argparse
           # keeps the last one, and the runheal-based "--until build" of
           # phase 2 would silently extend this phase past init.
-          $args = @("${{ steps.fetch.outputs.container }}", "--name", "${{ env.REX_PROJECT }}",
-                    "--no-jumptables", "--heal-iters", "${{ inputs.heal_iters }}", "--publish-gabarito",
+          $args = @($env:CONTAINER, "--name", "${{ env.REX_PROJECT }}",
+                    "--no-jumptables", "--heal-iters", $env:HEAL_ITERS, "--publish-gabarito",
                     "--until", "init")
           New-Item -ItemType Directory -Force "$env:REXAUTO_WORK\${{ env.REX_PROJECT }}" | Out-Null
           python rexauto.py @args 2>&1 | Tee-Object -FilePath "$env:REXAUTO_WORK\${{ env.REX_PROJECT }}\_pipeline-init.log"
@@ -765,13 +745,15 @@ jobs:
         shell: pwsh
         timeout-minutes: 180
         working-directory: rexauto
+        env:
+          CONTAINER: ${{ steps.fetch.outputs.container }}
         run: |
           # Phase 2: resume from setjmp with the injected manifest.
           # The init stage is skipped (state file), so the manifest is NOT
           # re-authored and the injected keys survive. runheal=false (the
           # default) still caps the run at build, as before.
-          $args = @("${{ steps.fetch.outputs.container }}", "--name", "${{ env.REX_PROJECT }}",
-                    "--no-jumptables", "--heal-iters", "${{ inputs.heal_iters }}", "--publish-gabarito",
+          $args = @($env:CONTAINER, "--name", "${{ env.REX_PROJECT }}",
+                    "--no-jumptables", "--heal-iters", $env:HEAL_ITERS, "--publish-gabarito",
                     "--from", "setjmp")
           if ("${{ inputs.runheal }}" -ne "true") { $args += @("--until", "build") }
           python rexauto.py @args 2>&1 | Tee-Object -FilePath "$env:REXAUTO_WORK\${{ env.REX_PROJECT }}\_pipeline.log"
@@ -831,22 +813,26 @@ jobs:
           }
           Write-Host "register-as-local verified: manifest keys + generated init flags + $marks LOCALIZE_FIX markers"
 
-      - name: Title metadata (name, Title ID, cover)
+      - name: Title metadata (name, Title ID)
         id: meta
         if: always()
         shell: pwsh
         timeout-minutes: 10
         working-directory: rexauto
+        env:
+          CONTAINER: ${{ steps.fetch.outputs.container }}
         run: |
           $game = "$env:REXAUTO_WORK\${{ env.REX_PROJECT }}\game"
           $xex = Get-ChildItem $game -Recurse -Filter default.xex -ErrorAction SilentlyContinue | Select-Object -First 1
           if ($xex) { python tools/title_meta.py "$($xex.FullName)" "${{ runner.temp }}\meta" }
-          else { python tools/title_meta.py "${{ steps.fetch.outputs.container }}" "${{ runner.temp }}\meta" }
+          else { python tools/title_meta.py "$env:CONTAINER" "${{ runner.temp }}\meta" }
 
-      - name: Pack generated port for the APK job
-        if: always()
+      - name: Pack and encrypt generated port for the APK job
+        if: success()
         shell: pwsh
         timeout-minutes: 15
+        env:
+          ISO_URL: ${{ secrets.ISO_URL }}
         run: |
           $port = "$env:REXAUTO_WORK\${{ env.REX_PROJECT }}\port"
           if (-not (Test-Path "$port\generated\default\sources.cmake")) { Write-Host "::error::no generated code -- codegen failed, see logs"; exit 1 }
@@ -858,30 +844,49 @@ jobs:
           Get-ChildItem $port -File -Filter *.toml | Copy-Item -Destination $out
           Get-ChildItem $port -File -Filter *.cmake -ErrorAction SilentlyContinue | Copy-Item -Destination $out
           # sources.cmake is ${CMAKE_CURRENT_LIST_DIR}-relative -> relocatable as-is
-          Compress-Archive -Path "$out\*" -DestinationPath "${{ runner.temp }}\port-src.zip" -Force
-          Copy-Item "${{ runner.temp }}\meta\cover.png" "${{ runner.temp }}\cover.png" -ErrorAction SilentlyContinue
+          $bad = Get-ChildItem $out -Recurse -File | Where-Object { $_.Name -match '^(cover|aurora|hero_bg)(\.|$)|\.(xex|stfs|ipk|iso|bik|wmv|rdpk|xexp|keystore|p12|pem|jks|key|pfx|bin|img|pirs|live|con|dds|ktx|wav|mp3|ogg|png|jpg|jpeg|webp|arc|pak|dat|xbe)$' }
+          if ($bad) { Write-Host "::error::game art/executable in port-src artifact"; $bad | ForEach-Object { Write-Host $_.FullName }; exit 1 }
+          python tools/rexauto/tools/ci_scan_artifacts.py scan "$out" # R40 magic, renames cannot bypass
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $zip = "${{ runner.temp }}\port-src.zip"
+          Compress-Archive -Path "$out\*" -DestinationPath $zip -Force
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          [IO.File]::WriteAllText("${{ runner.temp }}\port-transfer.sha256", $hash, [Text.Encoding]::ASCII)
+          $openssl = (Get-Command openssl -ErrorAction SilentlyContinue).Source
+          if (-not $openssl) { foreach ($candidate in @("C:\Program Files\Git\usr\bin\openssl.exe", "C:\Program Files\Git\mingw64\bin\openssl.exe")) { if (Test-Path $candidate) { $openssl = $candidate; break } } }
+          if (-not $openssl) { Write-Host "::error::openssl not found for encrypted port transfer"; exit 1 }
+          & $openssl enc -aes-256-cbc -salt -pbkdf2 -iter 200000 -in $zip -out "${{ runner.temp }}\port-transfer.zip.enc" -pass env:ISO_URL
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error::encrypted port transfer failed"; exit 1 }
+          Remove-Item -Recurse -Force $out, $zip
+          # R32: no game art leaves the runner as an artifact.
+          Remove-Item "${{ runner.temp }}\meta\cover.png" -ErrorAction SilentlyContinue
 
-      - uses: actions/upload-artifact@v7
-        if: always()
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: success()
         timeout-minutes: 15
         with:
-          name: port-src-${{ env.REX_PROJECT }}
+          name: internal-port-transfer-${{ env.REX_PROJECT }}
           path: |
-            ${{ runner.temp }}/port-src.zip
-            ${{ runner.temp }}/cover.png
+            ${{ runner.temp }}/port-transfer.zip.enc
+            ${{ runner.temp }}/port-transfer.sha256
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
 
+      - name: Redact logs before upload (R40)
+        if: always()
+        shell: pwsh
+        timeout-minutes: 10
+        run: python tools/rexauto/tools/ci_scan_artifacts.py redact-logs "${{ runner.temp }}\logs-redacted" --require "${{ env.REXAUTO_WORK }}\${{ env.REX_PROJECT }}\*.log"
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         timeout-minutes: 10
         with:
           name: logs-windows-${{ env.REX_PROJECT }}
           path: |
-            ${{ env.REXAUTO_WORK }}/${{ env.REX_PROJECT }}/*.log
+            ${{ runner.temp }}/logs-redacted/*.log
           if-no-files-found: ignore
-          retention-days: 14
+          retention-days: 1
 
   # ---------------------------------------------------------------------- apk
   apk:
@@ -901,13 +906,16 @@ jobs:
     # instead of dying anonymously at the job timeout.
     timeout-minutes: 300
     steps:
-      - uses: actions/checkout@v7
-        timeout-minutes: 10
-
-      - name: Checkout rexauto (pinned commit)
-        uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 10
         with:
+          persist-credentials: false
+
+      - name: Checkout rexauto (pinned commit)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 10
+        with:
+          persist-credentials: false
           repository: Player124413/rexauto
           ref: ${{ env.REXAUTO_REF }}
           path: rexauto
@@ -934,9 +942,13 @@ jobs:
           # falls back to the default cacerts). If either ever stops being
           # inert, this is the place that ships it to CI.
           cp -r tools/rexauto/android/. rexauto/android/
+          while IFS= read -r f; do case "$f" in ""|"#"*) continue;; esac; rm -f "rexauto/android/$f"; test ! -e "rexauto/android/$f"; done < tools/overlay-deletions.txt
           cp tools/rexauto/tools/android_sdk.sh rexauto/tools/android_sdk.sh
           # Sanity: the files that must differ from stock are present.
           test -f rexauto/android/app/src/main/java/com/rexauto/port/gamepad/VirtualPadView.java
+          test -f rexauto/android/app/src/main/java/com/rexauto/port/gamepad/PadTheme.java
+          test -f rexauto/android/app/src/main/java/com/rexauto/port/gamepad/PadSettings.java
+          test -f rexauto/android/app/src/main/java/com/rexauto/port/gamepad/PadInputBridge.java
           # (Ronda 4, G-F2.) The M1 app files CMake compiles into libmain.so:
           # without them Gradle fails minutes later instead of here.
           test -f rexauto/android/app/src/main/cpp/col_main.cpp
@@ -973,18 +985,26 @@ jobs:
           df -h
           free -h
 
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         timeout-minutes: 30
         with:
-          name: port-src-${{ env.REX_PROJECT }}
+          name: internal-port-transfer-${{ env.REX_PROJECT }}
           path: ${{ runner.temp }}/in
 
-      - name: Unpack port
+      - name: Decrypt and unpack port
         timeout-minutes: 10
+        env:
+          ISO_URL: ${{ secrets.ISO_URL }}
         run: |
           set -euo pipefail
+          test -n "${ISO_URL:-}"
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in "${{ runner.temp }}/in/port-transfer.zip.enc" -out "${{ runner.temp }}/in/port-src.zip" -pass env:ISO_URL
+          expected="$(tr -d ' \t\r\n' < "${{ runner.temp }}/in/port-transfer.sha256")"
+          actual="$(sha256sum "${{ runner.temp }}/in/port-src.zip" | awk '{print $1}')"
+          test "$actual" = "$expected"
           mkdir -p autoports/${{ env.REX_PROJECT }}/port
           unzip -q "${{ runner.temp }}/in/port-src.zip" -d autoports/${{ env.REX_PROJECT }}/port
+          rm -f "${{ runner.temp }}/in/port-src.zip" "${{ runner.temp }}/in/port-transfer.zip.enc"
           ls autoports/${{ env.REX_PROJECT }}/port
           # (no `ls | head` here: with pipefail a SIGPIPE'd ls fails the step)
           find autoports/${{ env.REX_PROJECT }}/port/generated/default -maxdepth 1 | sed -n '1,12p'
@@ -1006,14 +1026,14 @@ jobs:
             sleep 30
           done
 
-      - uses: actions/setup-java@v6
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         timeout-minutes: 10
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Cache patched ReXGlue SDK
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         timeout-minutes: 30
         id: sdk-cache
         with:
@@ -1024,7 +1044,7 @@ jobs:
           # under the same key as a normal run (only the unconditional
           # re-overlay + the M-5 guard saved normal runs). inputs
           # .xbmovie_probe is a workflow boolean (default false).
-          key: android-sdk-v0.10.0-${{ hashFiles('rexauto/android/patches/*.patch', 'rexauto/tools/android_sdk.sh', 'tools/rexauto/android/patches/*.patch', 'tools/rexauto/tools/android_sdk.sh', 'tools/rexauto/android/sdk/**') }}-probe-${{ inputs.xbmovie_probe }}
+          key: android-sdk-v0.10.0-${{ runner.os }}-${{ runner.arch }}-${{ env.REXAUTO_REF }}-${{ hashFiles('.github/workflows/recompile-android-rexauto.yml', 'rexauto/android/patches/*.patch', 'rexauto/tools/android_sdk.sh', 'tools/rexauto/android/patches/*.patch', 'tools/rexauto/tools/android_sdk.sh', 'tools/rexauto/android/sdk/**') }}-probe-${{ inputs.xbmovie_probe }}
 
       - name: ReXGlue SDK (v0.10.0 + Android patches)
         working-directory: rexauto
@@ -1058,6 +1078,10 @@ jobs:
           # the stock glue by design, same as the SDK files above.
           cp tools/rexauto/android/app/src/main/java/org/libsdl/app/SDLActivity.java rexauto/android/app/src/main/java/org/libsdl/app/SDLActivity.java
           test -f rexauto/android/app/src/main/java/org/libsdl/app/SDLActivity.java
+          # R16: android_sdk.sh also overwrites the tracked Steam BLE
+          # overlay; without this the R15 BLE guards never reach CI.
+          cp tools/rexauto/android/app/src/main/java/org/libsdl/app/HIDDeviceBLESteamController.java rexauto/android/app/src/main/java/org/libsdl/app/HIDDeviceBLESteamController.java
+          grep -q "SteamController.unknown" rexauto/android/app/src/main/java/org/libsdl/app/HIDDeviceBLESteamController.java
 
       - name: Guard tracked SDK files carry their patch hunks (M-5)
         timeout-minutes: 10
@@ -1113,17 +1137,21 @@ jobs:
           grep -n 'REXCVAR_DEFINE_BOOL(xbmovie_probe' "$f"
           echo "xbmovie_probe default set to true for this run (input xbmovie_probe=true)"
 
+      - name: Bridge ANDROID_HOME to env context
+        run: echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV" # R26 env context has no shell vars
       - name: Cache Android CMake + NDK
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         timeout-minutes: 30
         with:
           # (M-4.) cmake 3.31.1 + NDK 27.2.12479018 were re-downloaded from
           # dl.google.com on every run. Fixed key: these versions are pinned
           # in the sdkmanager step below, so the cache only ever holds them.
           path: |
-            ${{ env.ANDROID_HOME }}/cmake
-            ${{ env.ANDROID_HOME }}/ndk
-          key: android-ndk-cmake-${{ runner.os }}-3.31.1-27.2.12479018
+            ${{ env.ANDROID_HOME }}/cmake/3.31.1
+            ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+            ${{ env.ANDROID_HOME }}/platforms/android-35
+            ${{ env.ANDROID_HOME }}/build-tools/35.0.0
+          key: android-ndk-cmake-${{ runner.os }}-${{ runner.arch }}-3.31.1-27.2.12479018-android35-bt35.0.0
 
       - name: Android CMake 3.31.1
         timeout-minutes: 30
@@ -1134,7 +1162,7 @@ jobs:
           # no diagnosis. On a cache hit this is a fast no-op (already
           # installed); on failure the log is shown and the install retried.
           for i in 1 2 3; do
-            if "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "cmake;3.31.1" "ndk;27.2.12479018" > /tmp/sdkmanager.log 2>&1; then
+            if "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "cmake;3.31.1" "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0" > /tmp/sdkmanager.log 2>&1; then
               echo "sdkmanager OK (attempt $i)"
               break
             fi
@@ -1144,23 +1172,16 @@ jobs:
             sleep 30
           done
 
-      - name: Stage assets (title DB, cover, launcher icon)
+      - name: Stage assets (title DB, launcher icon)
         timeout-minutes: 10
         run: |
           set -euo pipefail
           mkdir -p rexauto/android/app/src/main/assets
           cp rexauto/tools/xbox360_titles.json rexauto/android/app/src/main/assets/
-          if [ -f "${{ runner.temp }}/in/cover.png" ]; then
-            cp "${{ runner.temp }}/in/cover.png" rexauto/android/app/src/main/assets/cover.png
-            python3 -m pip install -q "pillow==13.0.0"
-            python3 rexauto/tools/android_icon.py "${{ runner.temp }}/in/cover.png" rexauto/android/app/src/main/res
-          else
-            # (Ronda 4, G-F4.) A missing cover used to fall through silently
-            # to the generic rexauto icon. Warn so the log says why.
-            echo "::warning::cover.png missing in port-src artifact -- the APK will use the generic rexauto icon"
-            python3 -m pip install -q "pillow==13.0.0"
-            python3 rexauto/tools/android_icon.py rexauto/gui/rexauto_icon.png rexauto/android/app/src/main/res
-          fi
+          # R31: launcher APK carries no game art; Aurora comes from
+          # the player's own copy at import time. Generic icon only.
+          python3 -m pip install -q "pillow==13.0.0"
+          python3 rexauto/tools/android_icon.py rexauto/gui/rexauto_icon.png rexauto/android/app/src/main/res
 
       - name: CI signing key (stable, from secret if present)
         timeout-minutes: 10
@@ -1187,15 +1208,11 @@ jobs:
               echo "::error::CI_KEYSTORE_BASE64 is set but CI_KEYSTORE_STORE_PASSWORD / CI_KEYSTORE_KEY_PASSWORD are missing. Create the secrets (see docs/REXAUTo.md section 6) before running."
               exit 1
             fi
-            {
-              echo "CI_KEYSTORE_STORE_PASSWORD=$CI_KEYSTORE_STORE_PASSWORD"
-              echo "CI_KEYSTORE_KEY_PASSWORD=$CI_KEYSTORE_KEY_PASSWORD"
-              echo "CI_KEYSTORE_KEY_ALIAS=${CI_KEYSTORE_KEY_ALIAS:-childoflight<3}"
-            } >> "$GITHUB_ENV"
+            # R20: passwords stay in this step + Gradle step env only.
             # (J-6.) Smoke-check the keystore NOW, not ~20 min later at the
             # Gradle signing step: -storepass is required or keytool prompts
             # and hangs. Also confirms the heart alias is present.
-            keytool -list -keystore ci-release.jks -storepass "$CI_KEYSTORE_STORE_PASSWORD" -alias "${CI_KEYSTORE_KEY_ALIAS:-childoflight<3}" || { echo "::error::keystore smoke check failed: ci-release.jks is corrupt or does not contain alias '${CI_KEYSTORE_KEY_ALIAS:-childoflight<3}' -- check CI_KEYSTORE_BASE64 / CI_KEYSTORE_KEY_ALIAS"; exit 1; }
+            keytool -list -keystore ci-release.jks -storepass:env CI_KEYSTORE_STORE_PASSWORD -alias "${CI_KEYSTORE_KEY_ALIAS:-childoflight<3}" || { echo "::error::keystore smoke check failed: ci-release.jks is corrupt or does not contain alias '${CI_KEYSTORE_KEY_ALIAS:-childoflight<3}' -- check CI_KEYSTORE_BASE64 / CI_KEYSTORE_KEY_ALIAS"; exit 1; }
           else
             # (Ronda 3, auditor B, B-R3-1.) Sin CI_KEYSTORE_BASE64 NO se genera
             # un keystore fresco: la rama antigua lo generaba con contrasena
@@ -1215,19 +1232,17 @@ jobs:
           fi
 
       - name: Cache Gradle dependencies
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         timeout-minutes: 60
         with:
           # (M-4.) Gradle 8.14 + AGP 8.7.3 + Kotlin + all Maven deps were
           # re-downloaded on every run. Keyed on the wrapper + build scripts,
-          # so a Gradle/AGP change invalidates it. Restore-keys fall back to
-          # the newest cache for this OS.
+          # so a Gradle/AGP change invalidates it. Exact key only (R40: no
+          # restore-keys field exists here).
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper/dists
-          key: gradle-${{ runner.os }}-${{ hashFiles('rexauto/android/gradle/wrapper/gradle-wrapper.properties', 'rexauto/android/build.gradle.kts', 'rexauto/android/app/build.gradle.kts', 'rexauto/android/settings.gradle.kts') }}
-          restore-keys: |
-            gradle-${{ runner.os }}-
+          key: gradle-${{ runner.os }}-${{ runner.arch }}-${{ env.REXAUTO_REF }}-${{ hashFiles('.github/workflows/recompile-android-rexauto.yml', 'rexauto/android/gradle/**', 'rexauto/android/**/*.gradle.kts', 'rexauto/android/gradle.properties', 'tools/rexauto/android/**/*.gradle.kts', 'tools/rexauto/android/app/src/main/cpp/CMakeLists.txt', 'tools/rexauto/android/sdk/rexglue-sdk/CMakeLists.txt', 'tools/rexauto/android/sdk/rexglue-sdk/src/core/CMakeLists.txt', 'tools/rexauto/android/sdk/rexglue-sdk/src/filesystem/CMakeLists.txt', 'tools/rexauto/android/sdk/rexglue-sdk/src/ui/CMakeLists.txt', 'tools/rexauto/android/sdk/rexglue-sdk/thirdparty/CMakeLists.txt') }} # R42 cache key covers deps/native
 
       - name: Guard CI versionCode stays below the FULL range (A5-R4-01)
         timeout-minutes: 5
@@ -1251,12 +1266,11 @@ jobs:
         env:
           REX_TITLE: ${{ needs.recompile.outputs.title }}
           REX_TITLE_ID: ${{ needs.recompile.outputs.title_id }}
+          CI_KEYSTORE_STORE_PASSWORD: ${{ secrets.CI_KEYSTORE_STORE_PASSWORD }}
+          CI_KEYSTORE_KEY_PASSWORD: ${{ secrets.CI_KEYSTORE_KEY_PASSWORD }}
+          CI_KEYSTORE_KEY_ALIAS: ${{ secrets.CI_KEYSTORE_KEY_ALIAS }}
         run: |
-          # P1-7: signing credentials (CI_KEYSTORE_STORE_PASSWORD /
-          # CI_KEYSTORE_KEY_PASSWORD / CI_KEYSTORE_KEY_ALIAS) reach Gradle via
-          # GITHUB_ENV, written by the "CI signing key" step above (from the
-          # secrets). Do NOT add a step-level env: mapping here -- the values
-          # come from GITHUB_ENV, and a mapping would only duplicate them.
+          # R20: signing credentials only in this step env.
           set -euo pipefail
           # Hunt 2, P2-6: un Title ID 00000000 (fallback) enmascararia que
           # title_meta.py no produjo nada; la APK rechazaría el juego.
@@ -1275,13 +1289,26 @@ jobs:
 
       - name: Verify APK
         timeout-minutes: 15
+        env:
+          REX_TITLE: ${{ needs.recompile.outputs.title }}
+          REX_TITLE_ID: ${{ needs.recompile.outputs.title_id }}
         run: |
           set -euo pipefail
           APK=rexauto/android/app/build/outputs/apk/release/app-release.apk
-          unzip -l "$APK" > /tmp/apk.txt
+          unzip -Z1 "$APK" > /tmp/apk.txt
           grep -q "lib/arm64-v8a/libmain.so" /tmp/apk.txt || { echo "::error::libmain.so missing"; exit 1; }
           grep -Eq "lib/arm64-v8a/librexgpu-xenos.*\.so" /tmp/apk.txt || { echo "::error::GPU plugin missing"; exit 1; }
           grep -q "assets/xbox360_titles.json" /tmp/apk.txt || { echo "::error::title DB missing"; exit 1; }
+          # R18: launcher APK must never carry game/DLC assets.
+          if grep -Eiq "assets/(game\.stfs|dlc/)|(^|/)(cover|aurora|hero_bg)(\.|$)|\.(xex|ipk|stfs|iso|bik|wmv|rdpk|xexp|arc|pak|dat|xbe)$" /tmp/apk.txt; then
+            echo "::error::game/DLC asset found in launcher APK"; grep -Ei "assets/(game\.stfs|dlc/)|\.(xex|ipk|stfs|iso)" /tmp/apk.txt; exit 1
+          fi
+          APK_BYTES=$(stat -c%s "$APK")
+          if [ "$APK_BYTES" -gt 100663296 ]; then echo "::error::launcher APK too large: $APK_BYTES bytes (>96MiB ceiling)"; exit 1; fi
+          echo "launcher APK size OK: $APK_BYTES bytes, no game/DLC assets"
+          python3 tools/rexauto/tools/ci_scan_artifacts.py scan-zip "$APK" --allow-apk # R40 magic inside APK
+          BAD_ASSETS=$(cat /tmp/apk.txt | grep '^assets/' | grep -Ev '^assets/(xbox360_titles.json)$' || true)
+          if [ -n "$BAD_ASSETS" ]; then echo "::error::unexpected assets in launcher APK: $BAD_ASSETS"; exit 1; fi
           # (Ronda 4, auditor E — R4-E2.) Hard fail, not a warning: without
           # libadrenotools the loader compiles to a no-op (the app
           # CMakeLists only warns when the checkout is missing) and the
@@ -1338,7 +1365,30 @@ jobs:
             echo "::error::APK signed with an unexpected certificate (SHA-256 $ACTUAL_CERT_SHA256, expected heart key $EXPECTED_CERT_SHA256). It would NOT install over previous builds -- check CI_KEYSTORE_BASE64."
             exit 1
           fi
+          CERT_COUNT=$(grep -ac "certificate SHA-256 digest" /tmp/verify.txt || true)
+          if [ "$CERT_COUNT" != "1" ]; then echo "::error::expected exactly 1 signer, found $CERT_COUNT"; exit 1; fi
           echo "APK certificate SHA-256: $ACTUAL_CERT_SHA256 (heart key OK)"
+          # R20: every packaged .so must be 16K-page aligned.
+          mkdir -p /tmp/apk-libs && unzip -oq "$APK" 'lib/arm64-v8a/*.so' -d /tmp/apk-libs
+          _found=0
+          for _so in /tmp/apk-libs/lib/arm64-v8a/*.so; do
+            _found=1
+            readelf -lW "$_so" > /tmp/readelf.txt || { echo "::error::readelf failed on $_so"; exit 1; }
+            _loads=$(awk '$1=="LOAD"{print $NF}' /tmp/readelf.txt)
+            [ -n "$_loads" ] || { echo "::error::no LOAD in $_so"; exit 1; }
+            for _align in $_loads; do
+              _dec=$(( _align )); if [ $(( _dec % 16384 )) -ne 0 ]; then echo "::error::$_so LOAD alignment $_align is not 16K"; exit 1; fi
+            done
+            # R32: gate must not skip silently; use pinned NDK objdump
+            # and match suffixed mnemonics (ldaddal, casp, ldaprb...).
+            _objdump="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objdump"
+            [ -x "$_objdump" ] || _objdump="$(command -v llvm-objdump || true)"
+            [ -n "$_objdump" ] && [ -x "$_objdump" ] || { echo "::error::llvm-objdump missing: ARMv8 gate cannot run"; exit 1; }
+            "$_objdump" -d "$_so" > /tmp/dis.txt || { echo "::error::objdump failed $_so"; exit 1; }
+            if grep -Eq '\b(ldadd|stadd|ldclr|stclr|ldset|stset|ldeor|steor|ldsmax|stsmax|ldsmin|stsmin|ldumax|stumax|ldumin|stumin|cas|swp|ldapr|stllr|udot|sdot|smmla|ummla|usmmla|bfdot|bfmmla|bfcvt|fjcvtzs|crc32|aes|sha1|sha256|sha512|pmull|rdvl|addvl)[a-z0-9]*\b' /tmp/dis.txt; then echo "::error::$_so has post-armv8-a instructions"; exit 1; fi
+          done
+          [ "$_found" = 1 ] || { echo "::error::no .so in APK"; exit 1; }
+          echo "16K page alignment OK"
           # (A5-R7-02, ronda 7.) Verify the BUILT APK's versionCode with
           # aapt2 dump badging: build.gradle.kts used to fall back silently
           # to 1 when -PrexVersionCode was missing (now a hard Gradle
@@ -1353,7 +1403,7 @@ jobs:
           # (aapt2 dies with 141 once grep exits, and pipefail fails the
           # step) -- same lesson as M-13b above (/tmp/apk.txt).
           "$AAPT2" dump badging "$APK" > /tmp/badging.txt || { echo "::error::aapt2 dump badging failed on $APK"; exit 1; }
-          _BADGING="$(grep -a -m1 '^package:' /tmp/badging.txt)" 
+          _BADGING="$(grep -a -m1 '^package:' /tmp/badging.txt)"
           ACTUAL_VERSION_CODE="$(echo "$_BADGING" | sed "s/.*versionCode='\([0-9]*\)'.*/\1/")"
           ACTUAL_VERSION_NAME="$(echo "$_BADGING" | sed "s/.*versionName='\([^']*\)'.*/\1/")"
           if [ "$ACTUAL_VERSION_CODE" != "${{ github.run_number }}" ]; then
@@ -1361,75 +1411,45 @@ jobs:
             exit 1
           fi
           echo "APK versionCode $ACTUAL_VERSION_CODE (== github.run_number) versionName $ACTUAL_VERSION_NAME OK"
+          # R25 permissions/label/launchable gate (startup permissions out)
+          PERMS="$(grep -aE '^uses-permission(-sdk-23)?:' /tmp/badging.txt || true)"
+          if [ "$PERMS" != "uses-permission: name='android.permission.VIBRATE'" ]; then
+            echo "::error::unexpected APK permissions: $PERMS"; exit 1; fi
+          grep -aq "^application-label:'Child of Light'" /tmp/badging.txt || { echo "::error::unexpected APK label"; exit 1; }
+          grep -aq "launchable-activity: name='com.rexauto.port.SetupActivity'" /tmp/badging.txt || { echo "::error::unexpected launchable activity"; exit 1; }
+          if grep -aq "application-debuggable" /tmp/badging.txt; then echo "::error::debuggable APK"; exit 1; fi # R40
+          grep -aq "^package: name='com.rexauto.port'" /tmp/badging.txt || { echo "::error::unexpected package"; exit 1; }
           cp "$APK" "${{ runner.temp }}/${{ env.REX_PROJECT }}-android.apk"
           SIZE=$(stat -c%s "$APK")
           {
-            echo "### ✅ ${{ needs.recompile.outputs.title }} — Android Edition"
+            echo "### ✅ $REX_TITLE — Android Edition"
             echo ""
-            echo "- Title ID: \`${{ needs.recompile.outputs.title_id }}\`"
+            echo "- Title ID: $REX_TITLE_ID"
             echo "- APK: \`${{ env.REX_PROJECT }}-android.apk\` ($((SIZE / 1048576)) MB, arm64-v8a, Vulkan)"
             echo "- Signing certificate SHA-256: \`$ACTUAL_CERT_SHA256\` (heart key)"
             echo ""
-            echo "Install the APK and open it — the game starts directly (no home screen, no Play button since v1.3). Graphics, GPU driver and logs live in the in-game menu (gear on the virtual gamepad)."
+            echo "Install the APK and open the launcher: import your own copy, then JUGAR. Graphics, GPU driver and logs live in Ajustes."
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         timeout-minutes: 60
         with:
           name: ${{ env.REX_PROJECT }}-android-apk
           path: ${{ runner.temp }}/${{ env.REX_PROJECT }}-android.apk
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
 
-      # complete Android project: launcher app + recompiled port sources, ready
-      # to open in Android Studio (SDK + build outputs excluded)
-      - name: Collect project sources
+      - name: Redact native logs before upload (R40)
         timeout-minutes: 10
-        if: always()
-        run: |
-          # (Ronda 4, G-F3.) set -e: a failed rsync used to leave a partial
-          # source-... artifact with exit 0. Only the optional port rsync
-          # below tolerates failure ([ -d ... ] && ...); the two cp's are
-          # required -- the README written in this step tells the user to
-          # build with ./android_sdk.sh, so a failed cp must fail the step
-          # (A5-R4-07: the old `2>/dev/null || true` swallowed both).
-          set -euo pipefail
-          OUT="${{ runner.temp }}/source-${{ env.REX_PROJECT }}"
-          mkdir -p "$OUT"
-          rsync -a --exclude sdk --exclude build --exclude .gradle --exclude '*.jks' rexauto/android/ "$OUT/android/"
-          [ -d "autoports/${{ env.REX_PROJECT }}/port" ] && rsync -a --exclude build "autoports/${{ env.REX_PROJECT }}/port/" "$OUT/port/"
-          cp rexauto/tools/android_sdk.sh "$OUT/"
-          cp -r rexauto/android/patches "$OUT/android/"
-          cat > "$OUT/README.txt" <<EOF2
-          ${{ env.REX_PROJECT }} -- Android project sources
-
-          android/   launcher app (Gradle project)
-          port/      recompiled game (generated C++ + src + *.toml)
-          Build: run ./android_sdk.sh (needs android/sdk), then
-            cd android && ./gradlew assembleRelease -PrexName=${{ env.REX_PROJECT }} \
-              -PrexPortDir=\$PWD/../port -PrexSdkDir=\$PWD/sdk/rexglue-sdk
-          EOF2
-          du -sh "$OUT"
-
-      - name: Upload project sources
-        timeout-minutes: 15
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: source-${{ env.REX_PROJECT }}
-          path: ${{ runner.temp }}/source-${{ env.REX_PROJECT }}
-          compression-level: 9
-          retention-days: 7
-
+        if: failure()
+        run: python3 tools/rexauto/tools/ci_scan_artifacts.py redact-logs "${{ runner.temp }}/logs-android-redacted" --require 'rexauto/android/app/.cxx/**/*.log'
       - name: Upload native build logs on failure
         timeout-minutes: 10
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: logs-android-${{ env.REX_PROJECT }}
           path: |
-            rexauto/android/app/.cxx/**/*.log
-            rexauto/android/app/.cxx/**/CMakeOutput.log
-            rexauto/android/app/.cxx/**/CMakeError.log
+            ${{ runner.temp }}/logs-android-redacted/*.log
           if-no-files-found: ignore
-          retention-days: 14
+          retention-days: 1
