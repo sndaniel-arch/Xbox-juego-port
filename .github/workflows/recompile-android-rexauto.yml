@@ -876,7 +876,14 @@ jobs:
         if: always()
         shell: pwsh
         timeout-minutes: 10
-        run: python tools/rexauto/tools/ci_scan_artifacts.py redact-logs "${{ runner.temp }}\logs-redacted" --require "${{ env.REXAUTO_WORK }}\${{ env.REX_PROJECT }}\*.log"
+        run: |
+          $logs = Get-ChildItem "${{ env.REXAUTO_WORK }}\${{ env.REX_PROJECT }}\*.log" -ErrorAction SilentlyContinue
+          if ($logs) {
+            python tools/rexauto/tools/ci_scan_artifacts.py redact-logs "${{ runner.temp }}\logs-redacted" --require "${{ env.REXAUTO_WORK }}\${{ env.REX_PROJECT }}\*.log"
+          } else {
+            New-Item -ItemType Directory -Force "${{ runner.temp }}\logs-redacted" | Out-Null
+            Set-Content "${{ runner.temp }}\logs-redacted\no-native-logs.log" "No native logs were produced before the failure."
+          }
       - name: Upload logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
