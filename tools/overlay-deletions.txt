@@ -1,0 +1,4 @@
+# Paths relative to rexauto/android removed after overlay (stock must not resurrect)
+app/src/main/assets/hero_bg.jpg
+app/src/main/res/drawable/aurora_hero.xml
+app/src/main/res/drawable/card_status.xml

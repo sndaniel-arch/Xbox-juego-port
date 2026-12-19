@@ -24,6 +24,8 @@
 
 #include "col_dlc_installer.h"
 
+#include <cctype>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -132,19 +134,39 @@ bool InstalledHeaderMatchesPackage(const std::filesystem::path& header_path,
 
 // P1-4: InstallContent has no already-installed guard of its own —
 // without this, every launch would re-extract every package.
+// R42: header alone is not installed; mirror Java hasPayload so an
+// emptied/corrupt installed dir is repaired by re-extract instead
+// of being skipped forever with no UI repair path.
+bool HasInstalledPayload(const std::filesystem::path& dir, int depth = 0) {
+  if (depth > 8) return false;
+  std::error_code ec;
+  for (std::filesystem::directory_iterator it(dir, ec), end;
+       !ec && it != end; it.increment(ec)) {
+    std::error_code ec2;
+    if (it->is_regular_file(ec2) && !ec2) {
+      const auto name = it->path().filename().string();
+      if (name != "__thumbnail.png" && it->file_size(ec2) > 0 && !ec2)
+        return true;
+    } else if (it->is_directory(ec2) && !ec2 &&
+               HasInstalledPayload(it->path(), depth + 1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool IsInstalledMarketplaceContent(const std::filesystem::path& content_root,
                                    uint32_t title_id,
                                    const std::filesystem::path& package_path) {
   // Hunt 4 P1-1: error_code overloads -- the throwing forms would abort
   // the app at startup (uncaught -> std::terminate) on a real stat error.
   std::error_code ec;
-  if (!std::filesystem::is_directory(
-          InstalledMarketplaceContentPath(content_root, title_id,
-                                          package_path),
-          ec) ||
-      ec) {
+  const auto installed_dir = InstalledMarketplaceContentPath(
+      content_root, title_id, package_path);
+  if (!std::filesystem::is_directory(installed_dir, ec) || ec) {
     return false;
   }
+  if (!HasInstalledPayload(installed_dir)) return false; // R42
   const auto header_path = InstalledMarketplaceHeaderPath(
       content_root, title_id, package_path);
   if (!std::filesystem::is_regular_file(header_path, ec) || ec) {
@@ -169,11 +191,19 @@ bool IsContentIdName(const std::string& name) {
     return false;
   }
   for (char c : name) {
-    if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'))) {
+    if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') ||
+          (c >= 'a' && c <= 'f'))) {
       return false;
     }
   }
   return true;
+}
+// R28: canonical uppercase content ID for sets/prune comparisons.
+std::string UpperContentId(std::string name) {
+  for (char& c : name) {
+    if (c >= 'a' && c <= 'f') c = static_cast<char>(c - 'a' + 'A');
+  }
+  return name;
 }
 
 // (Ronda 8, auditor E — R8-E2, mitad nativa de la poda R5-F2.)
@@ -218,7 +248,7 @@ size_t PruneInstalledDlcWithoutSource(
       continue;
     }
     const std::string name = entry.path().filename().string();
-    if (!IsContentIdName(name) || expected.count(name) != 0) {
+    if (!IsContentIdName(name) || expected.count(UpperContentId(name)) != 0) {
       continue;
     }
     std::error_code remove_ec;
@@ -271,13 +301,16 @@ std::vector<std::filesystem::path> DiscoverDlcSourceDirectories(
     dirs.push_back(std::move(dir));
   };
 
+  // R30: Java-verified staged (user_data/dlc) first; first winner
+  // per content_id below, so a corrupt same-size copy elsewhere
+  // cannot shadow it.
+  add_dir(user_data_root / std::string(kDlcDirectoryName));
   const std::string configured_root = REXCVAR_GET(col_dlc_root);
   if (!configured_root.empty()) {
     add_dir(configured_root);
   }
   add_dir(executable_root / std::string(kDlcDirectoryName));
   add_dir(game_data_root / std::string(kDlcDirectoryName));
-  add_dir(user_data_root / std::string(kDlcDirectoryName));
   return dirs;
 }
 
@@ -349,6 +382,7 @@ void InstallDlcPackages(rex::Runtime* runtime) {
     scan_complete = false;
   }
   std::unordered_set<std::string> seen_packages;
+  std::unordered_set<std::string> seen_content_ids; // R30 first winner
   // (Ronda 8, auditor E — R8-E2.) El set esperado para la poda de
   // abajo: content IDs de los paquetes marketplace validos para este
   // titulo encontrados en las fuentes de ESTE lanzamiento. Un DLC
@@ -423,7 +457,9 @@ void InstallDlcPackages(rex::Runtime* runtime) {
       const auto package_path = entry.path();
       // Hunt 4 P2-1: never scan our own staging leftovers -- a .tmp is a
       // byte prefix of its package, so its header reads as valid.
-      if (package_path.extension() == ".tmp") {
+      std::string ext_lower = package_path.extension().string();
+      for (char& c : ext_lower) c = char(std::tolower((unsigned char)c));
+      if (ext_lower == ".tmp" || ext_lower == ".prev" || ext_lower == ".part") {
         continue;
       }
       std::error_code canonical_ec;
@@ -455,7 +491,11 @@ void InstallDlcPackages(rex::Runtime* runtime) {
         // content ID pertenece sin la cabecera, así que ahí no hay
         // nada que proteger (limitación documentada).
         if (IsContentIdName(package_path.filename().string())) {
-          expected_content_ids.insert(package_path.filename().string());
+          std::error_code tomb_ec;
+          auto tomb = runtime->user_data_root().parent_path() /
+                      "dlc-removed" / UpperContentId(package_path.filename().string());
+          if (!std::filesystem::is_regular_file(tomb, tomb_ec))
+            expected_content_ids.insert(UpperContentId(package_path.filename().string()));
           REXLOG_WARN(
               "Skipping DLC candidate with invalid STFS header (keeping its installed copy): {}",
               package_path.string());
@@ -475,7 +515,19 @@ void InstallDlcPackages(rex::Runtime* runtime) {
       // un filtro. Mismo content ID = mismo paquete, así que protegerlo
       // no esconde ningún DLC ajeno.
       const std::string content_id = ContentIdHex(*header);
-      expected_content_ids.insert(content_id);
+      // R7 tombstone: explicit user removal wins over any source
+      // (game/dlc, col_dlc_root). Not in expected set, so the
+      // installed copy is pruned below.
+      {
+        std::error_code tomb_ec;
+        auto tomb = runtime->user_data_root().parent_path() /
+                    "dlc-removed" / content_id;
+        if (std::filesystem::is_regular_file(tomb, tomb_ec)) {
+          REXLOG_INFO("Skipping removed DLC package: {}", content_id);
+          ++skipped_count;
+          continue;
+        }
+      }
       const auto content_type =
           static_cast<rex::system::XContentType>(header->metadata.content_type);
       if (content_type != rex::system::XContentType::kMarketplaceContent) {
@@ -488,7 +540,7 @@ void InstallDlcPackages(rex::Runtime* runtime) {
 
       const uint32_t package_title_id =
           header->metadata.execution_info.title_id;
-      if (package_title_id != 0 && package_title_id != title_id) {
+      if (package_title_id != title_id) { // R30: title_id=0 rejected
         REXLOG_WARN("Skipping DLC package {} for title {:08X}; running title is {:08X}",
                     package_path.filename().string(), package_title_id,
                     title_id);
@@ -496,6 +548,39 @@ void InstallDlcPackages(rex::Runtime* runtime) {
         continue;
       }
 
+      // R30 native whitelist: only the 7 known DLC (same IDs as
+      // DlcAssets.TABLE), 64 MiB cap like Java, first source wins.
+      static const std::unordered_set<std::string> kKnownDlc = {
+          "59AAD9B1F3DD5A03D8EB66466FA476847498EFF4",
+          "83FEB636B64A47F8FEC9EA2A55E254DCE89D00C0",
+          "A199ACED8CEDB007C46061ABA294E05EA2E241EC",
+          "52BFDD521AA72DE41A97B13C656332E79C093DAB",
+          "0811DFC11EC23BE00C74477AC169DA4F77A207C8",
+          "8841A722359BB5191DF248F105C09A57CE9E2619",
+          "10E4CBDC2A9A2F3C60A44FEC0A856A423CC627E4"};
+      if (!kKnownDlc.count(content_id)) {
+        REXLOG_WARN("Skipping unknown DLC package {}", content_id);
+        ++skipped_count;
+        continue;
+      }
+      {
+        std::error_code cap_ec;
+        const auto pkg_size = std::filesystem::file_size(package_path, cap_ec);
+        if (cap_ec || pkg_size == 0 || pkg_size > 64ull * 1024 * 1024) {
+          REXLOG_WARN("Skipping DLC package {} (size cap)", content_id);
+          ++skipped_count;
+          continue;
+        }
+      }
+      // R42: mark seen only after success/already-installed; a
+      // failed first duplicate must not block the good second one.
+      if (seen_content_ids.count(content_id)) {
+        ++skipped_count;
+        continue;
+      }
+      // R28: expected only after type+title validate (invalid source
+      // must not protect a prunable installed copy forever).
+      expected_content_ids.insert(content_id);
       // P1-1: InstallContent uses filename() as the installed folder name,
       // so the staged file must be named by the STFS header content ID (40
       // uppercase hex), not by whatever the dump file was called. Copy
@@ -510,7 +595,7 @@ void InstallDlcPackages(rex::Runtime* runtime) {
       // size differs from the source is re-copied the same way.
       std::filesystem::path staged_path = package_path;
       if (package_path.filename().string() != content_id) {
-        staged_path = package_path.parent_path() / content_id;
+        staged_path = user_dlc_root / content_id;
         std::error_code size_ec;
         const auto source_size =
             std::filesystem::file_size(package_path, size_ec);
@@ -521,14 +606,18 @@ void InstallDlcPackages(rex::Runtime* runtime) {
           continue;
         }
         std::error_code staged_size_ec;
+        // R41/R42: exact-name staged file is normally the Java
+        // MD5-verified copy and a dump duplicate must not overwrite
+        // it -- but a truncated staged file must not block the good
+        // duplicate forever. Same content ID => same package size.
         const bool staged_ok =
             std::filesystem::is_regular_file(staged_path, staged_size_ec) &&
             !staged_size_ec &&
             std::filesystem::file_size(staged_path, staged_size_ec) ==
-                source_size;
+                source_size &&
+            !staged_size_ec;
         if (!staged_ok) {
-          const auto tmp_path =
-              package_path.parent_path() / (content_id + ".tmp");
+          const auto tmp_path = user_dlc_root / (content_id + ".tmp");
           std::error_code copy_ec;
           std::filesystem::copy_file(
               package_path, tmp_path,
@@ -575,7 +664,44 @@ void InstallDlcPackages(rex::Runtime* runtime) {
 
       if (IsInstalledMarketplaceContent(runtime->user_data_root(), title_id,
                                         staged_path)) {
+        // R15: refresh display name in place if language changed since
+        // install; only the 256B name field, never truncate the header.
+        {
+          uint32_t lang = REXCVAR_GET(user_language);
+          auto expected = (lang >= 1 && lang <= 12)
+              ? header->metadata.display_name(
+                    static_cast<rex::system::XLanguage>(lang))
+              : std::u16string();
+          if (expected.empty())
+            expected = header->metadata.display_name(
+                rex::system::XLanguage::kEnglish);
+          if (!expected.empty()) {
+            rex::system::xam::XCONTENT_AGGREGATE_DATA current;
+            auto* cm = runtime->kernel_state()->content_manager();
+            if (cm && XSUCCEEDED(cm->ReadContentHeaderFile(
+                    content_id, 0, title_id,
+                    rex::system::xam::XContentType::kMarketplaceContent,
+                    current)) &&
+                current.display_name() != expected) {
+              rex::system::xam::XCONTENT_AGGREGATE_DATA patched = current;
+              patched.set_display_name(expected);
+              auto header_path = InstalledMarketplaceHeaderPath(
+                  runtime->user_data_root(), title_id, staged_path);
+              if (auto* f = rex::filesystem::OpenFile(header_path, "r+b")) {
+                long off = long(offsetof(
+                    rex::system::xam::XCONTENT_DATA, display_name_raw));
+                if (std::fseek(f, off, SEEK_SET) == 0) {
+                  std::fwrite(patched.display_name_raw.uint, 1,
+                              sizeof(patched.display_name_raw), f);
+                  std::fflush(f);
+                }
+                std::fclose(f);
+              }
+            }
+          }
+        }
         REXLOG_INFO("DLC package already installed: {}", content_id);
+        seen_content_ids.insert(content_id); // R42 success marks seen
         ++skipped_count;
         continue;
       }
@@ -585,6 +711,7 @@ void InstallDlcPackages(rex::Runtime* runtime) {
                               ->content_manager()
                               ->InstallContent(staged_path);
       if (result == 0) {
+        seen_content_ids.insert(content_id); // R42 success marks seen
         ++installed_count;
         REXLOG_INFO("Installed DLC package: {}", content_id);
       } else {

@@ -36,6 +36,7 @@
 #include <jni.h>
 
 #include <algorithm>
+#include <cmath>
 #include <mutex>
 
 #include <rex/logging.h>
@@ -56,13 +57,19 @@ constexpr Uint16 kProductId = 0x028E;
 std::mutex g_mutex;
 SDL_Joystick* g_joystick = nullptr;
 SDL_JoystickID g_instance = 0;
+// R32 pre-attach cache: input during load replays at attach.
+bool g_buttons[kNumButtons] = {};
+bool g_subsystem_inited = false; // R33 pair Init/Quit
+Sint16 g_axes[kNumAxes] = {0, 0, 0, 0, -32768, -32768};
 
 Sint16 StickRaw(float value) {
+  if (!std::isfinite(value)) value = 0.0f; // R32 NaN guard
   return static_cast<Sint16>(
       std::lround(std::clamp(value, -1.0f, 1.0f) * 32767.0f));
 }
 
 Sint16 TriggerRaw(float value) {
+  if (!std::isfinite(value)) value = 0.0f; // R32 NaN guard
   // Raw axis range is [-32768, 32767]; the gamepad layer maps that linearly
   // onto trigger outputs [0, 32767] (see file comment).
   return static_cast<Sint16>(
@@ -75,11 +82,13 @@ bool AttachLocked() {
   }
   // The gamepad subsystem pulls the joystick subsystem in with it.
   if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
+    // R33: no refcount taken on failure
     REXLOG_ERROR("virtual gamepad: SDL_InitSubSystem(SDL_INIT_GAMEPAD) failed: {}",
                  SDL_GetError());
     return false;
   }
 
+  g_subsystem_inited = true;
   SDL_VirtualJoystickDesc desc;
   SDL_INIT_INTERFACE(&desc);
   desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
@@ -95,6 +104,7 @@ bool AttachLocked() {
   if (!g_instance) {
     REXLOG_ERROR("virtual gamepad: SDL_AttachVirtualJoystick failed: {}",
                  SDL_GetError());
+    SDL_QuitSubSystem(SDL_INIT_GAMEPAD); g_subsystem_inited = false;
     return false;
   }
   g_joystick = SDL_OpenJoystick(g_instance);
@@ -103,8 +113,14 @@ bool AttachLocked() {
                  SDL_GetError());
     SDL_DetachVirtualJoystick(g_instance);
     g_instance = 0;
+    SDL_QuitSubSystem(SDL_INIT_GAMEPAD); g_subsystem_inited = false;
     return false;
   }
+  // R32: replay pre-attach cache (rest values if untouched).
+  for (int b = 0; b < kNumButtons; ++b)
+    SDL_SetJoystickVirtualButton(g_joystick, b, g_buttons[b]);
+  for (int a = 0; a < kNumAxes; ++a)
+    SDL_SetJoystickVirtualAxis(g_joystick, a, g_axes[a]);
   REXLOG_INFO("virtual gamepad: attached (instance {}, {} buttons, {} axes)",
               static_cast<unsigned>(g_instance), kNumButtons, kNumAxes);
   return true;
@@ -115,6 +131,19 @@ bool AttachLocked() {
 bool EnsureVirtualPadAttached() {
   std::lock_guard<std::mutex> guard(g_mutex);
   return AttachLocked();
+}
+
+// R33: detach on exit so a second RunAndroidApp in this process gets a
+// fresh SDL_EVENT_GAMEPAD_ADDED and no stale held input replays.
+void DetachVirtualPad() {
+  std::lock_guard<std::mutex> guard(g_mutex);
+  if (g_joystick) { SDL_CloseJoystick(g_joystick); g_joystick = nullptr; }
+  if (g_instance) { SDL_DetachVirtualJoystick(g_instance); g_instance = 0; }
+  for (int b = 0; b < kNumButtons; ++b) g_buttons[b] = false;
+  g_axes[0] = g_axes[1] = g_axes[2] = g_axes[3] = 0;
+  g_axes[4] = g_axes[5] = -32768;
+  if (g_subsystem_inited) { SDL_QuitSubSystem(SDL_INIT_GAMEPAD); g_subsystem_inited = false; }
+  REXLOG_INFO("virtual gamepad: detached");
 }
 
 }  // namespace rexport::gamepad
@@ -129,10 +158,9 @@ JNIEXPORT void JNICALL
 Java_com_rexauto_port_gamepad_PadInputBridge_nativeSetButton(
     JNIEnv* /*env*/, jclass /*clazz*/, jint button, jboolean down) {
   std::lock_guard<std::mutex> guard(rexport::gamepad::g_mutex);
-  if (!rexport::gamepad::g_joystick || button < 0 ||
-      button >= rexport::gamepad::kNumButtons) {
-    return;
-  }
+  if (button < 0 || button >= rexport::gamepad::kNumButtons) return;
+  rexport::gamepad::g_buttons[button] = down == JNI_TRUE; // R32 cache
+  if (!rexport::gamepad::g_joystick) return;
   SDL_SetJoystickVirtualButton(rexport::gamepad::g_joystick,
                                static_cast<int>(button), down == JNI_TRUE);
   return;
@@ -142,14 +170,15 @@ JNIEXPORT void JNICALL
 Java_com_rexauto_port_gamepad_PadInputBridge_nativeSetStick(
     JNIEnv* /*env*/, jclass /*clazz*/, jint stick, jfloat x, jfloat y) {
   std::lock_guard<std::mutex> guard(rexport::gamepad::g_mutex);
-  if (!rexport::gamepad::g_joystick || stick < 0 || stick > 1) {
-    return;
-  }
+  if (stick < 0 || stick > 1) return;
   const int base = (stick == 0) ? 0 : 2;
+  rexport::gamepad::g_axes[base + 0] = rexport::gamepad::StickRaw(x);
+  rexport::gamepad::g_axes[base + 1] = rexport::gamepad::StickRaw(y);
+  if (!rexport::gamepad::g_joystick) return;
   SDL_SetJoystickVirtualAxis(rexport::gamepad::g_joystick, base + 0,
-                             rexport::gamepad::StickRaw(x));
+                             rexport::gamepad::g_axes[base + 0]);
   SDL_SetJoystickVirtualAxis(rexport::gamepad::g_joystick, base + 1,
-                             rexport::gamepad::StickRaw(y));
+                             rexport::gamepad::g_axes[base + 1]);
   return;
 }
 
@@ -157,12 +186,12 @@ JNIEXPORT void JNICALL
 Java_com_rexauto_port_gamepad_PadInputBridge_nativeSetTrigger(
     JNIEnv* /*env*/, jclass /*clazz*/, jint trigger, jfloat value) {
   std::lock_guard<std::mutex> guard(rexport::gamepad::g_mutex);
-  if (!rexport::gamepad::g_joystick || trigger < 0 || trigger > 1) {
-    return;
-  }
+  if (trigger < 0 || trigger > 1) return;
   const int axis = (trigger == 0) ? 4 : 5;
+  rexport::gamepad::g_axes[axis] = rexport::gamepad::TriggerRaw(value);
+  if (!rexport::gamepad::g_joystick) return;
   SDL_SetJoystickVirtualAxis(rexport::gamepad::g_joystick, axis,
-                             rexport::gamepad::TriggerRaw(value));
+                             rexport::gamepad::g_axes[axis]);
   return;
 }
 

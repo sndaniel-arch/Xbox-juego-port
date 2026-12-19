@@ -104,7 +104,7 @@ void CrashDump() {
     //     "Hard crash: the memory system crashed while dumping a crash dump.");
     return;
   }
-  active_memory_->DumpMap();
+  if (active_memory_) active_memory_->DumpMap(); // R40 teardown crash
   --in_crash_dump;
 }
 
@@ -556,6 +556,7 @@ bool Memory::AddVirtualMappedRange(uint32_t virtual_address, uint32_t mask, uint
   // required because callers describe these windows with mask-style sizes such
   // as 0xFFFF, which is one byte short of 64 KB and therefore never a multiple
   // of the 16 KB host page on Apple Silicon.
+  if (!mmio_handler_) return false; // R40 before NoAccess protect
   const size_t host_page_size = rex::memory::page_size();
   uint8_t* const range_start = TranslateVirtual(virtual_address);
   uint8_t* const aligned_start = reinterpret_cast<uint8_t*>(
@@ -569,11 +570,18 @@ bool Memory::AddVirtualMappedRange(uint32_t virtual_address, uint32_t mask, uint
   }
   // The MMIO registration keeps the caller's original size - only the host
   // reservation is rounded.
-  return mmio_handler_->RegisterRange(virtual_address, mask, size, context, read_callback,
-                                      write_callback);
+  if (!mmio_handler_->RegisterRange(virtual_address, mask, size, context, read_callback,
+                                      write_callback)) {
+    // R40 restore access: failed MMIO must not leave unserviced NoAccess.
+    rex::memory::AllocFixed(aligned_start, aligned_length, rex::memory::AllocationType::kCommit,
+                            rex::memory::PageAccess::kReadWrite);
+    return false;
+  }
+  return true;
 }
 
 runtime::MMIORange* Memory::LookupVirtualMappedRange(uint32_t virtual_address) {
+  if (!mmio_handler_) return nullptr; // R39
   return mmio_handler_->LookupRange(virtual_address);
 }
 

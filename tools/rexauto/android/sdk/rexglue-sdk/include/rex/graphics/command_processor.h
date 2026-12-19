@@ -15,6 +15,7 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <condition_variable>
 #include <mutex>
 #include <queue>
 #include <string>
@@ -287,6 +288,9 @@ class CommandProcessor {
   // processor worker reads this flag. Same pattern as
   // XmaDecoder::paused_ in the audio subsystem.
   std::atomic<bool> paused_ = false;
+  // R36 park without lost wakeup (Suspend/Resume race).
+  std::mutex pause_mutex_;
+  std::condition_variable pause_cv_;
 
   // By default (such as for tools), post-processing is disabled.
   // "Desired" is for the external thread managing the post-processing effect.

@@ -408,7 +408,7 @@ bool VulkanPipelineCache::Initialize() {
                 rex::big_core::ResolveBigCoreMask(0), "Vulkan Pipelines");
             CreationThread(i);
           });
-      assert_not_null(creation_thread);
+      if (!creation_thread) continue; // R41 degrade to fewer/sync
       creation_thread->set_name("Vulkan Pipelines");
       creation_threads_.push_back(std::move(creation_thread));
     }
@@ -903,7 +903,7 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
                   rex::big_core::ResolveBigCoreMask(0), "Vulkan Pipelines");
               creation_worker();
             });
-        assert_not_null(creation_thread);
+        if (!creation_thread) { creation_worker(); continue; } // R41 inline drain
         creation_thread->set_name("Vulkan Pipelines");
         creation_threads.push_back(std::move(creation_thread));
       }
@@ -943,8 +943,7 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
   storage_write_flush_pipelines_ = false;
   storage_write_thread_shutdown_ = false;
   storage_write_thread_ = rex::thread::Thread::Create({}, [this]() { StorageWriteThread(); });
-  assert_not_null(storage_write_thread_);
-  storage_write_thread_->set_name("Vulkan Storage writer");
+  if (storage_write_thread_) storage_write_thread_->set_name("Vulkan Storage writer"); // R41 queues drop bounded
 
   // (Caza ronda 5, auditor C, R5-C1.) Persist the driver pipeline cache now
   // that the (blocking) preload is complete. Until now the only save ran in

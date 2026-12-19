@@ -76,7 +76,7 @@ public final class GpuDriver {
         // and hide the driver dialog on an Adreno phone. The needles are
         // ASCII identifiers, not user text.
         String hw = (Build.HARDWARE + " " + Build.BOARD + " " + soc).toLowerCase(Locale.ROOT);
-        return hw.contains("qcom") || hw.contains("qualcomm") || hw.contains("msm") || hw.contains("sm8") || hw.contains("sm7") || hw.contains("sm6") || hw.contains("sdm") || hw.contains("kona") || hw.contains("lahaina") || hw.contains("taro") || hw.contains("kalama") || hw.contains("pineapple") || hw.contains("sun");
+        return hw.contains("qcom") || hw.contains("qualcomm") || hw.contains("msm") || hw.contains("sm8") || hw.contains("sm7") || hw.contains("sm6") || hw.contains("sdm") || hw.contains("kona") || hw.contains("lahaina") || hw.contains("taro") || hw.contains("kalama") || hw.contains("pineapple") || hw.matches(".*(^|[^a-z])sun([^a-z]|$).*");
     }
 
     /**
@@ -99,9 +99,10 @@ public final class GpuDriver {
     public static boolean isMali() {
         String soc = Build.VERSION.SDK_INT >= 31 ? (Build.SOC_MANUFACTURER + " " + Build.SOC_MODEL) : "";
         String hw = (Build.HARDWARE + " " + Build.BOARD + " " + soc).toLowerCase(Locale.ROOT);
+        if (hw.contains("xclipse") || hw.contains("powervr") || hw.contains("imagination")) return false;
         if (hw.contains("mali")) return true;
         if (hw.contains("mt67") || hw.contains("mt68") || hw.contains("mt69")) return true; // MediaTek Helio/Dimensity
-        if (hw.contains("exynos") || hw.contains("tensor") || hw.contains("gs20") || hw.contains("gs10")) return true;
+        // R21: Exynos/Tensor may be Xclipse/PowerVR; do not claim Mali from SoC alone.
         if (hw.contains("kirin") || hw.contains("hi36")) return true;
         if (hw.contains("ums") || hw.contains("unisoc")) return true; // Unisoc (ums512, ums9230)
         if (hw.contains("rk35") || hw.contains("rockchip")) return true; // Rockchip (rk3588, rk3566)
@@ -119,7 +120,8 @@ public final class GpuDriver {
 
     /** A custom Vulkan driver can be attempted on this device (Adreno, Mali, or unknown). */
     public static boolean supportsCustomDriver() {
-        return !isKnownUnsupportedGpu();
+        // R21: unknown GPU (Xclipse etc.) gets honest not-supported path.
+        return isAdreno() || isMali();
     }
 
     /**
@@ -175,8 +177,10 @@ public final class GpuDriver {
     public static boolean isPanvk(Info info) {
         if (info == null) return false;
         if ("panvk".equals(familyOfLibrary(info.library))) return true;
-        if (containsPanvk(info.name) || containsPanvk(info.vendor)
-                || containsPanvk(info.description)) return true;
+        // R17: text-only PanVK signal only relaxes on Mali; a Turnip
+        // zip mislabelled PanVK on Adreno must not relax the feature.
+        if (isMali() && (containsPanvk(info.name) || containsPanvk(info.vendor)
+                || containsPanvk(info.description))) return true;
         if ("turnip".equals(familyOfLibrary(info.library)) && isMali()) return true;
         return false;
     }
@@ -204,8 +208,7 @@ public final class GpuDriver {
      * returns null; driverConfigExists() covers that case for the guards.
      */
     public String selected() {
-        String slug = prefs.getString("selected", null);
-        if (slug != null) return slug;
+        // R10: driver.txt is what native loads; it wins over prefs.
         File f = configFile();
         if (!f.isFile()) return null;
         try (BufferedReader r = new BufferedReader(new FileReader(f))) {
@@ -213,7 +216,9 @@ public final class GpuDriver {
             if (line == null) return null;
             int slash = line.indexOf('/');
             String s = (slash >= 0 ? line.substring(0, slash) : line).trim();
-            return s.isEmpty() ? null : s;
+            if (s.isEmpty() || s.equals(".") || s.equals("..")
+                    || !s.matches("[A-Za-z0-9._-]+")) return null;
+            return s;
         } catch (Exception e) {
             return null;
         }
@@ -227,13 +232,20 @@ public final class GpuDriver {
         File[] dirs = root().listFiles(File::isDirectory);
         if (dirs == null) return out;
         for (File d : dirs) {
-            if (d.getName().equals("tmp")) continue;
+            if (d.getName().equals("tmp") || d.getName().contains(".backup-") || d.getName().contains(".trash-")) continue; // R15: half-removed driver must not reappear
             Info i = readMeta(d);
             if (i != null) out.add(i);
         }
+        out.sort(java.util.Comparator.comparing((Info i) -> i.name.toLowerCase(Locale.ROOT))
+                .thenComparing(i -> i.slug)); // R32 stable list
         return out;
     }
 
+    private static String cleanMeta(String s) { // R31 bounded one-line UI text
+        if (s == null) return "";
+        s = s.replaceAll("[\\r\\n\\t]+", " ").trim();
+        return s.length() > 80 ? s.substring(0, 80) : s;
+    }
     private Info readMeta(File dir) {
         File meta = new File(dir, "meta.json");
         if (!meta.isFile()) return null;
@@ -258,8 +270,10 @@ public final class GpuDriver {
             if (lib.isEmpty() || lib.contains("/") || lib.contains("\\")
                     || lib.equals(".") || lib.equals("..")
                     || !new File(dir, lib).isFile()) return null;
-            return new Info(dir.getName(), j.optString("name", dir.getName()), j.optString("description", ""), lib,
-                    j.optString("vendor", ""), j.optString("driverVersion", j.optString("version", "")));
+            return new Info(dir.getName(), cleanMeta(j.optString("name", dir.getName())),
+                    cleanMeta(j.optString("description", "")), lib,
+                    cleanMeta(j.optString("vendor", "")),
+                    cleanMeta(j.optString("driverVersion", j.optString("version", ""))));
         } catch (Exception e) {
             return null;
         }
@@ -267,6 +281,12 @@ public final class GpuDriver {
 
     /** Unpack a driver zip picked with SAF. Returns the installed driver. */
     public Info importZip(ContentResolver cr, Uri uri, String displayName) throws IOException {
+        return importZip(cr, uri, displayName, null, null);
+    }
+    /** R15: cancellable import (poll stream + token checked per chunk). */
+    public Info importZip(ContentResolver cr, Uri uri, String displayName,
+            java.util.function.BooleanSupplier cancelled,
+            android.os.CancellationSignal signal) throws IOException {
         // (Ronda 9, auditor A - R9-A1.) onDriverPicked lanza un hilo
         // "import-driver" POR PICK, sin serializar: dos picks seguidos
         // solapaban sus importZip(). El segundo borraba el tmp del
@@ -282,12 +302,14 @@ public final class GpuDriver {
         // select() posterior de onDriverPicked (tmp+rename atomico).
         // El cuerpo no se reindenta: vive en importZipLocked().
         synchronized (IMPORT_LOCK) {
-            return importZipLocked(cr, uri, displayName);
+            return importZipLocked(cr, uri, displayName, cancelled, signal);
         }
     }
 
     /** Cuerpo de importZip; llamar solo bajo IMPORT_LOCK (ver arriba). */
-    private Info importZipLocked(ContentResolver cr, Uri uri, String displayName) throws IOException {
+    private Info importZipLocked(ContentResolver cr, Uri uri, String displayName,
+            java.util.function.BooleanSupplier cancelled,
+            android.os.CancellationSignal signal) throws IOException {
         // (Ronda 7, auditor F — R7-F6.) Un proceso muerto a mitad de un
         // import dejaba su import_<millis>/ huesped: installed() lo salta
         // (sin meta.json) pero nadie lo borraba nunca, asi que cada import
@@ -311,28 +333,104 @@ public final class GpuDriver {
         // (abajo), asi que ningun driver nuevo puede llevarlo.
         File[] stale = root().listFiles(f -> f.isDirectory() && f.getName().startsWith("import_") && readMeta(f) == null);
         if (stale != null) for (File s : stale) deleteTree(s);
+        File[] orphans = root().listFiles(f -> f.getName().contains(".backup-") || f.getName().contains(".trash-"));
+        if (orphans != null) for (File s : orphans) {
+            // R42: a backup may be the only copy of the selected
+            // driver after death mid-swap; restore/keep it, never
+            // delete it before a new import succeeds.
+            String n = s.getName();
+            int bi = n.indexOf(".backup-");
+            if (bi > 0) {
+                String slug0 = n.substring(0, bi);
+                File dest0 = new File(root(), slug0);
+                if (!dest0.exists() && slug0.equals(selected())) {
+                    if (s.renameTo(dest0)) continue;
+                    continue; // keep sole copy for manual/next retry
+                }
+            }
+            deleteTree(s);
+        }
         File tmp = new File(root(), "import_" + System.currentTimeMillis());
         if (!tmp.mkdirs() && !tmp.isDirectory()) throw new IOException("mkdir " + tmp);
         List<String> sos = new ArrayList<>();
         boolean hasMeta = false;
-        try (InputStream raw = requireOpenStream(cr, uri, displayName);
+        try (InputStream raw = requireOpenStream(cr, uri, displayName, cancelled, signal);
              ZipInputStream zip = new ZipInputStream(new BufferedInputStream(raw))) {
             ZipEntry e;
-            long total = 0;
+            long total = 0; long written = 0; // R31 space counts written only
+            java.util.Map<String, Boolean> seenNames = new java.util.HashMap<>(); // R32 name->arm64
+            long free = new android.os.StatFs(tmp.getAbsolutePath()).getAvailableBytes();
+            int zipEntries = 0;
             while ((e = zip.getNextEntry()) != null) {
-                if (e.isDirectory()) continue;
+                if (++zipEntries > 4096) throw new IOException("driver zip has too many entries");
+                if (e.isDirectory()) {
+                    byte[] drain = new byte[1 << 16]; int dn;
+                    while ((dn = zip.read(drain)) != -1) {
+                        total += dn;
+                        if (cancelled != null && cancelled.getAsBoolean()) throw new ImportCancelled();
+                        if (total > (512L << 20)) throw new IOException("driver zip too large");
+                    }
+                    continue;
+                }
                 // flatten: driver packs are flat, but some are zipped inside a folder
-                String name = e.getName().replace('\\', '/');
-                name = name.substring(name.lastIndexOf('/') + 1);
-                if (name.isEmpty() || name.startsWith(".")) continue;
-                if (!(name.endsWith(".so") || name.equals("meta.json"))) continue;
-                File out = new File(tmp, name);
+                String entryPath = e.getName().replace('\\', '/');
+                String name = entryPath.substring(entryPath.lastIndexOf('/') + 1);
+                boolean arm64Path = entryPath.contains("arm64-v8a") || entryPath.contains("aarch64");
+                boolean otherAbi = entryPath.contains("armeabi") || entryPath.contains("x86");
+                if (name.isEmpty() || name.startsWith(".")) {
+                    byte[] drain = new byte[1 << 16]; int dn;
+                    while ((dn = zip.read(drain)) != -1) {
+                        total += dn;
+                        if (cancelled != null && cancelled.getAsBoolean()) throw new ImportCancelled();
+                        if (total > (512L << 20)) throw new IOException("driver zip too large");
+                    }
+                    continue;
+                }
+                if (!(name.toLowerCase(Locale.ROOT).endsWith(".so") || name.equalsIgnoreCase("meta.json"))) {
+                    // R9: skipped entries still inflate; drain with the
+                    // same cap or a GB-sized irrelevant entry hangs the
+                    // import forever with the guard held.
+                    byte[] drain = new byte[1 << 16];
+                    int dn;
+                    while ((dn = zip.read(drain)) != -1) {
+                        total += dn;
+                        if (cancelled != null && cancelled.getAsBoolean()) throw new ImportCancelled();
+                        if (total > (512L << 20)) throw new IOException("driver zip too large");
+                    }
+                    continue;
+                }
+                // R32 multi-ABI packs: keep arm64, drain other ABI dup.
+                Boolean prevArm64 = seenNames.get(name.toLowerCase(Locale.ROOT));
+                if (prevArm64 != null && otherAbi && !arm64Path) {
+                    byte[] drain = new byte[1 << 16]; int dn;
+                    while ((dn = zip.read(drain)) != -1) {
+                        total += dn;
+                        if (cancelled != null && cancelled.getAsBoolean()) throw new ImportCancelled();
+                        if (total > (512L << 20)) throw new IOException("driver zip too large");
+                    }
+                    continue;
+                }
+                if (prevArm64 != null && !(arm64Path && !prevArm64))
+                    throw new IOException("duplicate file in driver zip: " + name);
+                seenNames.put(name.toLowerCase(Locale.ROOT), arm64Path);
+                boolean replacing = prevArm64 != null;
+                // R41: META.JSON is accepted, so store canonical name.
+                File out = new File(tmp, name.equalsIgnoreCase("meta.json") ? "meta.json" : name);
                 try (OutputStream os = new FileOutputStream(out)) {
                     byte[] buf = new byte[1 << 16];
                     int n;
-                    while ((n = zip.read(buf)) > 0) { os.write(buf, 0, n); total += n; if (total > (512L << 20)) throw new IOException("driver zip too large"); }
+                    while ((n = zip.read(buf)) != -1) {
+                        total += n; written += n;
+                        if (cancelled != null && cancelled.getAsBoolean()) throw new ImportCancelled();
+                        if (total > (512L << 20)) throw new IOException("driver zip too large");
+                        if (written > free - (16L << 20)) throw new IOException("not enough free space for driver");
+                        os.write(buf, 0, n);
+                    }
+                    os.flush();
+                    if (os instanceof FileOutputStream)
+                        ((FileOutputStream) os).getFD().sync();
                 }
-                if (name.equals("meta.json")) hasMeta = true; else sos.add(name);
+                if (name.equalsIgnoreCase("meta.json")) hasMeta = true; else if (!replacing) sos.add(name);
             }
         } catch (IOException | RuntimeException e) {
             // (Ronda 4, R4-G2.) The catch used to be IOException-only, so a
@@ -353,8 +451,22 @@ public final class GpuDriver {
             } catch (Exception e) { throw new IOException(e); }
         }
         Info info = readMeta(tmp);
-        if (info == null) { deleteTree(tmp); throw new IOException(ctx.getString(R.string.err_driver_zip, displayName)); }
+        if (info == null || !isAarch64Elf(new File(tmp, info.library))) {
+            deleteTree(tmp);
+            throw new IOException(ctx.getString(R.string.err_driver_zip, displayName));
+        }
         String slug = info.name.replaceAll("[^A-Za-z0-9._-]+", "_");
+        // R11: truncate + content hash suffix: "PanVK v1" vs "PanVK_v1"
+        // must not collide and silently delete each other; a 1 MB name
+        // must not become a 1 MB slug.
+        if (slug.length() > 40) slug = slug.substring(0, 40);
+        try {
+            byte[] h = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest((info.name + "|" + info.version + "|" + info.library + "|" + sha256File(new File(tmp, info.library), cancelled))
+                            .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            slug = slug + "-" + String.format("%02x%02x%02x%02x%02x%02x%02x%02x", h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        } catch (ImportCancelled e) { deleteTree(tmp); throw e; } // R42 never swallow cancel
+          catch (Exception ignored) { }
         // (Ronda 4, R4-G1.) "." and ".." survive the filter above, and
         // dest = new File(root(), "..") is the app files dir itself:
         // deleteTree(dest) below would wipe every installed driver (and
@@ -372,12 +484,37 @@ public final class GpuDriver {
         // no pueda renombrar sobre ella) y "driver.txt.tmp" es la
         // escritura en curso de esa misma config. Los tres caen al
         // slug plano "driver", como "." / "..".
-        if (slug.isEmpty() || slug.equals(".") || slug.equals("..") || slug.equals("tmp") ||
+        if (slug.contains("/") || slug.contains("\\") || slug.isEmpty() || slug.equals(".") || slug.equals("..") || slug.equals("tmp") ||
             slug.equals("driver.txt") || slug.equals("driver.txt.tmp") ||
-            slug.startsWith("import_")) slug = "driver";
+            slug.startsWith("import_")) slug = "driver-" + slug;
+        // R11: permissions on tmp BEFORE the rename swap, so a
+        // permission failure cannot leave the new driver installed
+        // while the UI reports the import failed.
+        File[] tmpFiles = tmp.listFiles();
+        if (tmpFiles != null) for (File f : tmpFiles) {
+            if (!f.setReadable(true, true) || !f.setExecutable(true, true)) {
+                deleteTree(tmp);
+                throw new IOException("could not set driver permissions");
+            }
+            f.setWritable(false, false);
+        }
+        // R17: last cancel check before the point of no return swap.
+        if (cancelled != null && cancelled.getAsBoolean()) {
+            deleteTree(tmp); throw new ImportCancelled();
+        }
         File dest = new File(root(), slug);
-        if (dest.exists()) deleteTree(dest);
-        if (!tmp.renameTo(dest)) { deleteTree(tmp); throw new IOException("rename " + tmp + " -> " + dest); }
+        File backup = new File(root(), slug + ".backup-" + System.currentTimeMillis());
+        boolean hadDest = dest.exists();
+        if (hadDest && !dest.renameTo(backup)) {
+            deleteTree(tmp);
+            throw new IOException("could not replace driver " + slug);
+        }
+        if (!tmp.renameTo(dest)) {
+            if (hadDest) backup.renameTo(dest);
+            deleteTree(tmp);
+            throw new IOException("rename " + tmp + " -> " + dest);
+        }
+        if (hadDest) deleteTree(backup);
         // dlopen() needs the files to be non-writable by others; files dir is private already,
         // but make sure the .so is readable + executable for the loader.
         // (Ronda 5, auditor F — R5-F3.) File.listFiles() devuelve null ante
@@ -385,8 +522,6 @@ public final class GpuDriver {
         // fallo aqui tiraba NPE y el import se reportaba como fallido para
         // un driver que SI quedo instalado. installed() (:137) ya lo
         // comprueba; este era el unico bucle sin el guard.
-        File[] installed = dest.listFiles();
-        if (installed != null) for (File f : installed) { f.setReadable(true, false); f.setExecutable(true, false); }
         return readMeta(dest);
     }
 
@@ -399,10 +534,16 @@ public final class GpuDriver {
      * IOException with the real message, so the existing catch cleans up
      * and the caller shows it. (Ronda 4, R4-G2.)
      */
-    private static InputStream requireOpenStream(ContentResolver cr, Uri uri, String displayName) throws IOException {
-        InputStream raw = cr.openInputStream(uri);
-        if (raw == null) throw new IOException("no se pudo abrir " + displayName);
-        return raw;
+    private static InputStream requireOpenStream(ContentResolver cr, Uri uri, String displayName,
+            java.util.function.BooleanSupplier cancelled,
+            android.os.CancellationSignal signal) throws IOException {
+        // R15: poll stream so a hung pipe provider can be cancelled.
+        try { return SafPollInputStream.open(cr, uri, cancelled, signal); }
+        catch (ImportCancelled e) { throw e; }
+        catch (IOException e) {
+            if (cancelled != null && cancelled.getAsBoolean()) throw new ImportCancelled();
+            throw new IOException("no se pudo abrir " + displayName + ": " + e.getMessage());
+        }
     }
 
     private static String pickLibrary(List<String> sos) {
@@ -433,6 +574,20 @@ public final class GpuDriver {
         return sos.get(0);
     }
 
+    private static String sha256File(File f, java.util.function.BooleanSupplier cancelled) throws IOException {
+        try (java.io.InputStream in = new java.io.FileInputStream(f)) {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] buf = new byte[65536]; int n;
+            while ((n = in.read(buf)) != -1) {
+                if (cancelled != null && cancelled.getAsBoolean()) throw new ImportCancelled(); // R42
+                md.update(buf, 0, n);
+            }
+            StringBuilder h = new StringBuilder();
+            for (byte b : md.digest()) h.append(String.format("%02x", b));
+            return h.toString();
+        } catch (ImportCancelled e) { throw e; }
+          catch (Exception e) { return "nohash"; }
+    }
     private static String stripZip(String n) {
         if (n == null) return "driver";
         int i = n.lastIndexOf('.');
@@ -441,6 +596,17 @@ public final class GpuDriver {
 
     /** Select a driver (null = system) and write the native config. */
     public void select(String slug) throws IOException {
+        synchronized (IMPORT_LOCK) { selectLocked(slug); }
+    }
+    private void selectLocked(String slug) throws IOException {
+        if (slug != null && (slug.contains("/") || slug.contains("\\") || slug.isEmpty()
+                || slug.equals(".") || slug.equals("..") || slug.equals("tmp")
+                || slug.equals("driver.txt") || slug.equals("driver.txt.tmp"))) throw new IOException("bad driver slug");
+        // R41: a legacy installed import_* driver is listed; allow it
+        // only when its meta is valid, never a bare temp directory.
+        if (slug != null && slug.startsWith("import_")
+                && readMeta(new File(root(), slug)) == null)
+            throw new IOException("bad driver slug");
         root().mkdirs();
         if (slug == null) {
             // (Ronda 3, auditor G.) File first, prefs second: the old order
@@ -457,6 +623,14 @@ public final class GpuDriver {
         }
         Info info = readMeta(new File(root(), slug));
         if (info == null) throw new IOException("driver " + slug + " is not installed");
+        // R24 family gate: positive mismatch never selects.
+        if (!supportsCustomDriver()) throw new IOException("custom driver not supported on this GPU");
+        boolean panvkLib = "panvk".equals(familyOfLibrary(info.library));
+        boolean turnipLib = "turnip".equals(familyOfLibrary(info.library));
+        if (isAdreno() && panvkLib) throw new IOException("PanVK driver is not for Adreno");
+        if (isMali() && turnipLib && !containsPanvk(info.name) && !containsPanvk(info.vendor)
+                && !containsPanvk(info.description))
+            throw new IOException("Turnip driver is not for Mali");
         // (Ronda 3, auditor G.) Write driver.txt FIRST (tmp + rename, like
         // the DLC installer), and only then record the selection in prefs.
         // The old order applied the prefs first: a failed/partial write
@@ -465,9 +639,12 @@ public final class GpuDriver {
         // the system one -- with the UI showing X. PrintWriter also
         // swallows write errors, so check them explicitly.
         File tmp = new File(root(), "driver.txt.tmp");
-        try (PrintWriter w = new PrintWriter(new FileWriter(tmp, false))) {
+        try (FileOutputStream fos = new FileOutputStream(tmp);
+             PrintWriter w = new PrintWriter(fos)) {
             w.println(slug + "/" + info.library);
+            w.flush();
             if (w.checkError()) throw new IOException("could not write " + tmp);
+            fos.getFD().sync();
         }
         if (!tmp.renameTo(configFile())) {
             tmp.delete();
@@ -477,6 +654,9 @@ public final class GpuDriver {
     }
 
     public void remove(String slug) throws IOException {
+        synchronized (IMPORT_LOCK) { removeLocked(slug); }
+    }
+    private void removeLocked(String slug) throws IOException {
         if (slug == null) throw new IOException("driver is null");
         // (Ronda 7, auditor E — R7-E3.) Los mismos nombres reservados
         // que importZip: deleteTree(root(), "..") borraría todo el
@@ -490,31 +670,58 @@ public final class GpuDriver {
         // todos los drivers instalados y driver.txt. Hoy solo llega aqui
         // con un slug de la lista de instalados (nunca vacio), pero
         // remove() no debe fiarse del argumento — mismo criterio que R7-E3.
-        if (slug.isEmpty() || slug.equals(".") || slug.equals("..") || slug.equals("tmp") ||
+        if (slug.contains("/") || slug.contains("\\") || slug.isEmpty() || slug.equals(".") || slug.equals("..") || slug.equals("tmp") ||
             slug.equals("driver.txt") || slug.equals("driver.txt.tmp")) {
             throw new IOException("driver slug is reserved: " + slug);
         }
-        if (slug.equals(selected())) select(null);
+        if (slug.equals(selected())) selectLocked(null);
         // (Ronda 8, auditor F - R8-F5.) deleteTree() ignoraba el retorno
         // de delete(): si el borrado fallaba, remove() no se enteraba y
         // el dialogo se reabria sin decir nada (misma familia que R7-F7).
-        if (!deleteTree(new File(root(), slug))) throw new IOException("could not remove driver " + slug);
+        File dest = new File(root(), slug);
+        File trash = new File(root(), slug + ".trash-" + java.util.UUID.randomUUID());
+        if (!dest.exists()) return; // R31 idempotent
+        if (!dest.renameTo(trash))
+            throw new IOException("could not remove driver " + slug);
+        if (!deleteTree(trash)) {
+            trash.renameTo(dest); // R31 visible/retryable again, not orphan trash
+            throw new IOException("could not remove driver " + slug);
+        }
     }
 
     // Devuelve false si algun borrado falla. Los callers de limpieza
     // (importZip) lo siguen ignorando a proposito; remove() lo comprueba.
     private static boolean deleteTree(File f) {
+        try {
+            if (java.nio.file.Files.isSymbolicLink(f.toPath())) return f.delete();
+        } catch (Exception ignored) { }
         boolean ok = true;
         File[] kids = f.listFiles();
         if (kids != null) for (File k : kids) ok = deleteTree(k) && ok;
         return f.delete() && ok;
     }
 
+    /** ELF64 AArch64 check: a renamed text file / arm32 / x86 .so must
+     *  never be installed and selected as if it worked. */
+    private static boolean isAarch64Elf(File f) {
+        try (InputStream in = new java.io.FileInputStream(f)) {
+            byte[] h = new byte[20];
+            int got = 0, n;
+            while (got < h.length && (n = in.read(h, got, h.length - got)) > 0) got += n;
+            return got == h.length
+                    && h[0] == 0x7F && h[1] == 'E' && h[2] == 'L' && h[3] == 'F'
+                    && h[4] == 2 /* ELFCLASS64 */
+                    && (h[18] & 0xFF) == 183 && h[19] == 0; /* EM_AARCH64 LE */
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     private static byte[] readAll(InputStream in) throws IOException {
         java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
         byte[] b = new byte[8192];
         int n;
-        while ((n = in.read(b)) > 0) bo.write(b, 0, n);
+        while ((n = in.read(b)) != -1) bo.write(b, 0, n);
         return bo.toByteArray();
     }
 }

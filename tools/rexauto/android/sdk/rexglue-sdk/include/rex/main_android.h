@@ -22,6 +22,16 @@
 
 namespace rex {
 
+class Runtime;
+// R28: lifecycle-safe pause API. JNI only dereferences systems in
+// Ready state under the same lock Shutdown uses to leave Ready.
+void AndroidSetEmulationPaused(bool paused);
+namespace android_lifecycle {
+void OnRuntimeSetupStarted(Runtime* runtime);
+void OnRuntimeReady(Runtime* runtime);
+void OnRuntimeShutdownStarted(Runtime* runtime);
+}  // namespace android_lifecycle
+
 // Device API level (ro.build.version.sdk), cached on first call. At least the
 // compile-time minimum (__ANDROID_API__) is returned.
 uint32_t GetAndroidApiLevel();
@@ -35,7 +45,7 @@ void SetAndroidApplicationContext(void* java_vm, void* android_context,
                                   const char* native_library_dir);
 
 // nativeLibraryDir backing GetExecutableFolder() on Android.
-const std::filesystem::path& GetAndroidNativeLibraryDir();
+std::filesystem::path GetAndroidNativeLibraryDir(); // R31 by value under lock
 
 // JNI bridge invoked by rex::filesystem::OpenAndroidContentFileDescriptor.
 // Implemented on top of a static Java helper on the activity class that

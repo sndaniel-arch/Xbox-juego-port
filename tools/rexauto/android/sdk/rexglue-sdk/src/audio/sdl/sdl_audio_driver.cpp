@@ -77,13 +77,13 @@ bool SDLAudioDriver::Initialize() {
                                           SDLCallback, this);
   if (!sdl_stream_) {
     REXAPU_ERROR("SDL_OpenAudioDeviceStream() failed: {}", SDL_GetError());
-    return false;
+    Shutdown(); return false; // R39 no stream/subsystem leak
   }
 
   SDL_AudioDeviceID sdl_device = SDL_GetAudioStreamDevice(sdl_stream_);
   if (!sdl_device) {
     REXAPU_ERROR("SDL_GetAudioStreamDevice() failed: {}", SDL_GetError());
-    return false;
+    Shutdown(); return false; // R39 no stream/subsystem leak
   }
 
   if (!SDL_GetAudioDeviceFormat(sdl_device, &obtained_spec, NULL)) {
@@ -102,12 +102,12 @@ bool SDLAudioDriver::Initialize() {
                                             SDLCallback, this);
     if (!sdl_stream_) {
       REXAPU_ERROR("SDL_OpenAudioDeviceStream() stereo fallback failed: {}", SDL_GetError());
-      return false;
+      Shutdown(); return false; // R39 no stream/subsystem leak
     }
     sdl_device = SDL_GetAudioStreamDevice(sdl_stream_);
     if (!sdl_device) {
       REXAPU_ERROR("SDL_GetAudioStreamDevice() failed after stereo fallback: {}", SDL_GetError());
-      return false;
+      Shutdown(); return false; // R39 no stream/subsystem leak
     }
   }
 
@@ -121,7 +121,7 @@ bool SDLAudioDriver::Initialize() {
 
   if (!SDL_ResumeAudioDevice(sdl_device)) {
     REXAPU_ERROR("SDL_ResumeAudioDevice() failed: {}", SDL_GetError());
-    return false;
+    Shutdown(); return false; // R39 no stream/subsystem leak
   }
 
   return true;

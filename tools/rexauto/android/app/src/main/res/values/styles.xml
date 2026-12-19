@@ -7,5 +7,15 @@
         <item name="android:colorControlHighlight">#40A99ACD</item>
         <item name="android:statusBarColor">#10131D</item>
         <item name="android:navigationBarColor">#10131D</item>
+        <item name="android:textColorPrimary">#DCE8F5</item>
+        <item name="android:textColorSecondary">#B9C4D6</item>
+    </style>
+    <style name="AppDialogTheme" parent="@android:style/Theme.Material.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/card_glass</item>
+        <item name="android:colorAccent">#75D6CE</item>
+        <item name="android:colorControlActivated">#75D6CE</item>
+        <item name="android:colorControlHighlight">#40A99ACD</item>
+        <item name="android:textColorPrimary">#DCE8F5</item>
+        <item name="android:textColorSecondary">#B9C4D6</item>
     </style>
 </resources>

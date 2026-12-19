@@ -171,7 +171,7 @@ KernelState::~KernelState() {
 
   // Stop the dispatch thread before touching the object table
   if (dispatch_thread_running_) {
-    dispatch_thread_running_ = false;
+    { auto lock = global_critical_region_.Acquire(); dispatch_thread_running_ = false; } // R41 no lost wakeup
     dispatch_cond_.notify_all();
     dispatch_thread_->Wait(0, 0, 0, nullptr);
   }
@@ -552,6 +552,9 @@ object_ref<XModule> KernelState::GetModule(const std::string_view name, bool use
 }
 
 object_ref<XThread> KernelState::PrepareModuleLaunch(object_ref<UserModule> module) {
+  // R42: clear title-termination only for the new title, before its
+  // main thread exists; stragglers keep self-exiting until then.
+  terminating_title_.store(false, std::memory_order_release);
   if (!module->is_executable()) {
     return nullptr;
   }
@@ -657,13 +660,14 @@ void KernelState::SetExecutableModule(object_ref<UserModule> module) {
       auto global_lock = global_critical_region_.AcquireDeferred();
       while (dispatch_thread_running_) {
         global_lock.lock();
-        if (dispatch_queue_.empty()) {
+        if (dispatch_queue_.empty() && dispatch_thread_running_) { // R40 no lost wakeup
           dispatch_cond_.wait(global_lock);
           if (!dispatch_thread_running_) {
             global_lock.unlock();
             break;
           }
         }
+        if (dispatch_queue_.empty()) { global_lock.unlock(); continue; } // R40 spurious wake
         auto fn = std::move(dispatch_queue_.front());
         dispatch_queue_.pop_front();
         REXSYS_NOISY_DEBUG("Dispatch thread processing queued item ({} remaining)",
@@ -1028,9 +1032,9 @@ void KernelState::TerminateTitle() {
   }
 
   // Drop refs before the self-terminate below (which does not return) so they
-  // aren't leaked; reset the flag for relaunch.
+  // aren't leaked. R42: flag stays set for stragglers; PrepareModuleLaunch
+  // clears it for the next title.
   target_threads.clear();
-  terminating_title_.store(false, std::memory_order_release);
 
   // Self-terminate if called from a guest thread (e.g. XamLoaderTerminateTitle).
   if (XThread::IsInThread()) {
@@ -1053,7 +1057,7 @@ void KernelState::RegisterThread(XThread* thread) {
 void KernelState::UnregisterThread(XThread* thread) {
   auto global_lock = global_critical_region_.Acquire();
   auto it = threads_by_id_.find(thread->thread_id());
-  if (it != threads_by_id_.end()) {
+  if (it != threads_by_id_.end() && it->second == thread) { // R40 reused id
     threads_by_id_.erase(it);
   }
 }

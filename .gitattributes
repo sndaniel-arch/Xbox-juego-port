@@ -1,0 +1,7 @@
+*.sh text eol=lf
+*.py text eol=lf
+*.patch text eol=lf
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary

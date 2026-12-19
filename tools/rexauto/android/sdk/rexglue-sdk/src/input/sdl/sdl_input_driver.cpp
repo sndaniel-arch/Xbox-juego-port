@@ -41,6 +41,14 @@ constexpr uint32_t kRumbleDurationMs = 0xFFFF;
 // wins, and button state converges from the newest events.
 constexpr size_t kMaxPendingEvents = 1024;
 
+// R29: named watch so it can be removed (lambda identity was not removable).
+bool SdlEventWatch(void* userdata, SDL_Event* event) {
+  if (!userdata || !event) return false;
+  const auto type = event->type;
+  if (type < SDL_EVENT_JOYSTICK_AXIS_MOTION || type >= SDL_EVENT_FINGER_DOWN) return false;
+  static_cast<SDLInputDriver*>(userdata)->HandleEvent(*event);
+  return false;
+}
 }  // namespace
 
 SDLInputDriver::SDLInputDriver(rex::ui::Window* window, size_t window_z_order)
@@ -51,7 +59,7 @@ SDLInputDriver::SDLInputDriver(rex::ui::Window* window, size_t window_z_order)
       controllers_(),
       controllers_mutex_() {}
 
-SDLInputDriver::~SDLInputDriver() {}
+SDLInputDriver::~SDLInputDriver() { SDL_RemoveEventWatch(&SdlEventWatch, this); } // R29 no UAF
 
 X_STATUS SDLInputDriver::Setup() {
   if (!TestSDLVersion()) {
@@ -76,27 +84,7 @@ void SDLInputDriver::OnWindowAvailable(rex::ui::Window* window) {
 
       // With an event watch we will always get notified, even if the event queue
       // is full, which can happen if another subsystem does not clear its events.
-      SDL_AddEventWatch(
-          [](void* userdata, SDL_Event* event) -> bool {
-            if (!userdata || !event) {
-              assert_always();
-              return false;
-            }
-
-            const auto type = event->type;
-            if (type < SDL_EVENT_JOYSTICK_AXIS_MOTION || type >= SDL_EVENT_FINGER_DOWN) {
-              return false;
-            }
-
-            // If another part of rex uses another SDL subsystem that generates
-            // events, this may seem like a bad idea. They will however not
-            // subscribe to controller events so we get away with that.
-            const auto driver = static_cast<SDLInputDriver*>(userdata);
-            driver->HandleEvent(*event);
-
-            return false;
-          },
-          this);
+      SDL_AddEventWatch(&SdlEventWatch, this); // R29 removable
 
       // Initialize game controller subsystem
       if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
@@ -141,6 +129,7 @@ void SDLInputDriver::OnClosing(rex::ui::UIEvent&) {
     // OnControllerDeviceRemovedLocked already does under the same mutex.
     // SDL_QuitSubSystem below cannot call back into code that takes this
     // mutex (the event watch only takes event_queue_mutex_).
+    SDL_RemoveEventWatch(&SdlEventWatch, this); // R29 before quit
     std::lock_guard<std::mutex> guard(controllers_mutex_);
     for (auto& controller : controllers_) {
       SDL_CloseGamepad(controller.sdl);
@@ -443,9 +432,19 @@ void SDLInputDriver::HandleEvent(const SDL_Event& event) {
   // down to the cap: same bound (1024..1088 events, ~60 KiB), one memmove
   // per 64 events instead of one per event.
   if (pending_events_.size() > kMaxPendingEvents + 64) {
-    pending_events_.erase(pending_events_.begin(),
-                          pending_events_.begin() + static_cast<ptrdiff_t>(pending_events_.size() -
-                                                                            kMaxPendingEvents));
+    // R31: prune oldest AXIS_MOTION only; ADD/REMOVE/BUTTON loss
+    // strands controllers or sticks buttons forever.
+    size_t excess = pending_events_.size() - kMaxPendingEvents;
+    // R33: stable one-pass compaction (was O(n^2) erase loop under mutex).
+    size_t write = 0;
+    for (size_t read = 0; read < pending_events_.size(); ++read) {
+      bool axis = pending_events_[read].type == SDL_EVENT_GAMEPAD_AXIS_MOTION ||
+                  pending_events_[read].type == SDL_EVENT_JOYSTICK_AXIS_MOTION;
+      if (axis && excess > 0) { --excess; continue; }
+      if (write != read) pending_events_[write] = pending_events_[read];
+      ++write;
+    }
+    pending_events_.resize(write);
   }
 }
 

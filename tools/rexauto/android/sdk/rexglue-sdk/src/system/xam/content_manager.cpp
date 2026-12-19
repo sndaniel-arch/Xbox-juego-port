@@ -18,6 +18,7 @@
 
 #include <fmt/format.h>
 
+#include <rex/cvar.h>
 #include <rex/filesystem.h>
 #include <rex/filesystem/devices/host_path_device.h>
 #include <rex/filesystem/devices/stfs_container_device.h>
@@ -28,6 +29,8 @@
 #include <rex/system/xam/content_manager.h>
 #include <rex/system/xfile.h>
 #include <rex/system/xobject.h>
+
+REXCVAR_DECLARE(uint32_t, user_language);
 
 namespace rex {
 namespace system {
@@ -840,7 +843,12 @@ X_RESULT ContentManager::InstallContent(const std::filesystem::path& package_pat
   content_data.set_file_name(file_name);
 
   // Read display name from STFS metadata
-  auto display_name = device->header().metadata.display_name(rex::system::XLanguage::kEnglish);
+  uint32_t lang = REXCVAR_GET(user_language);
+  auto display_name = (lang >= 1 && lang <= 12)
+      ? device->header().metadata.display_name(static_cast<rex::system::XLanguage>(lang))
+      : std::u16string();
+  if (display_name.empty())
+    display_name = device->header().metadata.display_name(rex::system::XLanguage::kEnglish);
   if (!display_name.empty()) {
     content_data.set_display_name(display_name);
   } else {
@@ -910,24 +918,20 @@ X_RESULT ContentManager::InstallContent(const std::filesystem::path& package_pat
       }
     }
   }
-  std::error_code wipe_ec;
-  std::filesystem::remove_all(install_path, wipe_ec);
-  if (wipe_ec) {
-    REXLOG_ERROR("InstallContent: failed to wipe stale install at {}: {}", install_path.string(),
-                 wipe_ec.message());
-    return X_ERROR_ACCESS_DENIED;
-  }
-
-  // Create destination directory
-  std::filesystem::create_directories(install_path, ec);
-  if (ec) {
-    return X_ERROR_ACCESS_DENIED;
-  }
-
-  // Extract all files breadth-first
+  // R29 transactional: resolve + extract to sibling tmp first; the
+  // previous install is only swapped out after a complete extraction,
+  // so a truncated entry / full disk never destroys a good install.
   auto* root = device->ResolvePath("");
   if (!root) {
     return X_ERROR_ACCESS_DENIED;
+  }
+  auto tmp_path = install_path;
+  tmp_path += ".tmp-r29";
+  {
+    std::error_code tmp_ec;
+    std::filesystem::remove_all(tmp_path, tmp_ec);
+    std::filesystem::create_directories(tmp_path, tmp_ec);
+    if (tmp_ec) return X_ERROR_ACCESS_DENIED;
   }
 
   std::queue<rex::filesystem::Entry*> queue;
@@ -941,8 +945,9 @@ X_RESULT ContentManager::InstallContent(const std::filesystem::path& package_pat
       queue.push(child.get());
     }
 
-    auto result = ExtractEntry(entry, install_path);
+    auto result = ExtractEntry(entry, tmp_path);
     if (result != X_ERROR_SUCCESS) {
+      std::error_code clean_ec; std::filesystem::remove_all(tmp_path, clean_ec);
       return result;
     }
   }
@@ -952,7 +957,7 @@ X_RESULT ContentManager::InstallContent(const std::filesystem::path& package_pat
   // (ExtractEntry above would have written it). Best effort: a failed
   // restore just loses the thumbnail, it must not fail the install.
   if (!preserved_thumbnail.empty()) {
-    const auto thumb_path = install_path / kThumbnailFileName;
+    const auto thumb_path = tmp_path / kThumbnailFileName;
     std::error_code thumb_ec;
     if (!std::filesystem::exists(thumb_path, thumb_ec) && !thumb_ec) {
       auto thumb_file = rex::filesystem::OpenFile(thumb_path, "wb");
@@ -976,6 +981,23 @@ X_RESULT ContentManager::InstallContent(const std::filesystem::path& package_pat
     }
   }
 
+  // R29 swap tmp into place (old kept until rename succeeds).
+  {
+    auto old_path = install_path; old_path += ".old-r29";
+    std::error_code swap_ec;
+    std::filesystem::remove_all(old_path, swap_ec);
+    if (std::filesystem::exists(install_path, swap_ec)) {
+      std::filesystem::rename(install_path, old_path, swap_ec);
+      if (swap_ec) { std::error_code c; std::filesystem::remove_all(tmp_path, c); return X_ERROR_ACCESS_DENIED; }
+    }
+    std::filesystem::rename(tmp_path, install_path, swap_ec);
+    if (swap_ec) {
+      std::error_code rb_ec; std::filesystem::rename(old_path, install_path, rb_ec);
+      std::error_code c; std::filesystem::remove_all(tmp_path, c);
+      return X_ERROR_ACCESS_DENIED;
+    }
+    std::error_code del_ec; std::filesystem::remove_all(old_path, del_ec);
+  }
   // Compute license mask from STFS header licenses
   uint32_t license_mask = 0;
   for (size_t i = 0; i < 0x10; i++) {

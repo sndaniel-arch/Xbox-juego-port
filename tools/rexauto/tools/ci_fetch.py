@@ -24,6 +24,9 @@ import urllib.request
 import zipfile
 
 UA = "rexauto-ci/1.0"
+MAX_DOWNLOAD = 8 << 30
+MAX_UNPACK = 16 << 30
+MAX_ENTRIES = 200000
 ARCHIVE_EXT = (".zip", ".7z", ".rar", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".tar.bz2")
 CONTAINER_EXT = (".iso", ".xex", ".xexp", ".bin", ".img")
 XEX_MAGIC = b"XEX2"
@@ -36,7 +39,7 @@ def log(msg):
 # ---------------------------------------------------------------- downloading
 def _gdrive_id(url):
     u = urllib.parse.urlparse(url)
-    if "drive.google.com" not in u.netloc and "docs.google.com" not in u.netloc:
+    if u.username or u.password or u.hostname not in ("drive.google.com", "docs.google.com", "drive.usercontent.google.com"):
         return None
     m = re.search(r"/file/d/([A-Za-z0-9_-]+)", u.path)
     if m:
@@ -52,47 +55,63 @@ def _filename_from_response(resp, url):
     m = re.search(r"filename\*=(?:UTF-8'')?\"?([^\";]+)", cd, re.I) or \
         re.search(r'filename="?([^";]+)"?', cd, re.I)
     if m:
-        return os.path.basename(urllib.parse.unquote(m.group(1).strip()))
-    name = os.path.basename(urllib.parse.urlparse(url).path)
-    return urllib.parse.unquote(name) or "download.bin"
+        name = os.path.basename(urllib.parse.unquote(m.group(1).strip()))
+    else:
+        name = os.path.basename(urllib.parse.urlparse(url).path)
+        name = urllib.parse.unquote(name) or "download.bin"
+    if any(ord(c) < 32 or ord(c) == 127 or c in ':*?"<>|' for c in name) or name in (".", "..") or name.rstrip(" .") != name or name.split(".")[0].upper() in ("CON","PRN","AUX","NUL","COM1","COM2","COM3","COM4","COM5","COM6","COM7","COM8","COM9","LPT1","LPT2","LPT3","LPT4","LPT5","LPT6","LPT7","LPT8","LPT9"):
+        raise SystemExit("unsafe download filename")  # R38 Windows/ADS
+    return name
 
 
 def download(url, dest_dir):
+    if not url.lower().startswith("https://"): raise SystemExit("only https links")
     os.makedirs(dest_dir, exist_ok=True)
     gid = _gdrive_id(url)
     if gid:
-        log("Google Drive link -> gdown (id=%s)" % gid)
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "gdown"])
-        import gdown  # noqa: E402
-        out = gdown.download(id=gid, output=os.path.join(dest_dir, ""), quiet=False, fuzzy=True)
+        log("Google Drive link -> gdown (id redacted)")
+        import gdown  # pinned by CI; never pip-install unpinned here
+        if getattr(gdown,"__version__","") != "5.2.0":
+            raise SystemExit("gdown 5.2.0 required")
+        out = gdown.download(id=gid, output=os.path.join(dest_dir, ""), quiet=True, fuzzy=True)
+        if out and os.path.isfile(out):
+            if os.path.commonpath([os.path.abspath(out),os.path.abspath(dest_dir)]) != os.path.abspath(dest_dir): raise SystemExit("gdown output outside dest")
+            if os.path.getsize(out) > MAX_DOWNLOAD: os.remove(out); raise SystemExit("download too large")
+            head=open(out,"rb").read(512)
+            if b"<html" in head.lower() or b"<!doctype" in head.lower(): raise SystemExit("Drive returned HTML, not a file")
         if not out or not os.path.isfile(out):
             raise SystemExit("gdown could not fetch the file -- is the link shared as "
                              "'Anyone with the link'?")
         return out
-    if "dropbox.com" in url:
+    _h = urllib.parse.urlparse(url).hostname or ""
+    if _h == "dropbox.com" or _h.endswith(".dropbox.com"):
         url = re.sub(r"[?&]dl=0", lambda m: m.group(0)[0] + "dl=1", url)
         if "dl=1" not in url:
             url += ("&" if "?" in url else "?") + "dl=1"
-    if "mega.nz" in url or "mega.co.nz" in url:
-        log("MEGA link -> megatools not available on the runner; trying mega.py")
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "mega.py"])
-        from mega import Mega  # noqa: E402
-        out = Mega().login().download_url(url, dest_dir)
-        return str(out)
-    log("GET " + url)
+    if "mega" in url:
+        raise SystemExit("that host is not accepted; use direct https")
+    log("GET direct link (url redacted)")
     req = urllib.request.Request(url, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=120) as resp:
+    class _HttpsOnly(urllib.request.HTTPRedirectHandler):  # R38 no downgrade
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            if not newurl.lower().startswith("https://"):
+                raise SystemExit("redirect to non-https refused")
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+    _opener = urllib.request.build_opener(_HttpsOnly())
+    with _opener.open(req, timeout=120) as resp:
         name = _filename_from_response(resp, url)
         path = os.path.join(dest_dir, name)
         total = int(resp.headers.get("Content-Length") or 0)
+        if total > MAX_DOWNLOAD: raise SystemExit("download too large")
         got, last = 0, -1
         with open(path, "wb") as f:
             while True:
                 chunk = resp.read(1 << 22)
                 if not chunk:
                     break
-                f.write(chunk)
                 got += len(chunk)
+                if got > MAX_DOWNLOAD: raise SystemExit("download too large")
+                f.write(chunk)
                 if total:
                     pct = got * 100 // total
                     if pct // 10 != last:
@@ -131,12 +150,24 @@ def unpack(path, dest_dir):
     log("archive -> extracting to %s" % out)
     if low.endswith(".zip") and zipfile.is_zipfile(path):
         with zipfile.ZipFile(path) as z:
+            infos = z.infolist()
+            if len(infos) > MAX_ENTRIES or sum(i.file_size for i in infos) > MAX_UNPACK:
+                raise SystemExit("archive too large")
             z.extractall(out)
     else:
         sz = _sevenzip()
         if not sz:
             raise SystemExit("no 7z available to unpack %s" % path)
-        subprocess.check_call([sz, "x", "-y", "-o" + out, path])
+        lst=subprocess.check_output([sz,"l","-slt","-ba",path],text=True,errors="replace",timeout=300)
+        paths=re.findall(r"^Path = (.+)$",lst,re.M); sizes=[int(x) for x in re.findall(r"^Size = (\d+)$",lst,re.M)]
+        if len(paths)>MAX_ENTRIES or sum(sizes)>MAX_UNPACK: raise SystemExit("archive too large")
+        for q in paths:
+            if os.path.isabs(q) or ".." in q.replace("\\","/").split("/"): raise SystemExit("unsafe archive path")
+        # R39: a symlink/hardlink entry plus a later entry writing through
+        # it escapes dest_dir; reject link entries before extracting.
+        if re.search(r"^Attributes = .*\bl[rwx-]{9}\b", lst, re.M) or "Symbolic Link" in lst or "Hard Link" in lst:
+            raise SystemExit("archive contains link entries")
+        subprocess.check_call([sz, "x", "-y", "-o" + out, path],timeout=3600)
     return out
 
 
@@ -205,6 +236,11 @@ def main():
     # real dispatch input. The hash is of the file as downloaded (an archive
     # URL hashes the archive, not its contents).
     sha = _sha256_file(got)
+    _exp = os.environ.get("ISO_SHA256", "").strip().lower()
+    if os.environ.get("GITHUB_ACTIONS")=="true" and not re.fullmatch(r"[0-9a-f]{64}",_exp):
+        raise SystemExit("ISO_SHA256 required in GitHub Actions")
+    if _exp and sha.lower() != _exp:
+        raise SystemExit("SHA-256 mismatch before unpack")
     log("downloaded file: %s" % got)
     log("downloaded sha256: %s" % sha)
     root = unpack(got, dest) or got
@@ -213,9 +249,10 @@ def main():
     gh = os.environ.get("GITHUB_OUTPUT")
     if gh:
         with open(gh, "a", encoding="utf-8") as f:
-            f.write("container=%s\n" % container)
-            f.write("downloaded_file=%s\n" % got)
-            f.write("downloaded_sha256=%s\n" % sha)
+            for k, v in (("container", container), ("downloaded_file", got),
+                         ("downloaded_sha256", sha)):
+                if "\n" in v or "\r" in v: raise SystemExit("unsafe output path")
+                f.write("%s=%s\n" % (k, v))
     print(container)
 
 

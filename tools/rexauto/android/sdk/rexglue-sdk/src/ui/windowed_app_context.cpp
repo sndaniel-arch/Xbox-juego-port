@@ -9,6 +9,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <memory>
 #include <utility>
 
 #include <rex/assert.h>
@@ -120,14 +121,18 @@ bool WindowedAppContext::CallInUIThreadSynchronousWithTimeout(std::function<void
     function();
     return true;
   }
-  rex::thread::Fence fence;
-  if (!CallInUIThreadDeferred([&function, &fence]() {
-        function();
-        fence.Signal();
+  // R30: heap state captured by value; on timeout the queued lambda
+  // may run after this stack frame is gone (pause -> resume).
+  struct State { std::function<void()> function; rex::thread::Fence fence; };
+  auto state = std::make_shared<State>();
+  state->function = std::move(function);
+  if (!CallInUIThreadDeferred([state]() {
+        state->function();
+        state->fence.Signal();
       })) {
     return false;
   }
-  return fence.WaitFor(timeout);
+  return state->fence.WaitFor(timeout);
 }
 
 void WindowedAppContext::QuitFromUIThread() {

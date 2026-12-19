@@ -39,7 +39,8 @@ set(REXGLUE_USE_D3D12 OFF CACHE BOOL "" FORCE)
 #   * ARMv8.2-A + fp16/dotprod: every 64-bit Android SoC since ~2018 (Snapdragon
 #     660+, Exynos 9810+, Kirin 970+, Dimensity/Helio G) has it; the hot loops
 #     (byte-swapping guest memory, vector ops emitted for VMX128) benefit.
-#     Gated by REX_ANDROID_BASELINE_ARM=1 to fall back to plain armv8-a.
+#     R32: no gate exists; Release is always plain armv8-a (universal).
+#     baseline_arm workflow input is kept only for dispatch compat.
 #   * -fno-plt / -fomit-frame-pointer: fewer indirections per call. The
 #     recompiled code is millions of small functions calling through the
 #     dispatcher; per-call overhead is the CPU bottleneck on phones.
@@ -64,10 +65,12 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release")
                       -fstack-protector-strong)
   # Keep the unwind tables: the in-app crash reporter (_Unwind_Backtrace
   # + dladdr in android_main.cpp) cannot produce backtraces without them.
-  if(NOT DEFINED ENV{REX_ANDROID_BASELINE_ARM})
-    add_compile_options(-march=armv8.2-a+fp16+dotprod -mtune=cortex-a76)
-  endif()
-  add_link_options(-Wl,-O2 -Wl,--gc-sections -Wl,--icf=all -Wl,--as-needed -Wl,-z,now)
+  # R20 universal: default APK must not SIGILL on armv8.0/8.1 SoCs.
+  # Optimized variants need runtime dispatch or separate APKs, never
+  # a silent baseline exclusion. 16K-page devices need max-page-size.
+  add_compile_options(-march=armv8-a -mtune=generic)
+  add_link_options(-Wl,-O2 -Wl,--gc-sections -Wl,--icf=safe -Wl,--as-needed -Wl,-z,now
+                   -Wl,-z,max-page-size=16384)
 endif()
 
 add_subdirectory("${REXSDK_DIR}" rexglue-sdk)

@@ -1,12 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- app_name is overridden per build from Gradle (resValue) -->
-    <string name="edition">Edición Android · Title ID %1$s</string>
-    <string name="first_run_help">Añade tu copia de %1$s: toca «Elegir juego» y elige la imagen del disco (.iso), el paquete XBLA o su default.xex, o elige una carpeta ya extraída.</string>
+    <string name="first_run_help">Añade tu copia de %1$s: toca «Elegir juego (ISO / XBLA)» y elige la imagen del disco, el paquete XBLA, o elige una carpeta ya extraída.</string>
     <string name="status_reading">Leyendo %1$s…</string>
-    <string name="status_copying">Copiando carpeta…</string>
     <string name="status_copied">Copiados %1$d archivo(s)… %2$s</string>
-    <string name="pick_iso">Elegir juego (ISO / XBLA / default.xex)</string>
+    <string name="pick_iso">Elegir juego (ISO / XBLA)</string>
     <string name="pick_folder">Elegir carpeta</string>
     <string name="graphics">Gráficos y rendimiento</string>
     <string name="logs">Registros</string>
@@ -14,8 +12,6 @@
     <string name="share">Compartir</string>
     <string name="copy">Copiar</string>
     <string name="copied">Copiado al portapapeles</string>
-    <string name="reset">Quitar archivos</string>
-    <string name="reset_confirm">¿Borrar los archivos del juego y los datos guardados (partidas, DLC instalados, caché)?</string>
     <!-- (Hunt v1.4.6 ronda 7, A4-R7-02.) Exit confirmation for the Android
          gesture back in MainActivity: the swipe used to kill the game
          with no question and no save. -->
@@ -23,8 +19,9 @@
     <string name="exit_confirm_msg">Se cerrará el juego y se perderá el progreso no guardado.</string>
     <string name="exit_confirm_yes">Salir</string>
     <string name="err_no_xex_in_iso">La imagen del disco no tiene default.xex: no es un disco de juego de Xbox 360.</string>
+    <string name="err_scan_partial">La carpeta es demasiado grande, profunda o parte no se pudo leer; elige la subcarpeta del juego.</string>
     <string name="err_no_xex_in_folder">No se encontró default.xex en esa carpeta.</string>
-    <string name="err_not_iso">%1$s no es ni una ISO de Xbox 360 ni un default.xex.</string>
+    <string name="err_not_iso">%1$s no es una ISO de Xbox 360 ni un paquete del juego; elige la ISO, el paquete o la carpeta con tu copia.</string>
     <string name="err_wrong_game">Eso es <b>%1$s</b>. Esta app está hecha para <b>%2$s</b> (Title ID %3$s): elige la imagen del disco de ese juego.</string>
     <string name="err_xex_unreadable">No se pudo leer el encabezado de default.xex (archivo dañado o incompleto).</string>
     <string name="err_generic">Algo falló. Inténtalo de nuevo.</string>
@@ -38,27 +35,26 @@
     <string name="log_zip_failed">No se pudo crear el ZIP del registro (%1$s)</string>
 
     <string name="gfx_scale">Resolución interna</string>
-    <string name="gfx_effect">Filtro de salida</string>
     <string name="gfx_video_mode">Modo de vídeo del juego</string>
-    <string name="gfx_vsync">Sincronizar con la pantalla (apagado: el juego puede ir acelerado)</string>
+    <string name="gfx_vsync">Ritmo del juego sincronizado (apagado: puede ir acelerado y gasta más batería)</string>
     <string name="gfx_letterbox">Mantener proporción (apagado: estira para llenar)</string>
-    <string name="gfx_tolerant">Modo tolerante (omitir funciones que faltan en vez de fallar)</string>
-    <string name="gfx_extra">Avanzado: opciones extra (clave=valor por línea)</string>
+    <string name="gfx_extra">Avanzado: opciones extra (clave=valor por línea; una clave desconocida se ignora)</string>
 
     <!-- Virtual gamepad -->
     <string name="pad_settings_title">Controles en pantalla</string>
     <string name="pad_size">Tamaño: %1$d%%</string>
     <string name="pad_opacity">Opacidad: %1$d%%</string>
     <string name="pad_haptics">Vibrar al tocar</string>
-    <string name="pad_reset">Por defecto</string>
+    <string name="pad_reset">Restablecer controles</string>
     <string name="pad_hide">Ocultar</string>
     <string name="gpu_driver">Controlador GPU</string>
     <string name="gpu_driver_system">Controlador del sistema (por defecto)</string>
     <string name="gpu_driver_import">Importar zip…</string>
     <string name="gpu_driver_installed">Controlador %1$s instalado y seleccionado</string>
+    <string name="gpu_driver_installed_not_selected">Controlador %1$s instalado, no seleccionado (cancelado)</string>
     <string name="gpu_driver_remove">¿Quitar el controlador %1$s?</string>
     <string name="gpu_driver_not_supported">Este dispositivo no tiene una GPU con controlador alternativo conocido (ni Adreno ni Mali): la elección siguiente probablemente se ignore y se usará el controlador del sistema.</string>
-    <string name="gpu_driver_mali_note">Este dispositivo tiene GPU Mali: solo valen paquetes PanVK (Mesa), con libraryName libvulkan_panfrost.so o libvulkan_panvk.so (p. ej. el zip adrenotools de panvk-kbase v26.3.1). Un zip Turnip/Adreno no sirve aquí. PanVK es experimental y no está probado en este teléfono: si el juego no arranca, el próximo inicio ofrecerá volver al controlador del sistema.</string>
+    <string name="gpu_driver_mali_note">Este dispositivo tiene GPU Mali: valen paquetes PanVK (Mesa) para Mali (p. ej. el zip adrenotools de panvk-kbase v26.3.1); el nombre de la librería puede variar según el paquete. Un zip Turnip/Adreno no sirve aquí. PanVK es experimental y no está probado en este teléfono: si el juego no arranca, el próximo inicio ofrecerá volver al controlador del sistema.</string>
     <string name="gpu_driver_experimental">Controlador GPU experimental (PanVK / Turnip)</string>
     <string name="gpu_driver_experimental_off">El controlador GPU alternativo es experimental y está apagado. Actívalo solo si quieres probar PanVK (Mali) o Turnip (Adreno) con un controlador importado por ti: si el juego no arranca con él, el próximo inicio ofrecerá volver al controlador del sistema.</string>
     <string name="gpu_driver_experimental_enable">Activar y elegir controlador</string>
@@ -66,11 +62,7 @@
     <string name="gpu_driver_crash_msg">El juego se cerró la última vez con el controlador alternativo «%1$s» seleccionado. Puede que ese controlador no funcione en este teléfono. ¿Volver al controlador del sistema (recomendado) o reintentarlo?</string>
     <string name="gpu_driver_crash_reset">Volver al controlador del sistema</string>
     <string name="gpu_driver_crash_retry">Reintentar con el controlador</string>
-    <string name="err_driver_zip">%1$s no es un paquete de controlador: se esperaba un zip con meta.json y un libvulkan_*.so (los zips de controladores Turnip / Adreno de Yuzu, Skyline, Dolphin o Winlator sirven tal cual).</string>
-    <string name="gfx_orientation">Orientación de pantalla al jugar</string>
-    <string name="orient_portrait">Vertical</string>
-    <string name="orient_landscape">Horizontal (por defecto)</string>
-    <string name="orient_auto">Seguir la rotación del dispositivo</string>
+    <string name="err_driver_zip">%1$s no es un paquete de controlador: se esperaba un zip con una librería .so AArch64 de controlador (meta.json opcional; los zips Turnip / Adreno de Yuzu, Skyline, Dolphin o Winlator sirven tal cual).</string>
     <string name="gfx_preset">Preajuste de rendimiento</string>
     <string name="gfx_restart_required">Los cambios se aplican al reiniciar el juego.</string>
     <string name="gfx_restart_now">Reiniciar ahora</string>
@@ -79,20 +71,15 @@
     <string name="err_driver_disable">No se pudo quitar el controlador GPU seleccionado (%1$s). El juego puede arrancar con ese controlador.</string>
     <string name="preset_performance">Rendimiento (por defecto en teléfonos)</string>
     <string name="preset_balanced">Equilibrado</string>
-    <string name="preset_accuracy">Precisión (sin atajos de rendimiento)</string>
+    <string name="preset_accuracy">Precisión (valores del SDK; límites del teléfono siguen)</string>
     <string name="gfx_fps_cap">Límite de fotogramas</string>
     <string name="fps_off">Sin límite (ritmo del juego)</string>
     <string name="fps_30">30 FPS (más fresco y estable)</string>
-    <string name="fps_60">60 FPS</string>
 
     <string-array name="gfx_scale_options">
         <item>1x (la más rápida)</item>
         <item>2x</item>
         <item>3x</item>
-    </string-array>
-    <string-array name="gfx_effect_options">
-        <!-- (Hunt v1.4.6 ronda 3, A4-R3-05.) CAS/FSR removed: no FidelityFX in the Android build. -->
-        <item>Bilineal (la más barata)</item>
     </string-array>
     <string-array name="gfx_mode_options">
         <item>1280x720 (por defecto)</item>
@@ -104,35 +91,125 @@
     <string name="play">JUGAR</string>
     <string name="game_ready">Tu copia: lista</string>
     <string name="game_missing">Tu copia: sin añadir todavía</string>
-    <string name="reimport_game">Reimportar juego (ISO / XBLA / default.xex)</string>
+    <string name="reimport_game">Reimportar juego (ISO / XBLA)</string>
     <string name="reimport_folder">Reimportar desde carpeta</string>
     <string name="dlc_title">Contenido adicional (DLC): %1$d de 7</string>
     <string name="dlc_installed">%1$s — instalado</string>
     <string name="dlc_missing">%1$s — falta</string>
+    <string name="dlc_prepared_item">%1$s — preparado (se activa al abrir el juego)</string>
     <string name="dlc_add_files">Añadir DLC (archivos)</string>
     <string name="dlc_add_folder">Añadir DLC desde carpeta</string>
     <string name="dlc_remove">Quitar un DLC</string>
     <string name="dlc_none_installed">No hay ningún DLC instalado.</string>
+    <string name="dlc_removing">Quitando DLC…</string>
+    <string name="deleting">Borrando…</string>
     <string name="dlc_removed">%1$s quitado (%2$d de 7).</string>
-    <string name="dlc_ok">%1$s instalado (%2$d de 7).</string>
+    <string name="dlc_ok">%1$s añadido (%2$d de 7); se activa al abrir el juego.</string>
     <string name="dlc_already">%1$s ya estaba instalado (%2$d de 7).</string>
     <string name="dlc_not_dlc">%1$s no es un DLC de Child of Light.</string>
     <string name="dlc_md5_bad">%1$s no coincide con el DLC %2$s (copia dañada o incompleta).</string>
-    <string name="dlc_summary">DLC: %1$d de 7 instalados.</string>
-    <string name="options_title">Opciones</string>
+    <string name="dlc_summary">DLC: %1$d de 7 listos o preparados.</string>
     <string name="pad_options">Controles en pantalla</string>
     <string name="delete_save">Borrar partida y caché</string>
-    <string name="delete_save_confirm">¿Borrar tu partida y la caché? Tu juego y tus DLC añadidos se conservan.</string>
+    <string name="delete_save_confirm">¿Borrar tu partida, tu perfil, tus logros locales y la caché? Tu juego y tus DLC añadidos se conservan.</string>
     <string name="delete_save_done">Partida y caché borradas. Tu juego y tus DLC se conservan.</string>
     <string name="remove_game_dlc">Quitar juego y DLC</string>
-    <string name="remove_game_dlc_confirm">¿Quitar el juego importado y los DLC añadidos? Tu partida también se borrará.</string>
+    <string name="remove_game_dlc_confirm">¿Quitar el juego importado y los DLC añadidos? Tu partida, tu perfil y tus logros locales también se borrarán.</string>
     <string name="remove_game_dlc_done">Juego y DLC quitados.</string>
     <string name="err_zip_unsupported">%1$s es un .zip y todavía no se puede usar así: elige el paquete XBLA, la ISO o la carpeta ya extraída.</string>
     <string name="err_diag">Elegiste «%1$s» (%2$s, magia %3$s). %4$s</string>
     <string name="err_copy_short">La copia de %1$s quedó incompleta: se esperaban %2$d bytes y llegaron %3$d.</string>
-    <string name="cooperative">Cooperativo: sí (segundo jugador con Igniculus)</string>
+    <string name="your_copy">TU COPIA</string>
+    <string name="tagline_ready">Toca y entra directo al juego.</string>
+    <string name="tagline_import">Añade tu copia y entra directo al juego.</string>
     <string name="gfx_language">Idioma del juego</string>
     <string name="lang_es">Español</string>
     <string name="lang_en">English</string>
     <string name="gfx_saved">Ajustes guardados. Se aplican al abrir el juego.</string>
+    <string name="launcher_edition_short">EDICIÓN XBOX 360</string>
+    <string name="dlc_title_plain">Contenido adicional (DLC)</string>
+    <string name="dlc_checking">Comprobando DLC…</string>
+    <string name="dlc_check_failed">No se pudo comprobar el DLC. Toca de nuevo para reintentar.</string>
+    <string name="dlc_io_failed">No se pudo copiar %1$s (espacio o lectura). Inténtalo de nuevo.</string>
+    <string name="close_game_first">Cierra el juego primero: ese cambio se aplica al abrirlo, no sobre la partida en curso.</string>
+    <string name="err_incomplete_game">Esa copia está incompleta: falta el contenido del juego junto a default.xex. Elige el paquete XBLA, la ISO o la carpeta completa.</string>
+    <string name="checking_copy">Comprobando tu copia…</string>
+    <string name="err_no_picker">No hay selector de archivos disponible en este dispositivo.</string>
+    <string name="dlc_none_found">No se encontró ningún DLC en esa carpeta.</string>
+    <string name="dlc_remove_confirm">¿Quitar el DLC %1$s? Podrás volver a añadirlo desde tu copia.</string>
+    <string name="advanced_empty">No hay nada que borrar todavía.</string>
+    <string name="advanced_options">Opciones avanzadas</string>
+    <string name="settings_title">Ajustes</string>
+    <string name="advanced_warning">Zona avanzada: la sustitución y los borrados del juego piden dos confirmaciones. Nada se borra con un solo toque.</string>
+    <string name="delete_save_confirm2">Segunda confirmación: se borrarán tu partida, tu perfil, tus logros locales y la caché. El juego y los DLC se conservan. ¿Borrar de verdad?</string>
+    <string name="remove_game_dlc_confirm2">Segunda confirmación: se quitarán el juego importado, los DLC, tu partida, tu perfil y tus logros locales. Tendrás que volver a importar tu copia. ¿Quitar de verdad?</string>
+    <string name="dlc_remove_confirm2">Segunda confirmación: ¿quitar de verdad el DLC %1$s?</string>
+    <string name="delete_yes">Sí, borrar</string>
+    <string name="remove_yes">Sí, quitar</string>
+    <string name="cancel_import">Cancelar importación</string>
+    <string name="cancel_import_confirm">¿Cancelar la importación? Lo ya copiado se descarta y tu copia anterior queda intacta. Los DLC ya instalados en esta operación se conservan.</string>
+    <string name="cancel_import_yes">Sí, cancelar</string>
+    <string name="cancelling">Cancelando… limpiando lo copiado.</string>
+    <string name="import_cancelled">Importación cancelada. Tu copia anterior queda intacta.</string>
+    <string name="import_cancelled_dlc">Importación cancelada. Tu copia anterior queda intacta. %1$d DLC ya instalados se conservan.</string>
+    <string name="installing_no_cancel">Instalando… ya no se puede cancelar.</string>
+    <string name="op_running">Espera a que termine la operación en curso.</string>
+    <string name="op_deleting">Borrando… espera a que termine.</string>
+    <string name="op_removing">Quitando DLC… espera a que termine.</string>
+    <string name="op_scanning">Revisando tu carpeta… espera a que termine.</string>
+    <string name="picker_adopt_first">La app se cerró mientras elegías. Comprobamos tu copia primero; vuelve a elegir el archivo o la carpeta.</string>
+    <string name="import_discarded">Una importación completa quedó interrumpida y se descartó; tu copia anterior se conserva.</string>
+    <string name="dlc_scan_partial">El escaneo de la carpeta falló en parte (%1$s); puede faltar algún DLC en la lista.</string>
+    <string name="log_loading">Cargando registro…</string>
+    <string name="log_truncated_note">[Se muestran los últimos %1$d de %2$d bytes; el principio se omitió.]</string>
+    <string name="log_read_error">(no se pudo leer este registro)</string>
+    <string name="gfx_vsync_locked">Con límite de 30 FPS la sincronización va siempre activa.</string>
+    <string name="gfx_extra_invalid">Opciones extra con líneas no válidas (se esperaba clave=valor): %1$s</string>
+    <string name="gfx_extra_override">Estas líneas pisan ajustes de arriba o exportan variables: %1$s\n¿Aplicar igual?</string>
+    <string name="gfx_saved_apply_restart">Ajustes guardados. Se aplicarán al reiniciar el juego.</string>
+    <string name="gpu_driver_trust_title">¿Importar este controlador?</string>
+    <string name="gpu_driver_trust_msg">Un controlador GPU es código nativo que se ejecutará dentro del juego, con acceso a tus partidas y datos. Impórtalo solo si viene de una fuente en la que confías. Se seleccionará para el próximo arranque.</string>
+    <string name="gpu_driver_import_yes">Importar</string>
+    <string name="gpu_driver_next_launch">Controlador %1$s seleccionado para el próximo arranque.</string>
+    <string name="gpu_driver_missing_selection">La selección actual (%1$s) ya no está instalada y se conserva; elige «Controlador del sistema» y acepta para quitarla.</string>
+    <string name="pad_show">Mostrar controles</string>
+    <string name="pad_enabled">Controles en pantalla activados</string>
+    <string name="pad_size_capped">Tamaño: %1$d%% (en esta pantalla cabe hasta %2$d%%)</string>
+    <string name="pad_size_note">En algunas pantallas el tamaño se limita solo para que quepa.</string>
+    <string name="continue_label">Continuar</string>
+    <string name="gpu_driver_remove_hint">Mantén pulsado un controlador para quitarlo.</string>
+    <string name="dlc_list_hint">Toca para ver la lista</string>
+    <string name="dlc_retry_hint">Toca para reintentar</string>
+    <string name="picker_discarded">La elección se descartó porque había otra operación o el juego abierto. Vuelve a elegirla.</string>
+    <string name="log_zip_privacy">Preparando ZIP de registros. Incluye registros, ajustes y perfil de rendimiento; compártelo solo con quien te ayude.</string>
+    <string name="gpu_driver_unsupported">Esta GPU no admite controlador personalizado; se mantiene el del sistema.</string>
+    <string name="game_incomplete">Tu copia: incompleta</string>
+    <string name="delete_interrupted">Quedó un borrado interrumpido. Termina de quitarlo en Opciones avanzadas o vuelve a importar tu copia.</string>
+    <string name="dlc_unknown">DLC desconocido %1$s</string>
+    <string name="status_searching">Buscando tu copia…</string>
+    <string name="gpu_driver_remove_selected">Quitar el controlador elegido</string>
+    <string name="op_hung">La operación no responde. Reiniciar la app es seguro: los marcadores de adopción y borrado se recuperan al abrir.</string>
+    <string name="provider_hung">El proveedor de archivos no responde y la cancelación no termina. Reiniciar la app es seguro: tu copia anterior del juego queda intacta; una importación a medias se descarta al abrir.</string>
+    <string name="restart_app">Reiniciar la app</string>
+    <string name="keep_waiting">Seguir esperando</string>
+    <string name="lang_auto">Automático (sistema; si no está, English)</string>
+    <string name="gpu_driver_remove_confirm2">¿Seguro? Se quitará el controlador %1$s. Podrás volver a importarlo.</string>
+    <string name="reimport_game_adv">Reimportar juego (ISO / XBLA)</string>
+    <string name="reimport_folder_adv">Reimportar desde carpeta</string>
+    <string name="reimport_confirm">Reimportar sustituye tu copia actual solo si la nueva es válida. Tu partida y tus DLC se conservan.</string>
+    <string name="reimport_confirm_folder">Reimportar desde carpeta sustituye tu copia actual solo si la nueva es válida, y re-añade los DLC que haya en esa carpeta. Tu partida se conserva.</string>
+    <string name="reimport_confirm2">¿Seguro? La copia actual se borrará cuando la nueva esté validada.</string>
+    <string name="reimport_yes">Sí, reimportar</string>
+    <string name="pad_reset_confirm">Restablecer controles perderá tamaño, opacidad, vibración y visibilidad personalizados.</string>
+    <string name="pad_reset_confirm2">¿Seguro? No se puede deshacer.</string>
+    <string name="pad_reset_yes">Sí, restablecer</string>
+    <string name="delete_save_interrupted">Quedó un borrado de partida interrumpido. Termínalo en Opciones avanzadas.</string>
+    <string name="close_label">Cerrar</string>
+    <string name="log_text_privacy">Se comparte el final del texto de registro que ves (hasta 50.000 caracteres). Puede llevar rutas y nombres de tus archivos, sin redactar. No van partida, juego ni DLC. ¿Compartir?</string>
+    <string name="log_copy_privacy">Se copian como máximo los últimos 100.000 caracteres del registro que ves. Puede llevar rutas y nombres de tus archivos, sin redactar. ¿Copiar?</string>
+    <string name="log_privacy_confirm">El ZIP incluye: registro del juego, crash y crash anterior, perfil histórico, arranque y anterior, importación y anterior, y settings.txt. Pueden ir rutas y nombres de tus archivos; solo settings.txt va redactado. No van partida, juego ni DLC. ¿Compartir?</string>
+    <string name="dlc_prepared">Contenido adicional preparado: %1$d de %2$d (se activa al abrir el juego)</string>
+    <string name="err_pipe_provider">Ese archivo viene de un proveedor que no permite leerlo por partes. Descárgalo primero a tu teléfono y elige la copia local.</string>
+    <string name="resolve_advanced">Resolver en Opciones avanzadas</string>
+    <string name="orphan_restart_confirm">El juego anterior sigue cerrándose. Reiniciar ahora puede cortar el guardado de tu progreso. ¿Reiniciar de todos modos?</string>
 </resources>

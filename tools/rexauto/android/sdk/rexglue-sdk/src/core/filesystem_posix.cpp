@@ -109,7 +109,7 @@ std::filesystem::path GetExecutableFolder() {
   // /proc/self/exe resolves to Android's app_process, not the app's library
   // directory. The app glue hands us ApplicationInfo.nativeLibraryDir, which
   // is where librexgpu-xenos.so and friends are packaged.
-  const std::filesystem::path& lib_dir = GetAndroidNativeLibraryDir();
+  const std::filesystem::path lib_dir = GetAndroidNativeLibraryDir(); // R31 snapshot
   if (!lib_dir.empty()) {
     return lib_dir;
   }

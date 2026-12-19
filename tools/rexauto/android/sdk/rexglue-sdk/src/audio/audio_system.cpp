@@ -41,6 +41,7 @@ REXCVAR_DEFINE_INT32(
 // implementations. They can be found in xboxkrnl_audio_xma.cc
 
 namespace rex::audio {
+bool XmaDecoderNeedsLeak(); // R42 xma_decoder.cpp MMIO lifetime
 
 namespace {
 constexpr std::chrono::milliseconds kWorkerShutdownTimeout{500};
@@ -78,13 +79,10 @@ AudioSystem::AudioSystem(runtime::FunctionDispatcher* function_dispatcher)
   assert_not_null(resume_event_);
 }
 
-AudioSystem::~AudioSystem() {
-  if (xma_decoder_) {
-    xma_decoder_->Shutdown();
-  }
-}
+AudioSystem::~AudioSystem() { Shutdown(); } // R40 full cleanup
 
 X_STATUS AudioSystem::Setup(system::KernelState* kernel_state) {
+  if (!xma_decoder_ || worker_thread_) return X_STATUS_UNSUCCESSFUL; // R42 re-entry
   X_STATUS result = xma_decoder_->Setup(kernel_state);
   if (result) {
     return result;
@@ -98,8 +96,11 @@ X_STATUS AudioSystem::Setup(system::KernelState* kernel_state) {
       }));
 
   worker_thread_->set_name("Audio Worker");
-  worker_thread_->Create();
-
+  if (XFAILED(worker_thread_->Create())) {
+    worker_running_ = false; worker_thread_.reset();
+    if (xma_decoder_) xma_decoder_->Shutdown(); // R40 partial Setup
+    return X_STATUS_NO_MEMORY;
+  }
   return X_STATUS_SUCCESS;
 }
 
@@ -211,13 +212,24 @@ int AudioSystem::FindFreeClient() {
 void AudioSystem::Initialize() {}
 
 void AudioSystem::Shutdown() {
-  if (!worker_running_) {
+  if (!worker_running_ && !worker_thread_) {
+    if (xma_decoder_) {
+      xma_decoder_->Shutdown(); // R40 partial Setup
+      if (XmaDecoderNeedsLeak()) { (void)xma_decoder_.release(); REXAPU_WARN("XMA decoder leaked deliberately (MMIO context lifetime)"); } // R42
+    }
+    auto global_lock = global_critical_region_.Acquire(); // R42 guest race
+    for (size_t i = 0; i < kMaximumClientCount; i++) if (clients_[i].in_use) {
+      DestroyDriver(clients_[i].driver);
+      if (clients_[i].wrapped_callback_arg) memory()->SystemHeapFree(clients_[i].wrapped_callback_arg);
+      clients_[i] = {nullptr, 0, 0, 0, false};
+    }
     return;
   }
 
   // Shut down XMA decoder first - its worker can stall in FFmpeg
   if (xma_decoder_) {
     xma_decoder_->Shutdown();
+    if (XmaDecoderNeedsLeak()) { (void)xma_decoder_.release(); REXAPU_WARN("XMA decoder leaked deliberately (MMIO context lifetime)"); } // R42 abandoned/MMIO UAF
   }
 
   worker_running_ = false;
@@ -261,6 +273,9 @@ void AudioSystem::Shutdown() {
 
   // Destroy all active client drivers (closes SDL audio devices, stopping
   // callback threads) before the semaphores they reference are destroyed.
+  // R42: under the same lock Register/Submit/Unregister use; a
+  // straggler guest must not use or double-destroy a driver.
+  auto global_lock = global_critical_region_.Acquire();
   for (size_t i = 0; i < kMaximumClientCount; i++) {
     if (clients_[i].in_use) {
       DestroyDriver(clients_[i].driver);
@@ -540,6 +555,7 @@ void AudioSystem::Pause() {
   if (!worker_thread_ || !worker_running_) {
     return;
   }
+  pause_fence_.TryConsume(); // R36 stale late signal
   paused_ = true;
 
   // (Hunt v1.4.6 ronda 4, A4-R4-06.) Drain a stale resume signal before
@@ -567,7 +583,7 @@ void AudioSystem::Pause() {
                 kPauseFenceTimeout.count());
   }
 
-  xma_decoder_->Pause();
+  if (xma_decoder_) xma_decoder_->Pause(); // R42 leaked/released
 }
 
 void AudioSystem::Resume() {
@@ -578,7 +594,7 @@ void AudioSystem::Resume() {
 
   resume_event_->Set();
 
-  xma_decoder_->Resume();
+  if (xma_decoder_) xma_decoder_->Resume(); // R42 leaked/released
 }
 
 }  // namespace rex::audio

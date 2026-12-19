@@ -5,7 +5,7 @@
 # directorio del script). Sin este archivo, el scanner restaurado
 # moria con ModuleNotFoundError. Requiere el paquete `cryptography`
 # (pip install cryptography). No tocar la logica: codigo vendoreado.
-"""Decrypt assets/game/default.xex (retail AES key) and expose a rigorous
+"""Decrypt assets/game/default.xex (retail AES key from env) and expose a rigorous
 guest-address <-> decrypted-stream-offset mapping across ALL of the XEX's
 block-table ranges (Fable2 has 4 blocks, not 2 -- see the note below).
 
@@ -45,14 +45,24 @@ hand-rolled shortcut.
 """
 import struct
 import sys
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-RETAIL_KEY = bytes.fromhex("20B185A59D28FDC340583FBB0896BF91")
+# R42: no literal key in repo. Supply XEX_RETAIL_KEY_HEX locally
+# (32 hex chars) only when actually decrypting; mapping helpers
+# import without it.
+import os as _os
+_RETAIL_KEY_HEX = _os.environ.get("XEX_RETAIL_KEY_HEX", "")
+try:
+    RETAIL_KEY = bytes.fromhex(_RETAIL_KEY_HEX) if len(_RETAIL_KEY_HEX) == 32 else b""
+except ValueError:
+    RETAIL_KEY = b""  # R42 invalid env fails only on decrypt()
 IMAGE_BASE = 0x82000000
 PE_DATA_OFFSET = 0x4000
 
 
 def decrypt(xex_path):
+    if len(RETAIL_KEY) != 16:
+        raise ValueError("XEX_RETAIL_KEY_HEX (32 hex chars) required to decrypt")
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
     raw = open(xex_path, "rb").read()
 
     header_count = struct.unpack_from(">I", raw, 8)[0]

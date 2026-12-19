@@ -16,7 +16,6 @@
         android:hardwareAccelerated="true"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
-        android:largeHeap="true"
         android:appCategory="game"
         android:isGame="true"
         android:requestLegacyExternalStorage="false"
@@ -46,7 +45,8 @@
              MainActivity is created once per process, only to play. -->
         <activity
             android:name=".SetupActivity"
-            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenLayout|uiMode|screenSize|smallestScreenSize|density|locale|fontScale|layoutDirection"
+            android:enableOnBackInvokedCallback="false"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenLayout|uiMode|screenSize|smallestScreenSize|density|locale|fontScale|layoutDirection|colorMode|fontWeightAdjustment|grammaticalGender|mcc|mnc|touchscreen"
             android:exported="true"
             android:screenOrientation="sensorLandscape">
             <intent-filter>
@@ -58,7 +58,7 @@
         <activity
             android:name=".MainActivity"
             android:enableOnBackInvokedCallback="false"
-            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenLayout|uiMode|screenSize|smallestScreenSize|density|locale|fontScale|layoutDirection"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenLayout|uiMode|screenSize|smallestScreenSize|density|locale|fontScale|layoutDirection|colorMode|fontWeightAdjustment|grammaticalGender|mcc|mnc|touchscreen"
             android:exported="false"
             android:launchMode="singleTask"
             android:screenOrientation="sensorLandscape" />

@@ -21,7 +21,10 @@ public class PortApp extends Application {
     @Override
     public void onCreate() {
         super.onCreate();
-        StfsAsset.ensureOpen(getAssets());
-        DlcAssets.ensureStaged(this);
+        // A DLC/asset failure must never block the game in a boot loop.
+        try { StfsAsset.ensureOpen(getAssets()); }
+        catch (Throwable t) { android.util.Log.w("PortApp", "asset open failed", t); }
+        try { DlcAssets.ensureStaged(this); }
+        catch (Throwable t) { android.util.Log.w("PortApp", "DLC staging failed", t); }
     }
 }

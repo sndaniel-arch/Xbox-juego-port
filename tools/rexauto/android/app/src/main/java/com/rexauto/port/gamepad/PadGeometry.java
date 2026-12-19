@@ -152,9 +152,23 @@ public final class PadGeometry {
      * @param insetL/T/R/B display-cutout / system-bar safe insets (pixels)
      * @param scale user scale multiplier (PadSettings.SCALE_*)
      */
+    /** Effective scale for an aspect, mirroring build(): pure + testable,
+     *  so the settings label can say what really fits. */
+    public static float effectiveScale(float aspect, float scale) {
+        if (!Float.isFinite(scale) || scale <= 0) scale = 1f; if (!Float.isFinite(aspect) || aspect <= 0) aspect = 16f/9f;
+        float sCap = Math.min(scale, SCALE_MAX_WIDE);
+        float sWideMax = (aspect - WIDE_BASE) / WIDE_PER_SCALE;
+        boolean wide = sWideMax >= SCALE_MAX_NARROW;
+        float sEff = wide ? Math.min(sCap, Math.max(SCALE_MAX_NARROW, sWideMax))
+                : Math.min(scale, SCALE_MAX_NARROW);
+        float sFit = Math.min((aspect - 0.94f) / 0.25f, (aspect - 0.06f) / 1.05f);
+        return Math.min(Math.max(0.25f, Math.min(sEff, sFit)), 0.5933f * aspect); // R10: never bigger than user reference
+    }
+
     public static Control[] build(int w, int h,
                                   int insetL, int insetT, int insetR, int insetB,
                                   float scale) {
+        if (!Float.isFinite(scale) || scale <= 0) scale = 1f;
         final float left = insetL;
         final float top = insetT;
         final float right = w - insetR;
@@ -163,8 +177,14 @@ public final class PadGeometry {
         final float ch = Math.max(1f, bottom - top);
         final float uA = ch;
         final float sCap = Math.min(scale, SCALE_MAX_WIDE);
-        final boolean wide = cw >= (WIDE_BASE + WIDE_PER_SCALE * sCap) * uA;
-        float sEff = wide ? sCap : Math.min(scale, SCALE_MAX_NARROW);
+        // Monotonic scale: past the widest scale that stays WIDE, stay
+        // WIDE at that maximum instead of falling to NARROW and shrinking
+        // (16:9 used to go 110% -> 100% when asking for bigger).
+        final float aspect0 = cw / ch;
+        final float sWideMax = (aspect0 - WIDE_BASE) / WIDE_PER_SCALE;
+        final boolean wide = sWideMax >= SCALE_MAX_NARROW;
+        float sEff = wide ? Math.min(sCap, Math.max(SCALE_MAX_NARROW, sWideMax))
+                : Math.min(scale, SCALE_MAX_NARROW);
         // Aspect-ratio fit cap: on near-square viewports the controls
         // shrink instead of overflowing (0.94 = stick spread + radii +
         // gap; 1.05 = bumper row spread). Shrinking alone cannot separate
@@ -174,7 +194,7 @@ public final class PadGeometry {
         // (Hunt v1.4.6 ronda 9, A4-R9-01.)
         final float aspect = cw / ch;
         final float sFit = Math.min((aspect - 0.94f) / 0.25f, (aspect - 0.06f) / 1.05f);
-        sEff = Math.max(0.25f, Math.min(sEff, sFit));
+        sEff = Math.min(Math.max(0.25f, Math.min(sEff, sFit)), 0.5933f * aspect);
         final float uS = ch * sEff;
 
         final Control[] out = new Control[14];
@@ -245,7 +265,7 @@ public final class PadGeometry {
         // The effective stick anchor goes to the band: once the clamp moves
         // the left stick, the band must measure from where the stick really
         // is, not from its unclamped anchor (ronda 9, A4-R9-01).
-        final float dpadCy = dpadBandCenter(wide, left, bottom, uA, uS,
+        final float dpadCy = dpadBandCenter(wide, left, top, bottom, uA, uS,
                 stickXEff, stickCy);
         out[ID_DPAD] = new Control(ID_DPAD, TYPE_DPAD,
                 left + DPAD_X * uA, dpadCy,
@@ -272,12 +292,12 @@ public final class PadGeometry {
      * the feasible band between the shoulder row and the left stick, so the
      * cross never collides with either at any scale.
      */
-    private static float dpadBandCenter(boolean wide, float left, float bottom,
+    private static float dpadBandCenter(boolean wide, float left, float top, float bottom,
                                         float uA, float uS, float stickX,
                                         float stickCy) {
         final float dpadR = R_DPAD * uS;
         final float stickR = R_STICK * uS;
-        final float minCy = (PILL_HH * 2f + 0.05f) * uS + dpadR + 0.02f * uA;
+        final float minCy = top + (PILL_HH * 2f + 0.05f) * uS + dpadR + 0.02f * uA; // R41 inset
         final float dx = (stickX - DPAD_X) * uA;
         final float need = dpadR + stickR + 0.02f * uA;
         float maxCy = stickCy;
@@ -298,7 +318,9 @@ public final class PadGeometry {
     public static Control buildTab(int w, int h,
                                    int insetL, int insetT, int insetR, int insetB,
                                    float scale) {
-        final float u = Math.max(1f, h - insetT - insetB) * scale;
+        // R11: tab obeys the same reference cap as every control.
+        float aspect = Math.max(1f, w - insetL - insetR) / Math.max(1f, h - insetT - insetB);
+        final float u = Math.max(1f, h - insetT - insetB) * effectiveScale(aspect, scale);
         final float halfW = 0.020f * u;
         final float halfH = 0.075f * u;
         return new Control(ID_TAB, TYPE_PILL,
@@ -320,6 +342,7 @@ public final class PadGeometry {
             // visual pill shape (rounded corners) closely enough for thumbs.
             final float ex = c.halfW + (c.hitRadius - Math.max(c.halfW, c.halfH)) * 0.9f;
             final float ey = c.halfH + (c.hitRadius - Math.max(c.halfW, c.halfH)) * 0.9f;
+            if (c.id == ID_TAB) return dx >= -ex * 2f && dx <= c.halfW && dy >= -ey && dy <= ey;
             return dx >= -ex && dx <= ex && dy >= -ey && dy <= ey;
         }
         return dx * dx + dy * dy <= c.hitRadius * c.hitRadius;

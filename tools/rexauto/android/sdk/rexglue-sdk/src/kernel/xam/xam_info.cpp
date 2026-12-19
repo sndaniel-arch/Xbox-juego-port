@@ -10,6 +10,7 @@
  */
 
 #include <rex/kernel/xam/module.h>
+#include <rex/system/flags.h>
 #include <rex/kernel/xam/private.h>
 #include <rex/logging.h>
 #include <rex/hook.h>
@@ -302,19 +303,12 @@ u32 XGetGameRegion_entry() {
 }
 
 u32 XGetLanguage_entry() {
-  auto desired_language = XLanguage::kEnglish;
-
-  // Switch the language based on game region.
-  // TODO(benvanik): pull from xex header.
-  uint32_t game_region = XEX_REGION_NTSCU;
-  if (game_region & XEX_REGION_NTSCU) {
-    desired_language = XLanguage::kEnglish;
-  } else if (game_region & XEX_REGION_NTSCJ) {
-    desired_language = XLanguage::kJapanese;
-  }
-  // Add more overrides?
-
-  return uint32_t(desired_language);
+  // R8: follow the user's selector (user_language cvar), same source
+  // as XCONFIG_USER_LANGUAGE. Was hardcoded English: latent trap for
+  // any patch/title that calls this instead of XConfig.
+  uint32_t lang = REXCVAR_GET(user_language);
+  if (lang >= 1 && lang <= 17) return lang;
+  return uint32_t(XLanguage::kEnglish);
 }
 
 u32 XamGetCurrentTitleId_entry() {

@@ -117,6 +117,7 @@ CommandProcessor::CommandProcessor(GraphicsSystem* graphics_system,
 CommandProcessor::~CommandProcessor() = default;
 
 bool CommandProcessor::Initialize() {
+  if (worker_thread_) return false; // R41 re-entry would orphan worker
   // Initialize the gamma ramps to their default (linear) values - taken from
   // what games set when starting with the sRGB (return value 1)
   // VdGetCurrentDisplayGamma.
@@ -143,13 +144,15 @@ bool CommandProcessor::Initialize() {
         return 0;
       }));
   worker_thread_->set_name("GPU Commands");
-  worker_thread_->Create();
-
+  if (XFAILED(worker_thread_->Create())) {
+    worker_running_ = false; worker_thread_.reset(); return false;
+  }
   return true;
 }
 
 void CommandProcessor::Shutdown() {
-  worker_running_ = false;
+  { std::lock_guard<std::mutex> lock(pending_fns_mutex_); worker_running_ = false; } // R41 same lock as CallInThread
+  pause_cv_.notify_all(); // R36
   write_ptr_index_event_->Set();
   // (Hunt v1.4.6 ronda 2, A4-R2-03.) Resume a paused worker before waiting
   // for it: Pause() parks the worker inside Suspend(), so a suspended worker
@@ -160,7 +163,7 @@ void CommandProcessor::Shutdown() {
   if (paused_) {
     Resume();
   }
-  worker_thread_->Wait(0, 0, 0, nullptr);
+  if (worker_thread_) worker_thread_->Wait(0, 0, 0, nullptr);
   worker_thread_.reset();
 }
 
@@ -176,6 +179,7 @@ void CommandProcessor::CallInThread(std::function<void()> fn) {
   bool run_inline = false;
   {
     std::lock_guard<std::mutex> lock(pending_fns_mutex_);
+    if (!worker_running_) return; // R41/R42 post-shutdown never queues
     if (pending_fns_.empty() && system::XThread::IsInThread(worker_thread_.get())) {
       run_inline = true;
     } else {
@@ -329,22 +333,19 @@ void CommandProcessor::Pause() {
   }
   paused_ = true;
 
-  thread::Fence fence;
-  CallInThread([this, &fence]() {
+  auto fence = std::make_shared<thread::Fence>();
+  CallInThread([this, fence]() {
     // (A4-R3-02.) The fence wait below is bounded now, so this fn can run
     // AFTER a later Resume() cleared paused_: suspending then would park
     // the worker with nobody left to resume it. Only suspend while the
     // pause is still in effect; signal the fence either way so the waiter
     // never blocks on a skipped suspend.
-    if (paused_) {
-      fence.Signal();
-      thread::Thread::GetCurrentThread()->Suspend();
-    } else {
-      fence.Signal();
-    }
+    fence->Signal();
+    std::unique_lock<std::mutex> lock(pause_mutex_);
+    pause_cv_.wait(lock, [this]() { return !paused_ || !worker_running_; });
   });
 
-  if (!fence.WaitFor(std::chrono::milliseconds(1000))) {
+  if (!fence->WaitFor(std::chrono::milliseconds(1000))) {
     // The worker is inside ExecutePrimaryBuffer (a long draw batch /
     // shader compile) and has not drained pending_fns_ yet. paused_
     // stays set, so the queued fn suspends it when it runs (the
@@ -359,12 +360,8 @@ void CommandProcessor::Resume() {
   if (!paused_) {
     return;
   }
-  paused_ = false;
-
-  if (!worker_thread_) {
-    return;
-  }
-  worker_thread_->thread()->Resume();
+  { std::lock_guard<std::mutex> lock(pause_mutex_); paused_ = false; }
+  pause_cv_.notify_all();
 }
 
 bool CommandProcessor::Save(::rex::stream::ByteStream* stream) {
@@ -1232,6 +1229,7 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
         }
       } else {
         rex::thread::MaybeYield();
+        if (!worker_running_) return false; // R40 shutdown never wedges here
       }
     }
   } while (!matched);

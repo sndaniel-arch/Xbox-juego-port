@@ -21,6 +21,7 @@
 #include <rex/system/function_dispatcher.h>
 #include <rex/system/thread_state.h>
 #include <rex/system/xthread.h>
+#include <atomic>
 
 extern "C" {
 #include "libavutil/log.h"
@@ -53,6 +54,14 @@ REXCVAR_DEFINE_BOOL(ffmpeg_verbose, false, "Audio", "Verbose FFmpeg output (debu
 // using the XMA* functions.
 
 namespace rex::audio {
+
+namespace {
+// R42: MMIO has no unregister API; once registered, Memory holds
+// this decoder as context. AudioSystem must leak (not destroy) a
+// decoder that ever registered, abandoned or not.
+std::atomic<bool> g_xma_mmio_registered{false};
+}  // namespace
+bool XmaDecoderNeedsLeak() { return g_xma_mmio_registered.load(); }
 
 XmaDecoder::XmaDecoder(runtime::FunctionDispatcher* function_dispatcher)
     : memory_(function_dispatcher->memory()), function_dispatcher_(function_dispatcher) {}
@@ -90,15 +99,20 @@ X_STATUS XmaDecoder::Setup(system::KernelState* kernel_state) {
   // Setup ffmpeg logging callback
   av_log_set_callback(av_log_callback);
 
+  if (worker_thread_ || context_data_first_ptr_) return X_STATUS_UNSUCCESSFUL; // R41 before MMIO
   // Register APU/XMA MMIO handlers
   // XMA registers are at 0x7FEA0000-0x7FEAFFFF
-  memory()->AddVirtualMappedRange(
-      0x7FEA0000,  // base address
-      0xFFFF0000,  // mask
-      0x0000FFFF,  // size (64KB)
-      this,        // context (XmaDecoder*)
-      reinterpret_cast<runtime::MMIOReadCallback>(MMIOReadRegisterThunk),
-      reinterpret_cast<runtime::MMIOWriteCallback>(MMIOWriteRegisterThunk));
+  // R37: unchecked registration = unhandled guest fault on first MMIO.
+  if (!memory()->AddVirtualMappedRange(
+          0x7FEA0000,  // base address
+          0xFFFF0000,  // mask
+          0x0000FFFF,  // size (64KB)
+          this,        // context (XmaDecoder*)
+          reinterpret_cast<runtime::MMIOReadCallback>(MMIOReadRegisterThunk),
+          reinterpret_cast<runtime::MMIOWriteCallback>(MMIOWriteRegisterThunk))) {
+    return X_STATUS_UNSUCCESSFUL;
+  }
+  g_xma_mmio_registered.store(true); // R42 context lifetime
   REXAPU_DEBUG("XMA: Registered MMIO handlers at 0x7FEA0000-0x7FEAFFFF");
 
   // Setup XMA context data.
@@ -107,6 +121,9 @@ X_STATUS XmaDecoder::Setup(system::KernelState* kernel_state) {
   // register.
   context_data_first_ptr_ = memory()->SystemHeapAlloc(sizeof(XMA_CONTEXT_DATA) * kContextCount, 256,
                                                       memory::kSystemHeapPhysical);
+  if (!context_data_first_ptr_) {  // R37 contexts at guest_ptr 0 = corruption
+    return X_STATUS_NO_MEMORY;
+  }
   context_data_last_ptr_ = context_data_first_ptr_ + (sizeof(XMA_CONTEXT_DATA) * kContextCount - 1);
   register_file_[XmaRegister::ContextArrayAddress] =
       memory()->GetPhysicalAddress(context_data_first_ptr_);
@@ -124,7 +141,7 @@ X_STATUS XmaDecoder::Setup(system::KernelState* kernel_state) {
 
   worker_running_ = true;
   work_event_ = rex::thread::Event::CreateAutoResetEvent(false);
-  assert_not_null(work_event_);
+  if (!work_event_) { worker_running_ = false; return X_STATUS_NO_MEMORY; } // R42 release assert is no-op
   worker_thread_ = system::object_ref<system::XHostThread>(
       new system::XHostThread(kernel_state, 128 * 1024, 0, [this]() {
         WorkerThreadMain();
@@ -132,8 +149,9 @@ X_STATUS XmaDecoder::Setup(system::KernelState* kernel_state) {
       }));
   worker_thread_->set_name("XMA Decoder");
 
-  worker_thread_->Create();
-
+  if (XFAILED(worker_thread_->Create())) {
+    worker_running_ = false; worker_thread_.reset(); return X_STATUS_NO_MEMORY;
+  }
   return X_STATUS_SUCCESS;
 }
 
@@ -166,6 +184,8 @@ void XmaDecoder::WorkerThreadMain() {
 
 void XmaDecoder::Shutdown() {
   if (!worker_thread_) {
+    // R40 partial Setup still owns context heap.
+    if (context_data_first_ptr_) { memory()->SystemHeapFree(context_data_first_ptr_); context_data_first_ptr_=0; context_data_last_ptr_=0; }
     return;
   }
 
@@ -181,11 +201,13 @@ void XmaDecoder::Shutdown() {
 
   // Wait up to 2 seconds for worker thread to exit gracefully.
   auto result = rex::thread::Wait(worker_thread_->thread(), false, std::chrono::milliseconds(2000));
-  const bool worker_exited = (result != rex::thread::WaitResult::kTimeout);
+  const bool worker_exited = (result == rex::thread::WaitResult::kSuccess); // R40 kFailed != exited
   if (!worker_exited) {
     REXAPU_WARN("XMA: Worker thread did not exit within 2s, abandoning");
   }
-  worker_thread_.reset();
+  // R41: if abandoned, keep worker_thread_ so a second Shutdown
+  // retries the wait instead of freeing the context heap under it.
+  if (worker_exited) worker_thread_.reset();
 
   // (Hunt v1.4.6 ronda 4, A4-R4-05.) When the worker did not exit, it may
   // still be inside XmaContext::Work() reading the context heap through
@@ -265,7 +287,7 @@ bool XmaDecoder::BlockOnContext(uint32_t guest_ptr, bool poll) {
 uint32_t XmaDecoder::ReadRegister(uint32_t addr) {
   auto r = (addr & 0xFFFF) / 4;
 
-  assert_true(r < XmaRegisterFile::kRegisterCount);
+  if (r >= XmaRegisterFile::kRegisterCount) return 0; // R39 OOB guard (assert is no-op in Release)
 
   switch (r) {
     case XmaRegister::ContextArrayAddress:
@@ -302,7 +324,7 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
   uint32_t r = (addr & 0xFFFF) / 4;
   value = rex::byte_swap(value);
 
-  assert_true(r < XmaRegisterFile::kRegisterCount);
+  if (r >= XmaRegisterFile::kRegisterCount) return; // R39 OOB guard
   register_file_[r] = value;
 
   if (r >= XmaRegister::Context0Kick && r <= XmaRegister::Context9Kick) {
@@ -332,7 +354,7 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
         }
       }
     }
-    work_event_->Set();
+    if (work_event_) work_event_->Set(); // R39 MMIO before Setup created it
   } else if (r >= XmaRegister::Context0Lock && r <= XmaRegister::Context9Lock) {
     // Context lock command.
     // This requests a lock by flagging the context.
@@ -403,6 +425,7 @@ void XmaDecoder::Pause() {
   // Pause/Resume are driven by the SDL lifecycle on one thread, so no
   // Resume can land between the drain and the paused_ store below.
   resume_fence_.TryConsume();
+  pause_fence_.TryConsume(); // R36 stale late signal
   paused_ = true;
 
   if (work_event_) {

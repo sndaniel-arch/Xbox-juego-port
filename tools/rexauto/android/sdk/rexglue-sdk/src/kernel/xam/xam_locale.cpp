@@ -263,17 +263,45 @@ uint8_t xeXamGetLocaleFromCountry(uint8_t id) {
 
 uint8_t xeXamGetLocaleEx(uint8_t max_country_id, uint8_t max_locale_id) {
   // TODO(gibbed): rework when XConfig is cleanly implemented.
-  uint8_t country_id = static_cast<uint8_t>(REXCVAR_GET(user_country));
+  // R9: validate before truncating (359 used to become 103/US) and
+  // treat locale 0 (unmapped country) as not found, not as "ZZ".
+  uint32_t country_raw = REXCVAR_GET(user_country);
+  // R15: invalid country falls through to language fallback below,
+  // same as an unmapped country (es + country 999 must not become US).
+  uint8_t country_id = (country_raw >= 1 && country_raw <= 111)
+      ? static_cast<uint8_t>(country_raw) : 0;
   /*if (XSUCCEEDED(xboxkrnl::xeExGetXConfigSetting(
           3, 14, &country_id, sizeof(country_id), nullptr))) {*/
   if (country_id <= max_country_id) {
     uint8_t locale_id = xeXamGetLocaleFromCountry(country_id);
-    if (locale_id <= max_locale_id) {
+    if (locale_id != 0 && locale_id <= max_locale_id) {
       return locale_id;
     }
   }
   /*}*/
 
+  // R14: unmapped country (locale 0, e.g. es-PE) falls back by the
+  // selected language before region, so Spanish does not become US.
+  {
+    uint32_t lang = REXCVAR_GET(user_language);
+    uint8_t by_lang = 0;
+    switch (lang) {
+      // R15: ids verified against xeXamGetLocaleString table above
+      // (R14 crossed it/de/fr/ko and omitted pt/ru).
+      case 5: by_lang = 31; break;   // es -> ES
+      case 6: by_lang = 19; break;   // it -> IT
+      case 3: by_lang = 13; break;   // de -> DE
+      case 4: by_lang = 12; break;   // fr -> FR
+      case 7: by_lang = 21; break;   // ko -> KR
+      case 2: by_lang = 20; break;   // ja -> JP
+      case 9: by_lang = 4; break;    // pt -> BR (bundle is brazilian)
+      case 12: by_lang = 37; break;  // ru -> RU
+      case 11: by_lang = 26; break;  // pl -> PL
+      case 1: by_lang = 36; break;   // en -> US
+      default: break;
+    }
+    if (by_lang != 0 && by_lang <= max_locale_id) return by_lang;
+  }
   // couldn't find locale, fallback from game region.
   auto game_region = xeXGetGameRegion();
   auto region = static_cast<uint8_t>((game_region & 0xFF00u) >> 8);
@@ -293,6 +321,20 @@ u32 XamGetLocale_entry() {
   return static_cast<uint8_t>(xeXamGetLocale());
 }
 
+// R9: XamGetLanguage/XamGetCountry return the id directly (like
+// XamGetLocale), not an HRESULT; the stub returned 0x80070490 as a
+// "language id". Follow the user's selector cvars, validated.
+u32 XamGetLanguage_entry() {
+  uint32_t lang = REXCVAR_GET(user_language);
+  if (lang >= 1 && lang <= 17) return lang;
+  return 1;  // English
+}
+u32 XamGetCountry_entry() {
+  uint32_t country = REXCVAR_GET(user_country);
+  if (country >= 1 && country <= 111) return country;
+  return 103;  // US
+}
+
 u32 XamGetOnlineCountryFromLocale_entry(u32 id) {
   return xeXamGetOnlineCountryFromLocale(id);
 }
@@ -308,6 +350,7 @@ u32 XamGetOnlineCountryString_entry(u32 id, u32 buffer_length, mapped_wstring bu
     return X_E_INVALIDARG;
   }
 
+  if (id > 255) return X_E_NOTFOUND;
   auto str = xeXamGetOnlineCountryString(static_cast<uint8_t>(id));
   if (!str) {
     return X_E_NOTFOUND;
@@ -340,6 +383,7 @@ u32 XamGetCountryString_entry(u32 id, u32 buffer_length, mapped_wstring buffer) 
     return X_E_INVALIDARG;
   }
 
+  if (id > 255) return X_E_NOTFOUND;
   auto str = xeXamGetCountryString(static_cast<uint8_t>(id));
   if (!str) {
     return X_E_NOTFOUND;
@@ -372,6 +416,7 @@ u32 XamGetLanguageString_entry(u32 id, u32 buffer_length, mapped_wstring buffer)
     return X_E_INVALIDARG;
   }
 
+  if (id > 255) return X_E_NOTFOUND;
   auto str = xeXamGetLanguageString(static_cast<uint8_t>(id));
   if (!str) {
     return X_E_NOTFOUND;
@@ -480,6 +525,7 @@ u32 XamGetLocaleString_entry(u32 id, u32 buffer_length, mapped_wstring buffer) {
     return X_E_INVALIDARG;
   }
 
+  if (id > 255) return X_E_NOTFOUND;
   auto str = xeXamGetLocaleString(static_cast<uint8_t>(id));
   if (!str) {
     return X_E_NOTFOUND;
@@ -504,11 +550,11 @@ u32 XamGetLocaleString_entry(u32 id, u32 buffer_length, mapped_wstring buffer) {
 }
 
 u32 XamGetLocaleFromOnlineCountry_entry(u32 id) {
-  return xeXamGetLocaleFromOnlineCountry(static_cast<uint8_t>(id));
+  return id > 255 ? 0 : xeXamGetLocaleFromOnlineCountry(static_cast<uint8_t>(id));
 }
 
 u32 XamGetLanguageFromOnlineLanguage_entry(u32 id) {
-  return xeXamGetLanguageFromOnlineLanguage(static_cast<uint8_t>(id));
+  return id > 255 ? 0 : xeXamGetLanguageFromOnlineLanguage(static_cast<uint8_t>(id));
 }
 
 u32 XamGetOnlineLanguageString_entry(u32 id, u32 buffer_length, mapped_wstring buffer) {
@@ -520,6 +566,7 @@ u32 XamGetOnlineLanguageString_entry(u32 id, u32 buffer_length, mapped_wstring b
     return X_E_INVALIDARG;
   }
 
+  if (id > 255) return X_E_NOTFOUND;
   auto str = xeXamGetOnlineLanguageString(static_cast<uint8_t>(id));
   if (!str) {
     return X_E_NOTFOUND;
@@ -544,12 +591,12 @@ u32 XamGetOnlineLanguageString_entry(u32 id, u32 buffer_length, mapped_wstring b
 }
 
 u32 XamGetCountryFromOnlineCountry_entry(u32 id) {
-  return xeXamGetCountryFromOnlineCountry(static_cast<uint8_t>(id));
+  return id > 255 ? 0 : xeXamGetCountryFromOnlineCountry(static_cast<uint8_t>(id));
 }
 
 u32 XamGetLocaleEx_entry(u32 max_country_id, u32 max_locale_id) {
-  return xeXamGetLocaleEx(static_cast<uint8_t>(max_country_id),
-                          static_cast<uint8_t>(max_locale_id));
+  return xeXamGetLocaleEx(static_cast<uint8_t>(std::min<u32>(max_country_id, 255)),
+                          static_cast<uint8_t>(std::min<u32>(max_locale_id, 255)));
 }
 
 }  // namespace xam
@@ -575,19 +622,19 @@ REX_EXPORT(__imp__XamGetCountryFromOnlineCountry,
            rex::kernel::xam::XamGetCountryFromOnlineCountry_entry)
 REX_EXPORT(__imp__XamGetLocaleEx, rex::kernel::xam::XamGetLocaleEx_entry)
 
-REX_EXPORT_STUB(__imp__XamFormatCurrency);
-REX_EXPORT_STUB(__imp__XamFormatMessage);
-REX_EXPORT_STUB(__imp__XamFormatSystemDateString);
-REX_EXPORT_STUB_RETURN(__imp__XamGetCountry, X_E_NOTFOUND);
+REX_EXPORT_STUB_RETURN(__imp__XamFormatCurrency, X_E_NOTFOUND);
+REX_EXPORT_STUB_RETURN(__imp__XamFormatMessage, X_E_NOTFOUND);
+REX_EXPORT_STUB_RETURN(__imp__XamFormatSystemDateString, X_E_NOTFOUND);
+REX_EXPORT(__imp__XamGetCountry, rex::kernel::xam::XamGetCountry_entry)
 REX_EXPORT_STUB_RETURN(__imp__XamGetCurrencyFormat, X_E_NOTFOUND);
-REX_EXPORT_STUB_RETURN(__imp__XamGetLanguage, X_E_NOTFOUND);
-REX_EXPORT_STUB(__imp__XamGetLanguageLocaleFallbackString);
-REX_EXPORT_STUB(__imp__XamGetLanguageTypeface);
-REX_EXPORT_STUB(__imp__XamGetLanguageTypefacePatch);
+REX_EXPORT(__imp__XamGetLanguage, rex::kernel::xam::XamGetLanguage_entry)
+REX_EXPORT_STUB_RETURN(__imp__XamGetLanguageLocaleFallbackString, X_E_NOTFOUND);
+REX_EXPORT_STUB_RETURN(__imp__XamGetLanguageTypeface, X_E_NOTFOUND);
+REX_EXPORT_STUB_RETURN(__imp__XamGetLanguageTypefacePatch, X_E_NOTFOUND);
 REX_EXPORT_STUB_RETURN(__imp__XamGetLocaleDateFormat, X_E_NOTFOUND);
 REX_EXPORT_STUB_RETURN(__imp__XamGetLocaleTimeFormat, X_E_NOTFOUND);
-REX_EXPORT_STUB(__imp__XamGetOnlineCountryFeatures);
+REX_EXPORT_STUB_RETURN(__imp__XamGetOnlineCountryFeatures, X_E_NOTFOUND);
 REX_EXPORT_STUB_RETURN(__imp__XamGetOnlineLanguageAndCountry, X_E_NOTFOUND);
 REX_EXPORT_STUB_RETURN(__imp__XamGetStoreFront, X_E_NOTFOUND);
-REX_EXPORT_STUB(__imp__XamUniSortCmpString);
-REX_EXPORT_STUB(__imp__XamValidateCountry);
+REX_EXPORT_STUB_RETURN(__imp__XamUniSortCmpString, X_E_NOTFOUND);
+REX_EXPORT_STUB_RETURN(__imp__XamValidateCountry, X_E_NOTFOUND);

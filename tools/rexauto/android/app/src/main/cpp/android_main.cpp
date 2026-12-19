@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <cctype>
 #include <atomic>
+#include <mutex>
 #include <chrono>
 #include <map>
 #include <sstream>
@@ -45,6 +46,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <vector>
@@ -52,6 +54,7 @@
 #include <fmt/format.h>
 
 #include "android_gamepad.h"
+namespace rexport::gamepad { void DetachVirtualPad(); } // R33 fwd (header upstream)
 #include "stfs_asset.h"
 #if REX_HAVE_ADRENOTOOLS
 #include <adrenotools/driver.h>
@@ -110,10 +113,29 @@ std::vector<std::string> ReadSettingsArgs(const std::string& path) {
     const auto eq = line.find('=');
     if (eq == std::string::npos || eq == 0) continue;
     if (line.rfind("env.", 0) == 0) {
-      // env.NAME=value -> setenv(NAME, value); consumed by getenv() readers
-      // such as the tolerant dispatcher (REX_HEAL_DISCOVER).
-      setenv(line.substr(4, eq - 4).c_str(), line.substr(eq + 1).c_str(), 1);
+      std::string name = line.substr(4, eq - 4);
+      auto ends = [&](const char* suf) {
+        size_t n = strlen(suf);
+        return name.size() >= n && name.compare(name.size() - n, n, suf) == 0;
+      };
+      bool pathy = ends("_DIR") || ends("_PATH") || ends("_FILE")
+          || name.find("CACHE") != std::string::npos
+          || name.find("ROOT") != std::string::npos;
+      bool ok = !pathy && (name == "REX_HEAL_DISCOVER" || name == "TZ"
+          || name == "REX_TZ_BIAS_MIN" || name == "REX_FPS_CAP"
+          || name.rfind("PANVK_", 0) == 0 || name.rfind("MESA_", 0) == 0
+          || name == "PAN_I_WANT_A_BROKEN_VULKAN_DRIVER");
+      if (ok) setenv(name.c_str(), line.substr(eq + 1).c_str(), 1);
       continue;
+    }
+    {
+      std::string key = line.substr(0, eq);
+      if (key == "game_data_root" || key == "user_data_root"
+          || key == "update_data_root" || key == "cache_root"
+          || key == "metadata_root" || key == "log_file"
+          || key == "gpu_plugin" || key == "dump_source"
+          || key == "dump_path" || key == "col_dlc_root" || key == "col_auto_install_dlc"
+          || key == "hid_mappings_file" || key == "cl") continue;
     }
     out.emplace_back("--" + line);
   }
@@ -163,12 +185,12 @@ std::string ReadOrientationHint(const std::string& internal_dir) {
   std::string base = internal_dir;
   while (!base.empty() && base.back() == '/') base.pop_back();
   const size_t slash = base.find_last_of('/');
-  if (slash == std::string::npos) return "LandscapeLeft";
+  if (slash == std::string::npos) return "LandscapeLeft LandscapeRight";
   // SDL_GetAndroidInternalStoragePath() is <app>/files; shared_prefs is
   // its sibling.
   const std::string prefs_path = base.substr(0, slash) + "/shared_prefs/graphics.xml";
   std::ifstream in(prefs_path, std::ios::binary);
-  if (!in) return "LandscapeLeft";
+  if (!in) return "LandscapeLeft LandscapeRight";
   std::string line;
   while (std::getline(in, line)) {
     // SharedPreferences XML, one entry per line:
@@ -180,11 +202,10 @@ std::string ReadOrientationHint(const std::string& internal_dir) {
     const size_t value_end = line.find('<', value_begin + 1);
     if (value_end == std::string::npos) break;
     const std::string value = line.substr(value_begin + 1, value_end - value_begin - 1);
-    if (value == "portrait") return "Portrait";
-    if (value == "auto") return "";
-    return "LandscapeLeft";
+    (void)value; // R20: landscape both sides, old prefs ignored
+    return "LandscapeLeft LandscapeRight";
   }
-  return "LandscapeLeft";
+  return "LandscapeLeft LandscapeRight";
 }
 
 std::string QueryNativeLibraryDir() {
@@ -558,10 +579,14 @@ void LoadCustomVulkanDriver(const std::string& internal_dir, const std::string& 
   const std::string cfg = internal_dir + "/" + kDriverDirName + "/" + kDriverConfigName;
   const std::string spec = ReadTrimmedFile(cfg);  // "<subdir>/<libvulkan_freedreno.so>"
   if (spec.empty()) return;
-  const auto slash = spec.rfind('/');
-  const std::string dir = internal_dir + "/" + kDriverDirName + "/" +
-                          (slash == std::string::npos ? "" : spec.substr(0, slash)) + "/";
-  const std::string so = slash == std::string::npos ? spec : spec.substr(slash + 1);
+  const auto slash = spec.find('/');
+  if (slash == std::string::npos || slash != spec.rfind('/')
+      || spec.find("\\") != std::string::npos) return;
+  const std::string slug = spec.substr(0, slash);
+  const std::string so = spec.substr(slash + 1);
+  if (slug.empty() || so.empty() || slug == "." || slug == ".."
+      || so == "." || so == "..") return;
+  const std::string dir = internal_dir + "/" + kDriverDirName + "/" + slug + "/";
   std::error_code ec;
   if (!std::filesystem::is_regular_file(dir + so, ec)) {
     ALOGE("custom GPU driver configured but %s%s is missing - using the system driver", dir.c_str(), so.c_str());
@@ -724,6 +749,35 @@ int RunAndroidApp() {
   std::string external_dir = external_c ? external_c : "";
   if (external_dir.empty()) {
     external_dir = fallback_external_dir;
+  }
+  // R7 single source of truth: Java pins its storage root in
+  // shared_prefs/storage_root.xml; native follows the same pin so a
+  // first launch without external (internal install) or an adoptable
+  // SD pin never splits Java and native across two roots.
+  if (const char* internal_pin_c = SDL_GetAndroidInternalStoragePath()) {
+    std::string prefs;
+    {
+      std::string pin_base(internal_pin_c);
+      auto pin_slash = pin_base.rfind('/');
+      if (pin_slash != std::string::npos) pin_base = pin_base.substr(0, pin_slash);
+      std::ifstream pin_in(pin_base + "/shared_prefs/storage_root.xml", std::ios::binary);
+      if (pin_in) prefs.assign(std::istreambuf_iterator<char>(pin_in),
+                               std::istreambuf_iterator<char>());
+    }
+    auto gt = prefs.find('>');
+    auto lt = prefs.find("</string>");
+    // find the string element carrying name="root"
+    auto name_pos = prefs.find("name=\"root\"");
+    if (name_pos != std::string::npos) {
+      gt = prefs.find('>', name_pos);
+      lt = prefs.find("</string>", name_pos);
+      if (gt != std::string::npos && lt != std::string::npos && lt > gt + 1) {
+        std::string pin = prefs.substr(gt + 1, lt - gt - 1);
+        std::error_code pin_ec;
+        if (!pin.empty() && std::filesystem::is_directory(pin, pin_ec))
+          external_dir = pin;
+      }
+    }
   }
 
   const std::string game_root = ReadTrimmedFile(external_dir + "/" + kConfigFileName);
@@ -899,7 +953,7 @@ int RunAndroidApp() {
   const std::vector<std::string> settings_args =
       ReadSettingsArgs(external_dir + "/" + kSettingsFileName);
   for (const auto& a : settings_args) {
-    ALOGI("setting: %s", a.c_str());
+    ALOGI("setting: %s", a.substr(0, a.find('=')).c_str()); // R21 key only, never value
     args.emplace_back(a);
   }
 
@@ -948,7 +1002,8 @@ int RunAndroidApp() {
     }
     std::unique_ptr<rex::ui::WindowedApp> app = creator(app_context);
     if (app->OnInitialize()) {
-      rexport::gamepad::EnsureVirtualPadAttached();
+      if (!rexport::gamepad::EnsureVirtualPadAttached())
+        REXLOG_ERROR("virtual gamepad attach failed: touch pad unavailable this session"); // R32
       // (Hunt v1.4.6, R-A-M4.) The runtime exists now, so every cvar the
       // game can ever set is registered: a settings.txt key still unknown
       // here is a typo (or a hand-added line for a module that never
@@ -965,6 +1020,7 @@ int RunAndroidApp() {
       result = EXIT_FAILURE;
     }
     app->InvokeOnDestroy();
+    rexport::gamepad::DetachVirtualPad(); // R33
   }
   REXLOG_INFO("android_main: exiting with code {}", result);
   return result;
@@ -991,18 +1047,12 @@ extern "C" {
 
 JNIEXPORT void JNICALL
 Java_com_rexauto_port_MainActivity_nativePauseEmulation(JNIEnv* /*env*/, jclass /*clazz*/) {
-  rex::Runtime* runtime = rex::Runtime::instance();
-  if (!runtime) return;
-  if (auto* graphics_system = runtime->graphics_system()) graphics_system->Pause();
-  if (auto* audio_system = runtime->audio_system()) audio_system->Pause();
+  rex::AndroidSetEmulationPaused(true);
 }
 
 JNIEXPORT void JNICALL
 Java_com_rexauto_port_MainActivity_nativeResumeEmulation(JNIEnv* /*env*/, jclass /*clazz*/) {
-  rex::Runtime* runtime = rex::Runtime::instance();
-  if (!runtime) return;
-  if (auto* audio_system = runtime->audio_system()) audio_system->Resume();
-  if (auto* graphics_system = runtime->graphics_system()) graphics_system->Resume();
+  rex::AndroidSetEmulationPaused(false);
 }
 
 }  // extern "C"

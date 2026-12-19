@@ -99,17 +99,16 @@ XThread::~XThread() {
   // Unregister first to prevent lookups while deleting.
   kernel_state_->UnregisterThread(this);
 
-  thread_.reset();
+  if (thread_) REXSYS_ERROR("Thread disposed without exiting"); // R40 before reset
+  // R40 last ref on own thread: destroying PosixThread here UAFs its tail.
+  if (thread_ && XThread::IsInThread(this)) { thread_.release(); REXSYS_WARN("XThread dtor on own thread: leaking host thread object"); }
+  else thread_.reset();
 
   kernel_state_->memory()->SystemHeapFree(scratch_address_);
   kernel_state_->memory()->SystemHeapFree(tls_static_address_);
   kernel_state_->memory()->SystemHeapFree(pcr_address_);
   FreeStack();
 
-  if (thread_) {
-    // TODO(benvanik): platform kill
-    REXSYS_ERROR("Thread disposed without exiting");
-  }
 }
 
 thread_local XThread* current_xthread_tls_ = nullptr;
@@ -333,6 +332,7 @@ void XThread::FreeStack() {
 }
 
 X_STATUS XThread::Create() {
+  if (thread_ || stack_alloc_base_) return X_STATUS_UNSUCCESSFUL; // R42 re-entry leaks/overwrites
   // Thread kernel object.
   if (!CreateNative<X_KTHREAD>()) {
     REXSYS_WARN("Unable to allocate thread object");
@@ -553,7 +553,8 @@ X_STATUS XThread::Exit(int exit_code) {
 }
 
 X_STATUS XThread::Terminate(int exit_code) {
-  // TODO(benvanik): inform the profiler that this thread is exiting.
+  if (guest_object<X_KTHREAD>()->terminated) return X_STATUS_SUCCESS; // R40 no double Release
+  guest_object<X_KTHREAD>()->terminated = 1;
 
   // Set exit code.
   X_KTHREAD* thread = guest_object<X_KTHREAD>();
@@ -570,9 +571,16 @@ X_STATUS XThread::Terminate(int exit_code) {
     FreeStack();
     ReleaseHandle();
     rex::thread::Thread::Exit(exit_code);
-  } else {
+  } else if (thread_) {
     thread_->Terminate(exit_code);
-    FreeStack();
+    // R42: Terminate is an async signal; freeing the guest stack
+    // before delivery lets the target run on reused memory. Leak
+    // the stack range deliberately (bounded, logged) and zero the
+    // fields so the destructor cannot free it under the target.
+    if (stack_alloc_base_) {
+      REXSYS_WARN("XThread::Terminate other: leaking guest stack {:08X} (async exit)", stack_alloc_base_);
+      stack_alloc_base_ = 0; stack_alloc_size_ = 0; stack_base_ = 0; stack_limit_ = 0;
+    }
     ReleaseHandle();
   }
 
@@ -615,7 +623,7 @@ void XThread::Execute() {
   auto* runtime = Runtime::instance();
   if (!runtime || !runtime->function_dispatcher()) {
     REXSYS_ERROR("XThread::Execute - Runtime not initialized");
-    return;
+    Exit(1); return; // R40 signal/unlink/free, never bare return
   }
 
   auto* dispatcher = runtime->function_dispatcher();
@@ -623,7 +631,7 @@ void XThread::Execute() {
   PPCFunc* func = dispatcher->GetFunction(address);
   if (!func) {
     REXSYS_ERROR("XThread::Execute - No function registered at {:08X}", address);
-    return;
+    Exit(1); return;
   }
 
   auto* ctx = thread_state_->context();
@@ -850,7 +858,7 @@ void XThread::RundownAPCs() {
 }
 
 int32_t XThread::QueryPriority() {
-  return thread_->priority();
+  return thread_ ? thread_->priority() : 0; // R40
 }
 
 void XThread::SetPriority(int32_t increment) {
@@ -872,7 +880,7 @@ void XThread::SetPriority(int32_t increment) {
   } else {
     target_priority = rex::thread::ThreadPriority::kNormal;
   }
-  if (!REXCVAR_GET(ignore_thread_priorities)) {
+  if (thread_ && !REXCVAR_GET(ignore_thread_priorities)) {
     thread_->set_priority(target_priority);
   }
 }
@@ -914,7 +922,7 @@ void XThread::SetActiveCpu(uint8_t cpu_index) {
   }
 
   if (rex::thread::logical_processor_count() >= 6) {
-    if (!REXCVAR_GET(ignore_thread_affinities)) {
+    if (thread_ && !REXCVAR_GET(ignore_thread_affinities)) {
       thread_->set_affinity_mask(uint64_t(1) << cpu_index);
     }
   } else {
@@ -969,7 +977,7 @@ X_STATUS XThread::Resume(uint32_t* out_suspend_count) {
   if (out_suspend_count) {
     *out_suspend_count = previous_suspend_count;
   }
-  return thread_->Resume(&unused_host_suspend_count) ? X_STATUS_SUCCESS : X_STATUS_UNSUCCESSFUL;
+  return thread_ && thread_->Resume(&unused_host_suspend_count) ? X_STATUS_SUCCESS : X_STATUS_UNSUCCESSFUL; // R40
 #elif REX_PLATFORM_LINUX || REX_PLATFORM_MAC
   bool should_resume_host = false;
   {
@@ -986,7 +994,7 @@ X_STATUS XThread::Resume(uint32_t* out_suspend_count) {
   }
 
   // Self-suspended threads are resumed via guest suspend count transitions.
-  if (should_resume_host) {
+  if (should_resume_host && thread_) {
     thread_->Resume(&unused_host_suspend_count);
   }
   return X_STATUS_SUCCESS;
@@ -998,7 +1006,7 @@ X_STATUS XThread::Resume(uint32_t* out_suspend_count) {
   if (out_suspend_count) {
     *out_suspend_count = previous_suspend_count;
   }
-  return thread_->Resume(&unused_host_suspend_count) ? X_STATUS_SUCCESS : X_STATUS_UNSUCCESSFUL;
+  return thread_ && thread_->Resume(&unused_host_suspend_count) ? X_STATUS_SUCCESS : X_STATUS_UNSUCCESSFUL; // R40
 #endif
 }
 
@@ -1015,7 +1023,10 @@ X_STATUS XThread::Suspend(uint32_t* out_suspend_count) {
   if (guest_thread->suspend_count == 0) {
     return X_STATUS_SUCCESS;
   }
-  return thread_->Suspend(&unused_host_suspend_count) ? X_STATUS_SUCCESS : X_STATUS_UNSUCCESSFUL;
+  // R40 nested Suspend deadlocked: host count rose every call, Resume
+  // lowered it once at guest 0. Park host only on 0->1 transition.
+  if (previous_suspend_count != 0) return X_STATUS_SUCCESS;
+  return thread_ && thread_->Suspend(&unused_host_suspend_count) ? X_STATUS_SUCCESS : X_STATUS_UNSUCCESSFUL;
 }
 
 #if REX_PLATFORM_LINUX || REX_PLATFORM_MAC

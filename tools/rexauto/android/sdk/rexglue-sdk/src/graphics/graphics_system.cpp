@@ -122,6 +122,7 @@ X_STATUS GraphicsSystem::SetupPresentation(ui::WindowedAppContext* app_context) 
 
 X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dispatcher,
                                        system::KernelState* kernel_state) {
+  if (command_processor_ || vsync_worker_thread_) return X_STATUS_UNSUCCESSFUL; // R42 re-entry orphans workers/MMIO
   memory_ = function_dispatcher->memory();
   function_dispatcher_ = function_dispatcher;
   kernel_state_ = kernel_state;
@@ -154,12 +155,15 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
 
   // Register GPU MMIO handlers
   // GPU registers are at 0x7FC80000-0x7FCFFFFF
-  memory_->AddVirtualMappedRange(0x7FC80000,  // base address
+  if (!memory_->AddVirtualMappedRange(0x7FC80000,  // base address
                                  0xFFFF0000,  // mask
                                  0x0000FFFF,  // size (64KB)
                                  this,        // context (GraphicsSystem*)
                                  reinterpret_cast<runtime::MMIOReadCallback>(ReadRegisterThunk),
-                                 reinterpret_cast<runtime::MMIOWriteCallback>(WriteRegisterThunk));
+                                 reinterpret_cast<runtime::MMIOWriteCallback>(WriteRegisterThunk))) {
+    REXGPU_ERROR("Unable to register GPU MMIO range"); // R39 like XMA R37
+    return X_STATUS_UNSUCCESSFUL;
+  }
 
   // Guest vblank timer based on the configured guest video mode.
   vsync_worker_running_ = true;
@@ -292,6 +296,7 @@ void GraphicsSystem::Shutdown() {
   // Android destroy path hard-exits without reaching Shutdown at all --
   // so Pause() cannot be relied on to close this window; only stopping
   // and joining the thread does.
+  if (command_processor_) command_processor_->Resume(); // R41 vsync may wait on CP
   if (vsync_worker_thread_) {
     vsync_worker_running_ = false;
     vsync_worker_thread_->Wait(0, 0, 0, nullptr);
@@ -371,7 +376,7 @@ uint32_t GraphicsSystem::ReadRegister(uint32_t addr) {
       }
   }
 
-  assert_true(r < RegisterFile::kRegisterCount);
+  if (r >= RegisterFile::kRegisterCount) return 0; // R39 OOB guard
   return register_file_.values[r];
 }
 
@@ -426,7 +431,7 @@ void GraphicsSystem::WriteRegister(uint32_t addr, uint32_t value) {
     }
   }
 
-  assert_true(r < RegisterFile::kRegisterCount);
+  if (r >= RegisterFile::kRegisterCount) return; // R39 OOB guard
   register_file_.values[r] = value;
 }
 
@@ -494,7 +499,7 @@ void GraphicsSystem::ClearCaches() {
   if (!command_processor_) {
     return;
   }
-  command_processor_->CallInThread([&]() { command_processor_->ClearCaches(); });
+  command_processor_->CallInThread([this]() { command_processor_->ClearCaches(); });
 }
 
 void GraphicsSystem::InvalidateGpuMemory() {
@@ -502,7 +507,7 @@ void GraphicsSystem::InvalidateGpuMemory() {
   if (!command_processor_) {
     return;
   }
-  command_processor_->CallInThread([&]() { command_processor_->InvalidateGpuMemory(); });
+  command_processor_->CallInThread([this]() { command_processor_->InvalidateGpuMemory(); });
 }
 
 void GraphicsSystem::pin_command_processor_thread(uint64_t mask) {

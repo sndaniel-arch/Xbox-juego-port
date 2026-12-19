@@ -46,25 +46,38 @@ public class MainActivity extends SDLActivity {
         // marcador asset:game.stfs y relanza; en la segunda entrada el root
         // ya es valido y se entra directo al juego.
         super.onCreate(savedInstanceState);
+        SetupActivity.noteMainCreated();
+        if (SDLActivity.mBrokenLibraries) {
+            // SDL already showed its error dialog; do not stack ours,
+            // install the pad or redirect over it. Process is poisoned:
+            // next JUGAR relaunches fresh.
+            SetupActivity.noteMainDestroyed();
+            return;
+        }
         // Launcher builds open on the launcher home (game/DLC state and
         // options); only JUGAR (or a settings restart) comes here with
         // the play extra. FULL builds keep tap-and-play.
         if (!BuildConfig.FULL && !getIntent().getBooleanExtra("play", false)) {
+            SetupActivity.noteMainDestroyed();
             startActivity(new Intent(this, SetupActivity.class));
             finish();
             return;
         }
         if (!GameFiles.hasValidGameRoot(this)) {
+            SetupActivity.noteMainDestroyed();
             startActivity(new Intent(this, SetupActivity.class));
             finish();
             return;
         }
+        // Cutout/immersive before any guard dialog or SDL surface sizing.
+        applyImmersive();
         // Direct icon launch must not run on a stale settings.txt: prefs
         // and the file can diverge when settings changed in the launcher.
         try {
             new GraphicsSettings(this).write(this);
         } catch (Exception e) {
             Log.w("MainActivity", "settings write failed", e);
+            android.widget.Toast.makeText(this, getString(R.string.err_settings_write, e.getMessage()==null?e.toString():e.getMessage()), android.widget.Toast.LENGTH_LONG).show();
         }
         // (Ronda 3, Auditor A, R3-A1.) Enforce the experimental switch HERE:
         // GraphicsSettings promises the custom driver "only loads when a zip
@@ -153,9 +166,9 @@ public class MainActivity extends SDLActivity {
             w.setAttributes(lp);
         }
         applyImmersive();
-        if (PadSettings.get(this).enabled()) {
-            mGamepad = VirtualPadView.install(this);
-        }
+        // Always install: disabled pad still shows gear-only tab so
+        // settings stay reachable in game (R8 trap fix).
+        mGamepad = VirtualPadView.install(this);
     }
 
     /**
@@ -209,14 +222,9 @@ public class MainActivity extends SDLActivity {
 
     /** Orientation chosen in the launcher (Graphics dialog); landscape by default. */
     private void applyOrientation() {
-        String o = new GraphicsSettings(this).orientation();
-        int req;
-        switch (o) {
-            case "portrait": req = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT; break;
-            case "auto": req = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_USER; break;
-            default: req = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE;
-        }
-        setRequestedOrientation(req);
+        // R20: landscape both sides, always (user order).
+        setRequestedOrientation(
+                android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
     }
 
     /**
@@ -237,13 +245,16 @@ public class MainActivity extends SDLActivity {
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         // GPU driver zip picked from the hidden in-game menu (GraphicsDialog).
-        if (requestCode == GraphicsDialog.REQ_PICK_DRIVER && resultCode == RESULT_OK) {
-            GraphicsDialog.onDriverPicked(this, data);
+        if (requestCode == GraphicsDialog.REQ_PICK_DRIVER) {
+            GraphicsDialog.onDriverPickerClosed();
+            if (resultCode == RESULT_OK && data != null)
+                GraphicsDialog.onDriverPicked(this, data);
         }
     }
 
     @Override
     protected void onPause() {
+        if (isInMultiWindowMode()) { super.onPause(); return; } // R27 split-screen keeps guest running; onStop pauses when hidden
         if (mGamepad != null) mGamepad.onHostPause();
         // (Hunt v1.4.6 ronda 7, A4-R7-01.) The !mHasMultiWindow gate is
         // gone: it is (SDK_INT >= 24) and minSdk is 28, so it was true on
@@ -284,12 +295,26 @@ public class MainActivity extends SDLActivity {
      */
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
-        if (hasFocus) { resumeEmulation(); applyImmersive(); } else pauseEmulation();
+        if (hasFocus) { resumeEmulation(); applyImmersive(); }
+        else {
+            if (!isInMultiWindowMode()) { if (mGamepad != null) mGamepad.onHostPause(); pauseEmulation(); } // R26 multi-window guest keeps running
+        }
         super.onWindowFocusChanged(hasFocus);
     }
 
     /** Hide system bars in game (immersive sticky, swipe brings them back). */
     private void applyImmersive() {
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 28) {
+                if (android.os.Build.VERSION.SDK_INT >= 30)
+                    getWindow().setDecorFitsSystemWindows(false);
+                android.view.WindowManager.LayoutParams lp = getWindow().getAttributes();
+                lp.layoutInDisplayCutoutMode = android.os.Build.VERSION.SDK_INT >= 30
+                        ? android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                        : android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                getWindow().setAttributes(lp);
+            }
+        } catch (Throwable ignored) { }
         if (android.os.Build.VERSION.SDK_INT >= 30) {
             android.view.WindowInsetsController c = getWindow().getInsetsController();
             if (c != null) {
@@ -328,12 +353,14 @@ public class MainActivity extends SDLActivity {
         // unfocused pane is still visible and SDL keeps running); the
         // onWindowFocusChanged(true) callback resumes in the normal
         // case, so skipping here loses nothing.
+        if (mGamepad != null) mGamepad.onSettingsChanged(); // R21 launcher pad changes apply on return
         if (shouldResumeEmulation()) resumeEmulation();
         super.onResume();
     }
 
     @Override
     protected void onStop() {
+        if (mGamepad != null) mGamepad.onHostPause(); // R36
         if (mHasMultiWindow) pauseEmulation();
         super.onStop();
     }
@@ -419,6 +446,15 @@ public class MainActivity extends SDLActivity {
         try { nativeResumeEmulation(); } catch (Throwable t) { Log.w("MainActivity", "resume emulation failed", t); }
     }
 
+    /** R35: every close path marks finishing, so JUGAR never
+     *  REORDER_TO_FRONTs a dying MainActivity (SDL finish, game-
+     *  requested exit and dialog exit all pass through here). */
+    @Override
+    public void finish() {
+        SetupActivity.noteMainFinishing();
+        super.finish();
+    }
+
     /**
      * (Hunt v1.4.6 ronda 7, A4-R7-02.) The Android gesture back (edge
      * swipe, the default navigation on Android 16) reaches here, while
@@ -462,13 +498,46 @@ public class MainActivity extends SDLActivity {
     public void onBackPressed() {
         if (isFinishing() || isDestroyed()) return;
         if (mExitConfirmDialog != null && mExitConfirmDialog.isShowing()) return;
-        mExitConfirmDialog = new AlertDialog.Builder(this)
+        mExitConfirmDialog = DialogPad.builder(this, R.style.AppDialogTheme)
                 .setTitle(R.string.exit_confirm_title)
                 .setMessage(R.string.exit_confirm_msg)
-                .setPositiveButton(R.string.exit_confirm_yes, (d, w) -> super.onBackPressed())
-                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(android.R.string.cancel, null)
+                .setNegativeButton(R.string.exit_confirm_yes, (d, w) -> { SetupActivity.noteMainFinishing(); superOnBackPressed(); })
                 .create();
+        DialogPad.markSafeButton(mExitConfirmDialog, AlertDialog.BUTTON_POSITIVE); // R29
+        mExitConfirmDialog.setOnShowListener(d -> {
+            mExitConfirmDialog.getButton(AlertDialog.BUTTON_POSITIVE).requestFocus();
+            android.widget.Button yes = mExitConfirmDialog.getButton(AlertDialog.BUTTON_NEGATIVE);
+            if (yes != null) { yes.setEnabled(false);
+                yes.postDelayed(() -> { if (mExitConfirmDialog != null && mExitConfirmDialog.isShowing()) yes.setEnabled(true); }, 900); }
+        });
         mExitConfirmDialog.show();
+    }
+
+    /** 3-button navigation Back arrives as KEYCODE_BACK and SDL consumes
+     *  it as a native key, so onBackPressed never fired and there was no
+     *  exit. Intercept only non-gamepad sources: a physical pad sending
+     *  BACK must keep reaching the game. Dialogs have their own window. */
+    @Override
+    public boolean dispatchKeyEvent(android.view.KeyEvent event) {
+        if (event.getKeyCode() == android.view.KeyEvent.KEYCODE_BACK) {
+            int src = event.getSource();
+            if (event.getDeviceId() >= 0) {
+                android.view.InputDevice dev =
+                        android.view.InputDevice.getDevice(event.getDeviceId());
+                if (dev != null) src |= dev.getSources();
+            }
+            boolean gamepad = (src & android.view.InputDevice.SOURCE_GAMEPAD)
+                    == android.view.InputDevice.SOURCE_GAMEPAD
+                    || (src & android.view.InputDevice.SOURCE_JOYSTICK)
+                    == android.view.InputDevice.SOURCE_JOYSTICK;
+            if (!gamepad) {
+                if (event.getAction() == android.view.KeyEvent.ACTION_DOWN
+                        && event.getRepeatCount() == 0) onBackPressed();
+                return true;
+            }
+        }
+        return super.dispatchKeyEvent(event);
     }
 
     @Override
@@ -480,9 +549,39 @@ public class MainActivity extends SDLActivity {
         SDLActivity self = mSingleton;
         if (self == null || uri == null) return null;
         try {
-            return self.getContentResolver().openFileDescriptor(Uri.parse(uri), mode == null ? "r" : mode);
+            if (mode != null && !mode.equals("r")) return null;
+            return self.getContentResolver().openFileDescriptor(Uri.parse(uri), "r");
         } catch (Exception e) {
             return null;
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        SetupActivity.noteMainFinishing();
+        super.onDestroy();
+        // R5: SDLActivity.onDestroy joins the SDL thread for up to 5 s
+        // and may return with the guest still alive. Only then may the
+        // launcher mutate the copy; otherwise keep sMainAlive set so
+        // import/delete stay blocked until the process is restarted.
+        Thread t = SDLActivity.mSDLThread;
+        if (t == null || !t.isAlive()) SetupActivity.noteMainDestroyed();
+        else {
+            SetupActivity.noteGuestOrphan();
+            Thread watcher = new Thread(() -> {
+                boolean done = false;
+                while (!done) {
+                    try { t.join(); done = true; }
+                    catch (InterruptedException ignored) { }
+                }
+                SetupActivity.noteGuestDead();
+            }, "guest-watcher");
+            watcher.setDaemon(true);
+            try { watcher.start(); }
+            catch (Throwable e) {
+                // Revalidate lazily: SetupActivity checks thread liveness.
+                SetupActivity.noteGuestWatcherFailed(t);
+            }
         }
     }
 }

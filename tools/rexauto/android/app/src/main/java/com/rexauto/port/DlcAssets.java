@@ -66,16 +66,17 @@ public final class DlcAssets {
     // asset name (= STFS header content ID). Mirrors DLC_TABLE in
     // tools/run-release-build-full-v141.sh (verified against private/dlc/
     // by binary header parse + MD5, hunt 2 DLC P1-1).
-    private static final Map<String, String> DLC_MD5 = new HashMap<>();
-    static {
-        DLC_MD5.put("59AAD9B1F3DD5A03D8EB66466FA476847498EFF4", "a21e628bd06eed90e2529bb1ad25e676");
-        DLC_MD5.put("83FEB636B64A47F8FEC9EA2A55E254DCE89D00C0", "9ec94e6183ebcc683135a4a56c1cd952");
-        DLC_MD5.put("A199ACED8CEDB007C46061ABA294E05EA2E241EC", "55493377f7dfa2413df13c2072f9cde7");
-        DLC_MD5.put("52BFDD521AA72DE41A97B13C656332E79C093DAB", "bb2fbd72ab816b94b24537c27727bc1d");
-        DLC_MD5.put("0811DFC11EC23BE00C74477AC169DA4F77A207C8", "ed00afdffad0e25db0c902edd7bbaf4e");
-        DLC_MD5.put("10E4CBDC2A9A2F3C60A44FEC0A856A423CC627E4", "94383465dcace58af95039ff22b090c8");
-        DLC_MD5.put("8841A722359BB5191DF248F105C09A57CE9E2619", "4ac8b8f015aa32e284e25f6965b9310f");
+    /** Expected MD5 derived from TABLE (single source, no desync). */
+    private static String expectedMd5(String contentId) {
+        Info i = infoForContentId(contentId);
+        return i == null ? null : i.md5;
     }
+
+    private static boolean isKnownDlc(String contentId) {
+        return infoForContentId(contentId) != null;
+    }
+
+    // R30: dlc_seal dead code removed; MD5 always.
 
     private DlcAssets() { }
 
@@ -119,44 +120,271 @@ public final class DlcAssets {
         return new File(GameFiles.dataDir(ctx), ASSET_DIR);
     }
 
-    /** Installed means staged with the exact expected MD5, not just present. */
+    /** Installed means staged with the exact expected MD5, not just
+     *  present. R24: MD5 always (no forgeable seal). */
     public static boolean isInstalled(Context ctx, Info info) {
         File f = new File(dlcDir(ctx), info.contentId);
-        return f.isFile() && info.md5.equals(md5Of(f));
+        if (!f.isFile()) return false;
+        // R24: size|mtime seal forgeable/bitrot-blind; MD5 always.
+        boolean ok = info.md5.equals(md5Of(f));
+        return ok;
     }
 
+    /** R32 one-pass snapshot: each DLC hashed at most once. */
+    public static final class Snap {
+        public final boolean[] present, nativeInstalled;
+        public final int presentCount, nativeCount, preparedCount;
+        Snap(boolean[] p, boolean[] n) {
+            present = p; nativeInstalled = n;
+            int pc = 0, nc = 0, pr = 0;
+            for (int i = 0; i < p.length; i++) {
+                if (p[i]) pc++;
+                if (n[i]) nc++; else if (p[i]) pr++;
+            }
+            presentCount = pc; nativeCount = nc; preparedCount = pr;
+        }
+    }
+    public static Snap snapshot(Context ctx) {
+        boolean[] p = new boolean[TABLE.length], n = new boolean[TABLE.length];
+        for (int i = 0; i < TABLE.length; i++) {
+            if (isRemoved(ctx, TABLE[i].contentId)) continue;
+            n[i] = isNativeInstalled(ctx, TABLE[i].contentId);
+            p[i] = n[i] || isInstalled(ctx, TABLE[i]);
+        }
+        return new Snap(p, n);
+    }
     public static int installedCount(Context ctx) {
         int n = 0;
         for (Info i : TABLE) if (isInstalled(ctx, i)) n++;
         return n;
     }
 
-    /** Remove the staged package; the native installer prunes the rest. */
+    /** Remove staged AND native-installed copies. R6: relying on the
+     *  native prune lied when col_auto_install_dlc=false (early return,
+     *  no prune): success was announced while the DLC stayed playable.
+     *  The explicit user order wins regardless of auto-install. */
+    public static File tombstoneDir(Context ctx) {
+        return new File(GameFiles.rootDirPublic(ctx), "dlc-removed");
+    }
+    public static java.util.List<String> knownContentIds() {
+        java.util.List<String> out = new ArrayList<>();
+        for (Info i : TABLE) out.add(i.contentId);
+        return out;
+    }
+    public static boolean markRemoved(Context ctx, String contentId) {
+        try {
+            File td = tombstoneDir(ctx);
+            if (!td.isDirectory() && !td.mkdirs()) return false;
+            File t = new File(td, contentId.toUpperCase(java.util.Locale.US));
+            try (java.io.FileOutputStream fos = new java.io.FileOutputStream(t)) {
+                fos.write(1); fos.flush(); fos.getFD().sync();
+            }
+            return t.isFile();
+        } catch (Exception e) { return false; }
+    }
+    public static boolean isRemoved(Context ctx, String contentId) {
+        return new File(tombstoneDir(ctx), contentId.toUpperCase(java.util.Locale.US)).isFile();
+    }
+    public static boolean clearRemoved(Context ctx, String contentId) {
+        File t = new File(tombstoneDir(ctx), contentId.toUpperCase(java.util.Locale.US));
+        if (t.exists() && !t.delete()) return false;
+        return !t.exists();
+    }
+    public static File nativeInstalledDir(Context ctx, String contentId) {
+        String tid = BuildConfig.TITLE_ID.toUpperCase(java.util.Locale.US);
+        return new File(GameFiles.dataDir(ctx),
+                "0000000000000000/" + tid + "/00000002/" + contentId.toUpperCase(java.util.Locale.US));
+    }
+    public static File nativeHeader(Context ctx, String contentId) {
+        String tid = BuildConfig.TITLE_ID.toUpperCase(java.util.Locale.US);
+        return new File(GameFiles.dataDir(ctx),
+                "0000000000000000/" + tid + "/Headers/00000002/"
+                        + contentId.toUpperCase(java.util.Locale.US) + ".header");
+    }
+    public static boolean isNativeInstalled(Context ctx, String contentId) {
+        // R9: a lone .header is a half-finished native install, not a
+        // playable DLC; it only makes the id removable (below).
+        File d = nativeInstalledDir(ctx, contentId);
+        if (!d.isDirectory()) return false;
+        File hdr = nativeHeader(ctx, contentId);
+        if (!hdr.isFile() || hdr.length() != 340) return false; // R31 native header is exactly 340 B
+        return hasPayload(d, 0);
+    }
+    private static boolean hasPayload(File d, int depth) {
+        if (depth > 8) return false;
+        File[] kids = d.listFiles();
+        if (kids == null) return false;
+        for (File k : kids) {
+            if (k.isFile() && k.length() > 0
+                    && !k.getName().equalsIgnoreCase("__thumbnail.png")) return true;
+            if (k.isDirectory() && hasPayload(k, depth + 1)) return true;
+        }
+        return false;
+    }
+    /** One count for card, summaries and removes (R9). */
+    public static int presentCount(Context ctx) {
+        int n = 0;
+        for (Info i : TABLE) if (isPresent(ctx, i)) n++;
+        return n;
+    }
+    /** R15: staged-only (not native-installed) count, for honest text. */
+    public static int preparedCount(Context ctx) {
+        int n = 0;
+        for (Info i : TABLE)
+            if (!isRemoved(ctx, i.contentId) && !isNativeInstalled(ctx, i.contentId)
+                    && isInstalled(ctx, i)) n++;
+        return n;
+    }
+    public static int nativeCount(Context ctx) {
+        int n = 0;
+        for (Info i : TABLE)
+            if (!isRemoved(ctx, i.contentId) && isNativeInstalled(ctx, i.contentId)) n++;
+        return n;
+    }
+    /** Present = playable now or installable at boot; tombstoned staged does not count. */
+    public static boolean isPresent(Context ctx, Info info) {
+        if (isRemoved(ctx, info.contentId)) return false;
+        return isNativeInstalled(ctx, info.contentId) || isInstalled(ctx, info);
+    }
+    public static boolean anyRemovable(Context ctx) {
+        for (Info i : TABLE) if (isRemovable(ctx, i.contentId)) return true;
+        return false;
+    }
+    public static boolean isRemovable(Context ctx, String contentId) {
+        File[] staged = dlcDir(ctx).listFiles();
+        if (staged != null) for (File k : staged)
+            if (k.getName().equalsIgnoreCase(contentId)) return true;
+        return new File(dlcDir(ctx), contentId.toUpperCase(java.util.Locale.US)).exists()
+                || isNativeInstalled(ctx, contentId)
+                || nativeHeader(ctx, contentId).exists()
+                || nativeInstalledDir(ctx, contentId).exists();
+    }
+    /** Unknown 40-hex DLC ids present staged or native-installed, for removal. */
+    public static java.util.List<String> unknownPresentIds(Context ctx) {
+        java.util.TreeSet<String> out = new java.util.TreeSet<>();
+        File[] staged = dlcDir(ctx).listFiles();
+        if (staged != null) for (File f : staged)
+            if (f.getName().matches("[0-9A-Fa-f]{40}") && infoForContentId(f.getName()) == null)
+                out.add(f.getName().toUpperCase(java.util.Locale.US));
+        String tid = BuildConfig.TITLE_ID.toUpperCase(java.util.Locale.US);
+        File dir = new File(GameFiles.dataDir(ctx), "0000000000000000/" + tid + "/00000002");
+        File[] kids = dir.listFiles();
+        if (kids != null) for (File f : kids)
+            if (f.getName().matches("[0-9A-Fa-f]{40}") && infoForContentId(f.getName()) == null)
+                out.add(f.getName().toUpperCase(java.util.Locale.US));
+        File hdir = new File(GameFiles.dataDir(ctx), "0000000000000000/" + tid + "/Headers/00000002");
+        File[] hs = hdir.listFiles();
+        if (hs != null) for (File f : hs) {
+            String n = f.getName();
+            if (n.toLowerCase(java.util.Locale.US).endsWith(".header")) {
+                String id = n.substring(0, n.length() - 7);
+                if (id.matches("[0-9A-Fa-f]{40}") && infoForContentId(id) == null)
+                    out.add(id.toUpperCase(java.util.Locale.US));
+            }
+        }
+        return new java.util.ArrayList<>(out);
+    }
     public static boolean remove(Context ctx, Info info) {
-        File f = new File(dlcDir(ctx), info.contentId);
+        return removeByContentId(ctx, info.contentId);
+    }
+    public static boolean removeByContentId(Context ctx, String contentIdRaw) {
+        String contentId = contentIdRaw.toUpperCase(java.util.Locale.US);
+        // R8: tombstone is part of success, durable before deleting.
+        try {
+            File td = tombstoneDir(ctx);
+            if (!td.isDirectory() && !td.mkdirs()) return false;
+            File t = new File(td, contentId);
+            try (java.io.FileOutputStream fos = new java.io.FileOutputStream(t)) {
+                fos.write(1); fos.flush(); fos.getFD().sync();
+            }
+            if (!t.isFile()) return false;
+        } catch (Exception e) { return false; }
+        File f = new File(dlcDir(ctx), contentId);
         boolean ok = !f.exists() || f.delete();
-        new File(dlcDir(ctx), info.contentId + ".tmp").delete();
-        return ok;
+        // R10: lowercase variants must not survive a reported success.
+        File[] stagedKids = dlcDir(ctx).listFiles();
+        if (stagedKids == null && dlcDir(ctx).isDirectory()) ok = false; // R31 unknown != success
+        if (stagedKids != null) for (File k : stagedKids)
+            if (k.getName().equalsIgnoreCase(contentId)
+                    || k.getName().equalsIgnoreCase(contentId + ".tmp")
+                    || k.getName().equalsIgnoreCase(contentId + ".prev")
+                    || k.getName().equalsIgnoreCase(contentId + ".part"))
+                ok &= !k.exists() || k.delete();
+        new File(dlcDir(ctx), contentId + ".tmp").delete();
+        new File(dlcDir(ctx), contentId + ".prev").delete();
+        File installed = nativeInstalledDir(ctx, contentId);
+        File header = nativeHeader(ctx, contentId);
+        ok &= deleteTree(installed);
+        ok &= !header.exists() || header.delete();
+        File instParent = installed.getParentFile();
+        File[] instKids = instParent == null ? null : instParent.listFiles();
+        if (instKids == null && instParent != null && instParent.isDirectory()) ok = false;
+        if (instKids != null) for (File k : instKids)
+            if (k.getName().equalsIgnoreCase(contentId)) ok &= deleteTree(k);
+        File headParent = header.getParentFile();
+        File[] headKids = headParent == null ? null : headParent.listFiles();
+        if (headKids == null && headParent != null && headParent.isDirectory()) ok = false;
+        if (headKids != null) for (File k : headKids)
+            if (k.getName().equalsIgnoreCase(contentId + ".header"))
+                ok &= !k.exists() || k.delete();
+        return ok && !f.exists() && !installed.exists() && !header.exists()
+                && isRemoved(ctx, contentId);
+    }
+    private static boolean deleteTree(File f) {
+        // R39: broken symlink: exists() false but the link remains.
+        if (f == null) return true;
+        if (!f.exists() && !java.nio.file.Files.isSymbolicLink(f.toPath())) return true;
+        boolean ok = true;
+        boolean link = java.nio.file.Files.isSymbolicLink(f.toPath());
+        File[] kids = !link && f.isDirectory() ? f.listFiles() : null;
+        if (!link && f.isDirectory() && kids == null) return false; // R31
+        if (kids != null) for (File k : kids) ok &= deleteTree(k);
+        return f.delete() && ok;
     }
 
     public static String md5Hex(File file) { return md5Of(file); }
 
+    /** MD5 with import-cancellation checkpoints between chunks. */
+    public static String md5HexCancellable(File file) {
+        if (file.length() > 64L * 1024 * 1024) return null; // R29 hash cap
+        try (InputStream in = new FileInputStream(file)) {
+            MessageDigest md = MessageDigest.getInstance("MD5");
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                IsoExtractor.checkCancelled(); SetupActivity.touchOp();
+                md.update(buf, 0, n);
+            }
+            StringBuilder hex = new StringBuilder(32);
+            for (byte b : md.digest()) {
+                hex.append(Character.forDigit((b >> 4) & 0xF, 16));
+                hex.append(Character.forDigit(b & 0xF, 16));
+            }
+            return hex.toString();
+        } catch (java.io.IOException | NoSuchAlgorithmException e) {
+            return null;
+        }
+    }
+
     /** MD5 (lowercase hex) of a file, or null if it cannot be read. */
     private static String md5Of(File file) {
+        if (file.length() > 64L * 1024 * 1024) return null; // R29 hash cap
         try (InputStream in = new FileInputStream(file)) {
-            return md5OfStream(in);
+            return md5OfStream(in, false);
         } catch (IOException e) {
             return null;
         }
     }
 
     /** MD5 (lowercase hex) of an already-open stream, or null on failure. */
-    private static String md5OfStream(InputStream in) {
+    private static String md5OfStream(InputStream in, boolean cancellable) {
         try {
             MessageDigest md = MessageDigest.getInstance("MD5");
             byte[] buf = new byte[65536];
             int n;
-            while ((n = in.read(buf)) > 0) {
+            while ((n = in.read(buf)) != -1) {
+                if (cancellable) IsoExtractor.checkCancelled();
+                SetupActivity.touchOp(); // R42 heartbeat even non-cancellable counts
                 md.update(buf, 0, n);
             }
             StringBuilder hex = new StringBuilder(32);
@@ -198,10 +426,11 @@ public final class DlcAssets {
         // (the build script enforces N_DLC == 7), so a missing asset there
         // is always a repack/hand-build error worth warning about.
         if (BuildConfig.FULL) {
-            for (String expected : DLC_MD5.keySet()) {
+            for (Info info : TABLE) {
+                String expected = info.contentId;
                 boolean found = false;
                 for (String name : names) {
-                    if (expected.equals(name)) {
+                    if (expected.equalsIgnoreCase(name)) { // R41
                         found = true;
                         break;
                     }
@@ -240,9 +469,9 @@ public final class DlcAssets {
                     String n = f.getName();
                     boolean inAssets = false;
                     for (String a : names) {
-                        if (a.equals(n)) { inAssets = true; break; }
+                        if (a.equalsIgnoreCase(n)) { inAssets = true; break; } // R41
                     }
-                    if (DLC_MD5.containsKey(n) && !inAssets && f.isFile()) {
+                    if (isKnownDlc(n) && !inAssets && f.isFile()) {
                         Log.i(TAG, "DLC quitado del build, borrando staged: " + n);
                         f.delete();
                         new File(dlcDir, n + ".tmp").delete();
@@ -252,8 +481,19 @@ public final class DlcAssets {
         }
 
         for (String name : names) {
+            if (expectedMd5(name) == null) { Log.w(TAG, "DLC asset desconocido ignorado: " + name); continue; }
+            if (isRemoved(ctx, name)) continue;
             String assetPath = ASSET_DIR + "/" + name;
-            File dest = new File(dlcDir, name);
+            // R41: staged name is canonical uppercase content id.
+            File dest = new File(dlcDir, infoForContentId(name).contentId);
+            // R32: a directory with the package name blocked staging
+            // forever (rename always failed, log only). Apart it.
+            if (dest.isDirectory()) {
+                File apart = new File(dlcDir, name + ".corrupt-dir");
+                if (apart.exists()) apart = new File(dlcDir, name + ".corrupt-dir-" + java.util.UUID.randomUUID());
+                if (!dest.renameTo(apart))
+                    Log.w(TAG, "DLC dest es directorio y no se pudo apartar: " + name);
+            }
             try {
                 // Size check: skip the copy when the staged file already
                 // matches the asset. openFd only works on STORED assets
@@ -265,13 +505,16 @@ public final class DlcAssets {
                 } catch (IOException ignored) {
                     // Compressed asset: cannot verify size, keep any copy.
                 }
-                String expectedMd5 = DLC_MD5.get(name);
+                String expectedMd5 = expectedMd5(name);
                 if (dest.isFile() && assetLen >= 0 && dest.length() == assetLen) {
                     // Hunt 3, P2-2: size alone is not enough. A staged
                     // file with the right size but wrong bytes is
                     // re-copied from the asset instead of kept forever.
                     // Unknown names (not in DLC_MD5) are trusted by size.
-                    if (expectedMd5 == null || expectedMd5.equals(md5Of(dest))) {
+                    if (expectedMd5 == null) {
+                        continue;
+                    }
+                    if (expectedMd5.equals(md5Of(dest))) {
                         continue;
                     }
                     Log.w(TAG, "DLC con MD5 distinto, re-copiando: " + name);
@@ -297,13 +540,9 @@ public final class DlcAssets {
                     if (expectedMd5 == null) {
                         continue;
                     }
-                    String assetMd5;
-                    try (InputStream assetIn = assets.open(assetPath)) {
-                        assetMd5 = md5OfStream(assetIn);
-                    } catch (IOException ignored) {
-                        assetMd5 = null;
-                    }
-                    if (assetMd5 != null && assetMd5.equals(md5Of(dest))) {
+                    // R33: compare staged only against expected table MD5;
+                    // asset==staged corrupt pair must not be kept.
+                    if (expectedMd5.equals(md5Of(dest))) {
                         continue;
                     }
                     // Mismatch (o asset ilegible): caer a la copia de
@@ -313,13 +552,22 @@ public final class DlcAssets {
                 // Copy via a temp file + rename: a launch killed mid-copy
                 // must not leave a truncated package behind.
                 File tmp = new File(dlcDir, name + ".tmp");
+                try { if (java.nio.file.Files.isSymbolicLink(tmp.toPath())) tmp.delete(); } catch (Exception ignored) {}
+                if (tmp.isDirectory()) {
+                    File apartTmp = new File(dlcDir, name + ".tmp.corrupt-dir-" + java.util.UUID.randomUUID());
+                    if (!tmp.renameTo(apartTmp)) { Log.w(TAG, "DLC tmp es directorio: " + name); continue; }
+                }
+                if (assetLen > 64L*1024*1024 || dlcDir.getUsableSpace() < Math.max(assetLen,0) + 16L*1024*1024) { Log.w(TAG,"DLC sin espacio o demasiado grande: "+name); continue; }
                 try (InputStream in = assets.open(assetPath);
-                     OutputStream out = new FileOutputStream(tmp)) {
+                     FileOutputStream out = new FileOutputStream(tmp)) {
                     byte[] buf = new byte[65536];
-                    int n;
-                    while ((n = in.read(buf)) > 0) {
+                    int n; long copied = 0;
+                    while ((n = in.read(buf)) != -1) {
+                        copied += n;
+                        if (copied > 64L*1024*1024) throw new IOException("DLC asset too large");
                         out.write(buf, 0, n);
                     }
+                    out.flush(); out.getFD().sync();
                 }
                 // Hunt 3, P2-2: verify the fresh copy before it becomes
                 // the staged file. A bad asset (wrong bytes injected at

@@ -47,14 +47,27 @@ public final class IsoExtractor {
 
     private final SectorSource src;
 
+    /** Cancellation checkpoint shared by every extractor/copy path.
+     *  Set by SetupActivity for the duration of one operation (the
+     *  single-operation guard makes a static safe); checked between
+     *  chunks, never by interrupting a blocked SAF read. */
+    private static volatile java.util.function.BooleanSupplier sCancelCheck;
+    public static void setCancelCheck(java.util.function.BooleanSupplier c) { sCancelCheck = c; }
+    public static void checkCancelled() {
+        java.util.function.BooleanSupplier c = sCancelCheck;
+        if (c != null && c.getAsBoolean()) throw new ImportCancelled();
+    }
+
     IsoExtractor(SectorSource src) { this.src = src; }
 
     /** Opens a content:// or file path as an ISO; returns null if it is not GDFX. */
     public static IsoExtractor open(ContentResolver cr, Uri uri) throws IOException {
-        ParcelFileDescriptor pfd = cr.openFileDescriptor(uri, "r");
+        ParcelFileDescriptor pfd = cr.openFileDescriptor(uri, "r", SetupActivity.opSignal());
         if (pfd == null) throw new IOException("cannot open " + uri);
         FileChannel ch = new FileInputStream(pfd.getFileDescriptor()).getChannel();
         try {
+            if (ch.size() == 0) throw new IOException(
+                "Ese archivo viene de un proveedor que no permite leerlo por partes. Descárgalo primero a tu teléfono y elige la copia local.");
             for (long b : BASES) {
                 if (b + 0x10000 + 20 > ch.size()) continue;
                 ByteBuffer m = ByteBuffer.allocate(20);
@@ -135,6 +148,7 @@ public final class IsoExtractor {
         long rootSector = vd.getInt(0x14) & 0xFFFFFFFFL;
         long rootSize = vd.getInt(0x18) & 0xFFFFFFFFL;
         List<Entry> out = new ArrayList<>();
+        walkVisits = 0; // R29 per-list cap
         walk(rootSector, rootSize, "", out, 0, 0);
         return out;
     }
@@ -149,17 +163,23 @@ public final class IsoExtractor {
     // probado: el arreglo es acotar, no demostrarlo.
     private static final long WALK_TOTAL_BUDGET = 128L << 20;
 
+    private int walkVisits;
     private void walk(long sector, long size, String prefix, List<Entry> out, int depth, long retained) throws IOException {
-        if (depth > 16 || size <= 0 || size > (64L << 20)) return;
+        if (++walkVisits > 65536) throw new IOException("ISO too many directories");
+        if (depth > 16 || size > (64L << 20)) throw new IOException("ISO directory too deep or too large");
+        if (size <= 0) return;
         int n = (int) ((size + 0x7FF) & ~0x7FFL);
-        if (retained + n > WALK_TOTAL_BUDGET) return;
+        if (retained + n > WALK_TOTAL_BUDGET) throw new IOException("ISO directory budget exceeded (truncated or corrupt)");
         ByteBuffer d = readSector(sector, n);
         HashSet<Integer> seen = new HashSet<>();
         ArrayDeque<Integer> stack = new ArrayDeque<>();
         stack.push(0);
         while (!stack.isEmpty()) {
+            checkCancelled();
+            if (out.size() > 65536) throw new IOException("ISO too many entries");
             int pos = stack.pop();
             if (!seen.add(pos)) continue;
+            if (seen.size() > 65536) throw new IOException("ISO too many entries"); // R30 OOM cap
             int o = pos * 4;
             if (o + 0x0E > d.limit()) continue;
             int left = d.getShort(o) & 0xFFFF, right = d.getShort(o + 2) & 0xFFFF;
@@ -185,22 +205,37 @@ public final class IsoExtractor {
     public File extractAll(File dest, Progress progress) throws IOException {
         List<Entry> files = list();
         long total = 0;
-        for (Entry e : files) total += e.size;
+        for (Entry e : files) {
+            total = Math.addExact(total, e.size);
+            if (total > (16L << 30)) throw new IOException("ISO: total extraído supera 16 GiB (imagen corrupta)");
+            if (e.sector < 0 || e.size < 0) throw new IOException("ISO: entrada inválida " + e.rel);
+        }
         long done = 0;
         File xex = null;
+        java.util.Set<String> seenPaths = new java.util.HashSet<>();
         byte[] chunk = new byte[1 << 20];
         for (Entry e : files) {
+            checkCancelled();
+            // R18: never trust import markers shipped in the image.
+            if (new File(e.rel).getName().startsWith(".import-")) continue;
             File out = new File(dest, e.rel);
             // (Caza ronda 6, A4-R6-06.) startsWith sin separador dejaba
             // pasar un hermano con prefijo (game-evil pasa como game):
             // exigir el separador tras el destino.
-            if (!out.getCanonicalPath().startsWith(dest.getCanonicalPath() + File.separator)) continue;
+            if (!out.getCanonicalPath().startsWith(dest.getCanonicalPath() + File.separator)) throw new IOException("ISO: ruta fuera de destino " + e.rel);
+            if (!seenPaths.add(e.rel.toLowerCase(java.util.Locale.US))
+                        || !seenPaths.add((e.rel + ".part").toLowerCase(java.util.Locale.US)))
+                throw new IOException("duplicate file in image: " + e.rel);
+            if ((out.getName().equalsIgnoreCase("default.xex") || out.getName().toLowerCase(java.util.Locale.US).endsWith(".ipk")) && e.size <= 0)
+                throw new IOException("default.xex declares 0 bytes in the image");
             File parent = out.getParentFile();
             if (parent != null && !parent.isDirectory() && !parent.mkdirs()) throw new IOException("mkdir " + parent);
-            if (!(out.isFile() && out.length() == e.size)) {
-                try (OutputStream os = new FileOutputStream(out)) {
+            {
+                File tmpOut = new File(parent, out.getName() + ".part");
+                try (FileOutputStream os = new FileOutputStream(tmpOut)) {
                     long remaining = e.size, sec = e.sector;
                     while (remaining > 0) {
+                        checkCancelled();
                         int n = (int) Math.min(chunk.length, remaining);
                         int padded = (n + 0x7FF) & ~0x7FF;
                         ByteBuffer b = readSector(sec, padded);
@@ -210,12 +245,13 @@ public final class IsoExtractor {
                         done += n;
                         if (progress != null) progress.onProgress(e.rel, done, total);
                     }
+                    os.flush(); os.getFD().sync();
                 }
-            } else {
-                done += e.size;
-                if (progress != null) progress.onProgress(e.rel, done, total);
+                if (tmpOut.length() != e.size) throw new IOException("truncated file " + e.rel + ": wrote " + tmpOut.length() + " of " + e.size + " bytes");
+                if (out.exists() && !out.delete()) throw new IOException("cannot replace " + e.rel);
+                if (!tmpOut.renameTo(out)) throw new IOException("cannot install " + e.rel);
             }
-            if (out.getName().equalsIgnoreCase("default.xex")) xex = out;
+            if (out.getName().equalsIgnoreCase("default.xex") && (xex == null || depthOf(out) < depthOf(xex))) xex = out;
         }
         return xex;
     }
@@ -224,12 +260,26 @@ public final class IsoExtractor {
 
     /** Plain stream copy used for a picked default.xex / loose files. */
     public static void copyStream(InputStream in, File dest) throws IOException {
+        copyStream(in, dest, null);
+    }
+    public static void copyStream(InputStream in, File dest, Progress progress) throws IOException {
         File parent = dest.getParentFile();
         if (parent != null) parent.mkdirs();
-        try (OutputStream out = new FileOutputStream(dest)) {
+        try (FileOutputStream out = new FileOutputStream(dest)) {
             byte[] buf = new byte[1 << 20];
-            int n;
-            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            int n; long done = 0;
+            while ((n = in.read(buf)) != -1) {
+                checkCancelled(); done += n;
+                if (done > (16L << 30)) throw new IOException("copia supera 16 GiB");
+                if ((done & ((64L << 20) - 1)) < n && dest.getParentFile() != null
+                        && dest.getParentFile().getUsableSpace() < (256L << 20))
+                    throw new IOException("sin espacio libre suficiente");
+                out.write(buf, 0, n);
+                if (progress != null) progress.onProgress(dest.getName(), done, -1);
+            }
+            out.flush(); out.getFD().sync(); // R24 fsync extracted copy
         }
     }
+
+    private static int depthOf(File f) { int d=0; for (File p=f.getParentFile(); p!=null; p=p.getParentFile()) d++; return d; }
 }

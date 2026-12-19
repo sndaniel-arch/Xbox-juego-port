@@ -23,6 +23,8 @@
 #include <rex/platform/exceptions.h>  // SEH exception support
 #include <rex/kernel/crt/heap.h>
 #include <rex/runtime.h>
+#include <rex/main_android.h>
+#include <mutex>
 #include <rex/system/export_resolver.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/function_dispatcher.h>
@@ -38,6 +40,53 @@ REXCVAR_DEFINE_STRING(cache_root, "", "Runtime", "Override shader cache path");
 REXCVAR_DEFINE_STRING(metadata_root, "", "Runtime", "Override metadata path");
 
 namespace rex {
+#if REX_PLATFORM_ANDROID
+namespace {
+std::mutex g_lifecycle_mutex;
+enum class LifecycleState { kNone, kSettingUp, kReady };
+LifecycleState g_lifecycle_state = LifecycleState::kNone;
+Runtime* g_lifecycle_runtime = nullptr;
+bool g_desired_paused = false;
+void ApplyPausedLocked(Runtime* runtime, bool paused) {
+  if (paused) {
+    if (auto* g = runtime->graphics_system()) g->Pause();
+    if (auto* a = runtime->audio_system()) a->Pause();
+  } else {
+    if (auto* a = runtime->audio_system()) a->Resume();
+    if (auto* g = runtime->graphics_system()) g->Resume();
+  }
+}
+}  // namespace
+void AndroidSetEmulationPaused(bool paused) {
+  std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
+  g_desired_paused = paused;
+  if (g_lifecycle_state == LifecycleState::kReady && g_lifecycle_runtime) {
+    ApplyPausedLocked(g_lifecycle_runtime, paused);
+  }
+}
+namespace android_lifecycle {
+void OnRuntimeSetupStarted(Runtime* runtime) {
+  std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
+  g_lifecycle_runtime = runtime;
+  // R35: keep a pause desired before setup (Home during load);
+  // shutdown already clears it between runtimes.
+  g_lifecycle_state = LifecycleState::kSettingUp;
+}
+void OnRuntimeReady(Runtime* runtime) {
+  std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
+  if (g_lifecycle_runtime != runtime) return;
+  g_lifecycle_state = LifecycleState::kReady;
+  if (g_desired_paused) ApplyPausedLocked(runtime, true);
+}
+void OnRuntimeShutdownStarted(Runtime* runtime) {
+  std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
+  if (g_lifecycle_runtime != runtime) return;
+  g_lifecycle_state = LifecycleState::kNone;
+  g_desired_paused = false; // R31
+  g_lifecycle_runtime = nullptr;
+}
+}  // namespace android_lifecycle
+#endif  // REX_PLATFORM_ANDROID
 
 // Static instance for global access
 Runtime* Runtime::instance_ = nullptr;
@@ -97,6 +146,9 @@ X_STATUS Runtime::Setup(RuntimeConfig config) {
     return X_STATUS_UNSUCCESSFUL;
   }
   instance_ = this;
+#if REX_PLATFORM_ANDROID
+  android_lifecycle::OnRuntimeSetupStarted(this);
+#endif
 
   auto fail = [this](X_STATUS status, std::string_view reason) {
     REXSYS_ERROR("Runtime::Setup failed: {}", reason);
@@ -160,9 +212,12 @@ X_STATUS Runtime::Setup(RuntimeConfig config) {
     if (audio_system_) {
       X_STATUS audio_status = audio_system_->Setup(kernel_state_.get());
       if (XFAILED(audio_status)) {
-        REXSYS_WARN("Failed to initialize audio system (status {:08X}) - audio disabled",
-                    audio_status);
+        // R37: kernel audio entries dereference audio_system() without
+        // null checks and XMA MMIO points into the decoder; continuing
+        // "without audio" crashes/UAFs on first guest audio call.
+        // Fail clean like GPU instead of launching a broken guest.
         audio_system_.reset();
+        return fail(audio_status, "Audio system setup failed");
       } else {
         REXSYS_DEBUG("Audio system initialized");
       }
@@ -178,6 +233,9 @@ X_STATUS Runtime::Setup(RuntimeConfig config) {
   if (tool_mode_) {
     REXSYS_DEBUG("Runtime initialized in tool mode (no GPU)");
     setup_complete_ = true;
+#if REX_PLATFORM_ANDROID
+    android_lifecycle::OnRuntimeReady(this);
+#endif
     return X_STATUS_SUCCESS;
   }
 
@@ -197,6 +255,9 @@ X_STATUS Runtime::Setup(RuntimeConfig config) {
 
   REXSYS_DEBUG("Runtime initialized successfully");
   setup_complete_ = true;
+#if REX_PLATFORM_ANDROID
+  android_lifecycle::OnRuntimeReady(this);
+#endif
   return X_STATUS_SUCCESS;
 }
 
@@ -260,6 +321,9 @@ X_STATUS Runtime::Setup(const rex::PPCImageInfo& image_info, RuntimeConfig confi
 }
 
 void Runtime::Shutdown() {
+#if REX_PLATFORM_ANDROID
+  android_lifecycle::OnRuntimeShutdownStarted(this);
+#endif
   if (!instance_ && !setup_complete_ && !memory_) {
     return;
   }
@@ -268,23 +332,33 @@ void Runtime::Shutdown() {
     instance_ = nullptr;
   }
 
+  // R42: stage logs localize any unbounded shutdown wait in the
+  // phone log; a silent hang is undiagnosable.
   if (graphics_system_) {
+    REXSYS_INFO("Runtime shutdown: graphics begin");
     graphics_system_->Shutdown();
     graphics_system_.reset();
+    REXSYS_INFO("Runtime shutdown: graphics done");
   }
   if (audio_system_) {
+    REXSYS_INFO("Runtime shutdown: audio begin");
     audio_system_->Shutdown();
     audio_system_.reset();
+    REXSYS_INFO("Runtime shutdown: audio done");
   }
   if (input_system_) {
+    REXSYS_INFO("Runtime shutdown: input begin");
     input_system_->Shutdown();
     input_system_.reset();
+    REXSYS_INFO("Runtime shutdown: input done");
   }
+  REXSYS_INFO("Runtime shutdown: kernel/memory begin");
   kernel_state_.reset();
   function_dispatcher_.reset();
   export_resolver_.reset();
   file_system_.reset();
   memory_.reset();
+  REXSYS_INFO("Runtime shutdown: kernel/memory done");
 
   rex::perf::Profiler::Shutdown();
   setup_complete_ = false;

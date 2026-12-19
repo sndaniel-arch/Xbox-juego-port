@@ -22,7 +22,7 @@ public final class TitleDb {
                     ByteArrayOutputStream bo = new ByteArrayOutputStream();
                     byte[] buf = new byte[1 << 16];
                     int n;
-                    while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+                    while ((n = in.read(buf)) != -1) bo.write(buf, 0, n);
                     db = new JSONObject(bo.toString("UTF-8"));
                 }
             }

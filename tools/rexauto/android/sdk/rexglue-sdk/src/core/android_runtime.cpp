@@ -82,9 +82,12 @@ bool ResolveJavaBridges(JNIEnv* env, jobject activity) {
     REXLOG_ERROR("android_runtime: GetObjectClass(activity) failed");
     return false;
   }
+  g_open_content_fd_mid = nullptr; // R40 IDs die with old class
+  if (g_activity_class) env->DeleteGlobalRef(g_activity_class); // R30 leak
   g_activity_class = static_cast<jclass>(env->NewGlobalRef(activity_class));
   env->DeleteLocalRef(activity_class);
   if (!g_activity_class) {
+    ClearJavaException(env, "NewGlobalRef(activity_class)"); // R39
     return false;
   }
 
@@ -101,9 +104,12 @@ bool ResolveJavaBridges(JNIEnv* env, jobject activity) {
     ClearJavaException(env, "FindClass(ParcelFileDescriptor)");
     return false;
   }
+  g_detach_fd_mid = nullptr; // R40
+  if (g_pfd_class) env->DeleteGlobalRef(g_pfd_class);
   g_pfd_class = static_cast<jclass>(env->NewGlobalRef(pfd_class));
   env->DeleteLocalRef(pfd_class);
   if (!g_pfd_class) {
+    ClearJavaException(env, "NewGlobalRef(pfd_class)"); // R39
     return false;
   }
 
@@ -139,7 +145,8 @@ uint32_t GetAndroidApiLevel() {
 void SetAndroidApplicationContext(void* java_vm, void* android_context,
                                   const char* native_library_dir) {
   std::lock_guard<std::mutex> lock(g_android_context_mutex);
-  assert_not_null(java_vm);
+  if (!java_vm) { REXLOG_ERROR("android_runtime: null JavaVM, keeping prior state"); return; } // R40
+  g_android_context_ready.store(false, std::memory_order_release); // R30 re-Set
   g_java_vm = static_cast<JavaVM*>(java_vm);
 
   // The native library dir powers GetExecutableFolder() (GPU plugin staging,
@@ -157,6 +164,12 @@ void SetAndroidApplicationContext(void* java_vm, void* android_context,
   }
 
   if (!android_context) {
+    // R39: headless re-Set must not retain a stale Activity/bridges.
+    g_android_context_ready.store(false, std::memory_order_release);
+    if (g_activity) { env->DeleteGlobalRef(g_activity); g_activity = nullptr; }
+    if (g_activity_class) { env->DeleteGlobalRef(g_activity_class); g_activity_class = nullptr; }
+    if (g_pfd_class) { env->DeleteGlobalRef(g_pfd_class); g_pfd_class = nullptr; }
+    g_open_content_fd_mid = nullptr; g_detach_fd_mid = nullptr;
     // No activity object: the Java bridges stay unavailable (content:// fd
     // opening), but everything filesystem/plugin related above works.
     REXLOG_INFO("android_runtime: no activity context (headless), lib dir {}",
@@ -170,6 +183,7 @@ void SetAndroidApplicationContext(void* java_vm, void* android_context,
   }
   g_activity = env->NewGlobalRef(static_cast<jobject>(android_context));
   if (!g_activity) {
+    ClearJavaException(env, "NewGlobalRef(activity)"); // R39
     REXLOG_ERROR("android_runtime: NewGlobalRef(activity) failed");
     return;
   }
@@ -184,11 +198,15 @@ void SetAndroidApplicationContext(void* java_vm, void* android_context,
               GetAndroidApiLevel(), g_native_library_dir.string());
 }
 
-const std::filesystem::path& GetAndroidNativeLibraryDir() {
+std::filesystem::path GetAndroidNativeLibraryDir() {
+  std::lock_guard<std::mutex> lock(g_android_context_mutex);
   return g_native_library_dir;
 }
 
 int OpenContentUriFdJavaBridge(const std::string_view uri, const char* mode) {
+  // R31: hold context mutex across bridge use; Shutdown/re-Set cannot
+  // delete global refs or null method IDs mid-call.
+  std::lock_guard<std::mutex> lock(g_android_context_mutex);
   JNIEnv* env = GetThreadEnvOrNull();
   if (!env || !g_android_context_ready.load(std::memory_order_acquire)) {
     return -1;
@@ -281,6 +299,8 @@ void ShutdownAndroidSystem() {
   }
   g_open_content_fd_mid = nullptr;
   g_detach_fd_mid = nullptr;
+  if (!env) { g_activity = nullptr; g_activity_class = nullptr; g_pfd_class = nullptr; } // R40 deliberate leak, no stale refs
+  g_java_vm = nullptr; // R40
   g_android_context_ready.store(false, std::memory_order_release);
 }
 

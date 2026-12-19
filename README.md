@@ -12,10 +12,10 @@ no distribuye el juego ni nada derivado de él.
 
 ## Estado
 
-Trabajo en curso (post-v1.4.5; la FULL local v1.4.5 llega al título en el
-teléfono de pruebas). El runtime arranca en el teléfono de
-pruebas y se depura por fases; nada de esto es una release. **Este repo no
-publica APKs ni builds**: no hay releases ni artefactos con el juego.
+Trabajo en curso. El runtime arranca en el teléfono de pruebas y se depura
+por fases; nada de esto es una release. **Este repo es público y no publica
+APKs como Release**: una build de prueba solo puede existir como artefacto
+efímero de GitHub Actions durante 1 día, sin datos del juego.
 
 ## Modelo legal
 
@@ -23,7 +23,8 @@ publica APKs ni builds**: no hay releases ni artefactos con el juego.
   límites de funciones y otros datos sobre el ejecutable). Licencia
   **GPL-3.0**. Ver `docs/DMCA.md`.
 - **No contiene código del juego, ni assets, ni el ejecutable
-  recompilado, ni claves, ni APKs.**
+  recompilado, ni claves, ni APKs.** CI no sube artefactos de código
+  recompilado legible; la transferencia interna entre jobs va cifrada.
 - Cada persona aporta **su propia copia legalmente obtenida** del juego
   para Xbox 360. Sin ella no hay nada que recompilar.
 - Las marcas mencionadas pertenecen a sus dueños. Este proyecto **no está

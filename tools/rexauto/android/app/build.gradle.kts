@@ -7,7 +7,8 @@ plugins {
 //   -PrexPortDir=/abs/path/autoports/<name>/port  -PrexSdkDir=/abs/path/rexglue-sdk
 val rexName: String = (project.findProperty("rexName") as String?) ?: "game"
 val rexTitle: String = (project.findProperty("rexTitle") as String?) ?: rexName
-val rexTitleId: String = (project.findProperty("rexTitleId") as String?) ?: "00000000"
+val rexTitleId: String = ((project.findProperty("rexTitleId") as String?) ?: "00000000")
+    .also { require(it.matches(Regex("[0-9A-Fa-f]{8}"))) { "rexTitleId must be 8 hex digits: $it" } }
 val rexPortDir: String = (project.findProperty("rexPortDir") as String?)
     ?: "${rootProject.projectDir.parentFile}/autoports/$rexName/port"
 val rexSdkDir: String = (project.findProperty("rexSdkDir") as String?)
@@ -42,7 +43,7 @@ android {
         versionName = rexVersionName
 
         resValue("string", "app_name", rexTitle)
-        buildConfigField("String", "GAME_TITLE", "\"${rexTitle.replace("\"", "\\\"")}\"")
+        buildConfigField("String", "GAME_TITLE", "\"${rexTitle.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ").replace("\r", " ")}\"")
         buildConfigField("String", "TITLE_ID", "\"$rexTitleId\"")
         buildConfigField("String", "PROJECT", "\"$rexName\"")
         buildConfigField("boolean", "FULL", rexFull.toString())

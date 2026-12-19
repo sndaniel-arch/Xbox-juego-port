@@ -71,7 +71,7 @@ public final class GraphicsSettings {
         } else {
             size = mb + " MiB";
         }
-        return "A " + s + "x la GPU reserva un buffer de " + size
+        return "A " + s + "x, en algunas GPU se reserva un buffer de " + size
                 + " que puede no caber en este teléfono: si no cabe, el juego arranca a 1x.";
     }
 
@@ -96,9 +96,10 @@ public final class GraphicsSettings {
     public boolean tolerant() { return prefs.getBoolean("tolerant", true); }
     public void setTolerant(boolean v) { prefs.edit().putBoolean("tolerant", v).commit(); }
 
-    /** Screen orientation while playing: landscape (default) | portrait | auto. */
-    public String orientation() { return prefs.getString("orientation", "landscape"); }
-    public void setOrientation(String v) { prefs.edit().putString("orientation", v).commit(); }
+    /** R20 user order: landscape both sides, always. Old portrait/auto
+     *  prefs migrate to landscape; no UI offers anything else. */
+    public String orientation() { return "landscape"; }
+    public void setOrientation(String v) { prefs.edit().putString("orientation", "landscape").commit(); }
 
     /**
      * Experimental GPU driver (PanVK on Mali, Turnip on Adreno): OFF by
@@ -137,16 +138,36 @@ public final class GraphicsSettings {
      * (XCONFIG_USER_LANGUAGE) backed by the kernel cvar user_language
      * (1 = English … 5 = Spanish); user_country matches it for locale.
      */
-    public String language() {
-        String v = prefs.getString("language", null);
-        if (v == null) {
-            v = Locale.getDefault().getLanguage();
-            if (v == null || v.isEmpty()) v = "es";
-            prefs.edit().putString("language", v).commit();
-        }
-        return v;
+    public static boolean isOfferedLanguage(String v) {
+        return v != null && java.util.Arrays.asList(
+                "es","en","fr","de","it","pt","ja","ru").contains(v); // pl/ko: bundle has no such localization
     }
-    public void setLanguage(String v) { prefs.edit().putString("language", v == null ? "es" : v).commit(); }
+
+    /** R11: auto language follows the phone until the user picks one
+     *  manually. Migration: a stored value equal to today's system
+     *  language becomes auto; a different one stays manual, so nobody's
+     *  language changes on update. */
+    public boolean languageAuto() {
+        if (prefs.contains("language_auto")) return prefs.getBoolean("language_auto", true);
+        String v = prefs.getString("language", null);
+        boolean auto = v == null || v.equals(Locale.getDefault().getLanguage());
+        prefs.edit().putBoolean("language_auto", auto).commit();
+        return auto;
+    }
+    public String language() {
+        if (languageAuto()) {
+            String v = Locale.getDefault().getLanguage();
+            return isOfferedLanguage(v) ? v : "en";
+        }
+        String v = prefs.getString("language", null);
+        return isOfferedLanguage(v) ? v : "en";
+    }
+    public String rawLanguage() { return prefs.getString("language", null); }
+    public void setLanguage(String v) {
+        prefs.edit().putString("language", isOfferedLanguage(v) ? v : "en")
+                .putBoolean("language_auto", false).commit();
+    }
+    public void setLanguageAuto() { prefs.edit().putBoolean("language_auto", true).commit(); }
 
     /** XLanguage id for an ISO 639 code (xcontent.h: es=5, en=1, …). */
     public static int languageId(String lang) {
@@ -171,8 +192,98 @@ public final class GraphicsSettings {
      * which was the previous default — no behavior change for other languages.
      */
     public static int countryId(String lang) {
-        if ("es".equals(lang)) return 31;
-        return 103;
+        // Verified against xam_locale.cpp tables (country -> locale):
+        // IDs verified vs native table; some countries have native locale 0
+        // (UA/EG/KE/ID/TH/VN/PH/MY) and fall back in native by design.
+        // When the chosen language is the system language and the system
+        // country is in the verified whitelist, prefer it (es-MX -> 71,
+        // locale MX 22) over the language's home country.
+        // R11: user_country is the user's country, not the language's:
+        // decouple from chosen language, wider verified table.
+        Locale sys = Locale.getDefault();
+        {
+            switch (sys.getCountry()) {
+                case "MX": return 71;
+                case "ES": return 31;
+                case "US": return 103;
+                case "FR": return 34;
+                case "DE": return 24;
+                case "IT": return 50;
+                case "PT": return 84;
+                case "BR": return 13;
+                case "JP": return 53;
+                case "KR": return 56;
+                case "PL": return 82;
+                case "RU": return 88;
+                case "GB": return 35;
+                case "CA": return 16;
+                case "AU": return 6;
+                case "AR": return 4;
+                case "CL": return 19;
+                case "CO": return 21;
+                case "AT": return 5;
+                case "CH": return 18;
+                case "BE": return 8;
+                case "NL": return 74;
+                case "SE": return 90;
+                case "NO": return 75;
+                case "DK": return 25;
+                case "FI": return 32;
+                case "IE": return 44;
+                case "NZ": return 76;
+                case "ZA": return 109;
+                case "IN": return 46;
+                case "CN": return 20;
+                case "HK": return 39;
+                case "TW": return 101;
+                case "SG": return 91;
+                case "TR": return 99;
+                case "UA": return 102;
+                case "CZ": return 23;
+                case "HU": return 42;
+                case "GR": return 37;
+                case "IL": return 45;
+                case "SA": return 89;
+                case "AE": return 1;
+                case "EG": return 30;
+                // NG: no XCountry id in native table; fall through.
+                case "KE": return 54;
+                case "ID": return 43;
+                case "TH": return 97;
+                case "VN": return 107;
+                case "PH": return 80;
+                case "MY": return 72;
+                case "PE": return 79;
+                case "VE": return 106;
+                case "UY": return 104;
+                case "EC": return 28;
+                case "GT": return 38;
+                case "DO": return 26;
+                case "PR": return 83;
+                case "BO": return 12;
+                case "PY": return 85;
+                case "CR": return 22;
+                case "PA": return 78;
+                case "HN": return 40;
+                case "SV": return 95;
+                case "NI": return 73;
+                case "SK": return 93;
+                default: break;
+            }
+        }
+        if (lang == null) return 103;
+        switch (lang) {
+            case "es": return 31;
+            case "fr": return 34;
+            case "de": return 24;
+            case "it": return 50;
+            case "pt": return 13; // selector says Português (Brasil)
+            case "ja": return 53;
+            case "ko": return 56;
+            case "pl": return 82;
+            case "ru": return 88;
+            default: return 103;
+        }
     }
 
     /**
@@ -203,12 +314,23 @@ public final class GraphicsSettings {
      * no native 2x MSAA (docs/RENDIMIENTO.md points 7 and 5). Accuracy
      * never gets the overlay: it is the SDK defaults by definition.
      */
-    public String preset() { return prefs.getString("preset", "performance"); }
+    public String preset() {
+        String v = prefs.getString("preset", "performance");
+        return ("performance".equals(v) || "balanced".equals(v) || "accuracy".equals(v))
+                ? v : "performance";
+    }
     public void setPreset(String v) { prefs.edit().putString("preset", v).commit(); }
+    /** R42 raw stored value for dialog "(actual)" detection. */
+    public String presetRaw() { return prefs.getString("preset", "performance"); }
 
     /** Frame-rate cap 0 = off. 30 halves GPU work for games that already ran at 30 on the 360. */
-    public int fpsCap() { return prefs.getInt("fps_cap", 0); }
+    public int fpsCap() {
+        int v = prefs.getInt("fps_cap", 0);
+        return v == 30 ? 30 : 0;
+    }
     public void setFpsCap(int v) { prefs.edit().putInt("fps_cap", v).commit(); }
+    /** R42 raw stored value for dialog "(actual)" detection. */
+    public int fpsCapRaw() { return prefs.getInt("fps_cap", 0); }
 
     /** Extra raw cvars (advanced): "key=value" per line. */
     public String extra() { return prefs.getString("extra", ""); }
@@ -218,7 +340,9 @@ public final class GraphicsSettings {
         Map<String, String> m = new LinkedHashMap<>();
         m.put("draw_resolution_scale_x", Integer.toString(resolutionScale()));
         m.put("draw_resolution_scale_y", Integer.toString(resolutionScale()));
-        m.put("vsync", Boolean.toString(vsync()));
+        // 30 FPS cap only paces through the vsync interval natively;
+        // vsync off would silently annul the cap and speed the game up.
+        m.put("vsync", Boolean.toString(vsync() || fpsCap() > 0));
         m.put("present_effect", presentEffect());
         m.put("video_mode_width", Integer.toString(videoWidth()));
         m.put("video_mode_height", Integer.toString(videoHeight()));
@@ -238,7 +362,7 @@ public final class GraphicsSettings {
         // would risk the system-driver boot too. A hand-written line in
         // "extra" still wins (it is applied after this block).
         boolean relaxFragmentStores =
-                experimentalGpuDriver() && selectedDriverIsPanvk();
+                experimentalGpuDriver() && GpuDriver.isMali() && selectedDriverIsPanvk();
         m.put("vulkan_require_fragment_stores_and_atomics", Boolean.toString(!relaxFragmentStores));
         m.put("vulkan_require_vertex_pipeline_stores_and_atomics", "false");
 
@@ -273,16 +397,15 @@ public final class GraphicsSettings {
             m.put("texture_cache_memory_limit_render_to_texture", "24");
             m.put("async_shader_compilation", "true");
             m.put("vulkan_async_skip_incomplete_frames", "true");
-            m.put("vulkan_allow_present_mode_immediate", "true");
-            m.put("vulkan_allow_present_mode_mailbox", "true");
+            boolean uncappedA = !vsync() && fpsCap() == 0;
+            m.put("vulkan_allow_present_mode_immediate", Boolean.toString(uncappedA));
+            m.put("vulkan_allow_present_mode_mailbox", Boolean.toString(uncappedA));
             m.put("vulkan_allow_present_mode_fifo_relaxed", "true");
             m.put("log_level", "info");
             // (Hunt v1.4.6 ronda 3, A4-R3-11.) log_high_frequency_kernel_calls
             // was a dead cvar (defined, never read by any logging path), so
             // it is no longer emitted; the definition/declaration were
             // removed with it.
-            m.put("vulkan_log_debug_messages", "false");
-            m.put("gpu_debug_markers", "false");
             m.put("vulkan_dynamic_rendering", "true");
             m.put("anisotropic_override", "3");
             m.put("occlusion_query_enable", "true");
@@ -314,8 +437,11 @@ public final class GraphicsSettings {
             // and the value that actually ships here), else strict FIFO.
             // Mailbox/immediate stay off: they keep the GPU busy rendering
             // frames the panel never shows -- pure heat on a phone.
-            m.put("vulkan_allow_present_mode_immediate", "false");
-            m.put("vulkan_allow_present_mode_mailbox", "false");
+            // R9: vsync OFF must actually uncap present; FIFO-only made
+            // the toggle a placebo in Rendimiento/Equilibrado.
+            boolean uncapped = !vsync() && fpsCap() == 0;
+            m.put("vulkan_allow_present_mode_immediate", Boolean.toString(uncapped));
+            m.put("vulkan_allow_present_mode_mailbox", Boolean.toString(uncapped));
             m.put("vulkan_allow_present_mode_fifo_relaxed", "true");
             // log I/O on the render/guest threads is not free
             // log_level=info while diagnosing (hunt P1-2): warning hid the
@@ -323,8 +449,6 @@ public final class GraphicsSettings {
             // STFS fd, affinity pin, pipelines created) -- that is why the
             // v1.4.1 log the user sent was warnings-only.
             m.put("log_level", "info");
-            m.put("vulkan_log_debug_messages", "false");
-            m.put("gpu_debug_markers", "false");
             // dynamic rendering: no VkRenderPass objects, fewer pipeline variants
             m.put("vulkan_dynamic_rendering", "true");
         }
@@ -359,6 +483,16 @@ public final class GraphicsSettings {
         // user_language) at boot; Spanish resources exist in the bundle
         // (localization_spanish.isg, *.es.srt). Before the manual "extra"
         // lines so a hand-written user_language= there still wins.
+        // R12 honest: env.TZ reaches the native process via setenv,
+        // but no native reader exists yet (XConfig bias still 0/UTC);
+        // channel kept ready for the tracked xconfig overlay.
+        m.put("env.TZ", java.util.TimeZone.getDefault().getID());
+        // R15: Windows-convention bias (UTC-local, minutes, DST of this
+        // instant included) for the tracked xconfig overlay; TZ alone
+        // is unsafe (GMT-06:00 inverts as POSIX). No UI promises hour.
+        java.util.TimeZone tz = java.util.TimeZone.getDefault();
+        m.put("env.REX_TZ_BIAS_MIN", Integer.toString(
+                -tz.getOffset(System.currentTimeMillis()) / 60000));
         String lang = language();
         m.put("user_language", Integer.toString(languageId(lang)));
         m.put("user_country", Integer.toString(countryId(lang)));
@@ -366,7 +500,28 @@ public final class GraphicsSettings {
             line = line.trim();
             int eq = line.indexOf('=');
             if (line.startsWith("#") || eq <= 0) continue;
-            m.put(line.substring(0, eq).trim(), line.substring(eq + 1).trim());
+            String k = line.substring(0, eq).trim();
+            // R11 denylist: internal env handles must never be forged
+            // from the extra box; log rotation caps stay sane.
+            if (k.startsWith("env.") && !isAllowedEnv(k.substring(4))) continue;
+            if (isRouteKey(k)) continue;
+            String val = line.substring(eq + 1).trim();
+            // R15: impossible language/country from extra must not reach
+            // native (13-17 have no bundle resources; country truncates).
+            if (k.equals("user_language") || k.equals("user_country")) {
+                try {
+                    int v = Integer.parseInt(val);
+                    boolean ok = k.equals("user_country") ? (v >= 1 && v <= 111)
+                            : (v == 1 || v == 2 || v == 3 || v == 4 || v == 5
+                               || v == 6 || v == 9 || v == 12);
+                    if (!ok) continue;
+                } catch (NumberFormatException e) { continue; }
+            }
+            if (k.equals("log_max_files") || k.equals("log_max_file_size_mb")) {
+                try { val = Integer.toString(Math.max(1, Math.min(20, Integer.parseInt(val)))); }
+                catch (NumberFormatException e) { continue; }
+            }
+            m.put(k, val);
         }
         return m;
     }
@@ -383,13 +538,14 @@ public final class GraphicsSettings {
     // line. Keys from the "extra" box are already inside the cvars map
     // itself, so they are rewritten from prefs, never preserved — a
     // hand-added line survives only when its key is in NEITHER set.
-    private static final Set<String> OWNED_CVAR_KEYS = new HashSet<>(Arrays.asList(
+    static final Set<String> OWNED_CVAR_KEYS = new HashSet<>(Arrays.asList(
             "resolution_scale", "draw_resolution_scale_x", "draw_resolution_scale_y",
             "vsync", "present_effect", "video_mode_width", "video_mode_height",
+            "window_width", "window_height", "video_mode_refresh_rate", // R31
             "present_letterbox",
             "vulkan_require_fragment_stores_and_atomics",
             "vulkan_require_vertex_pipeline_stores_and_atomics",
-            "license_mask",
+            "license_mask", "col_auto_install_dlc",
             "readback_memexport", "vulkan_readback_memexport", "vulkan_readback_resolve",
             "texture_cache_memory_limit_soft", "texture_cache_memory_limit_hard",
             "texture_cache_memory_limit_render_to_texture",
@@ -400,8 +556,103 @@ public final class GraphicsSettings {
             "vulkan_dynamic_rendering",
             "anisotropic_override", "occlusion_query_enable", "native_2x_msaa",
             "gamma_render_target_as_unorm16",
-            "env.REX_FPS_CAP", "env.REX_HEAL_DISCOVER",
+            "env.REX_FPS_CAP", "env.REX_HEAL_DISCOVER", "env.TZ", "env.REX_TZ_BIAS_MIN",
             "user_language", "user_country"));
+
+    /** One atomic prefs commit for the whole graphics dialog. */
+    public boolean saveAll(String preset, int fpsCap, int scale, String modeW,
+            String orient, boolean vsync, boolean letterbox, boolean experimental,
+            String language, String extra) {
+        return saveAll(preset, fpsCap, scale, modeW, orient, vsync,
+                letterbox, experimental, language, null, extra);
+    }
+    /** R12: languageAuto null=no tocar, true=auto, false=manual. */
+    public boolean saveAll(String preset, int fpsCap, int scale, String modeW,
+            String orient, boolean vsync, boolean letterbox, boolean experimental,
+            String language, Boolean languageAuto, String extra) {
+        SharedPreferences.Editor e = prefs.edit();
+        if (preset != null) e.putString("preset", preset);
+        if (fpsCap >= 0) e.putInt("fps_cap", fpsCap);
+        e.putInt("resolution_scale", Math.max(1, Math.min(3, scale)));
+        if (!prefs.contains("present_effect")) e.putString("present_effect", "bilinear"); // R28 preserve
+        if (modeW != null) {
+            String[] wh = modeW.split("x");
+            e.putInt("video_mode_width", Integer.parseInt(wh[0]));
+            e.putInt("video_mode_height", Integer.parseInt(wh[1]));
+        }
+        e.putString("orientation", "landscape");
+        e.putBoolean("vsync", vsync);
+        e.putBoolean("present_letterbox", letterbox);
+        e.putBoolean("experimental_gpu_driver", experimental);
+        if (language != null) e.putString("language", language);
+        if (languageAuto != null) e.putBoolean("language_auto", languageAuto);
+        e.putString("extra", extra == null ? "" : extra);
+        return e.commit();
+    }
+
+    static boolean isAllowedEnv(String n) {
+        if (n.endsWith("_DIR") || n.endsWith("_PATH") || n.endsWith("_FILE")
+                || n.contains("CACHE") || n.contains("ROOT")) return false;
+        return n.equals("REX_HEAL_DISCOVER") || n.equals("PANVK_BC_AFRC")
+            || n.equals("PAN_I_WANT_A_BROKEN_VULKAN_DRIVER")
+            || n.startsWith("PANVK_") || n.startsWith("MESA_");
+    }
+    static boolean isRouteKey(String k) {
+        return k.equals("game_data_root") || k.equals("user_data_root")
+            || k.equals("update_data_root") || k.equals("cache_root")
+            || k.equals("metadata_root") || k.equals("log_file")
+            || k.equals("gpu_plugin") || k.equals("dump_source")
+            || k.equals("dump_path") || k.equals("col_dlc_root")
+            || k.equals("hid_mappings_file") || k.equals("cl")
+            || k.equals("col_auto_install_dlc");
+    }
+    /** Invalid extra lines (not key=value), empty when all parse. */
+    public static java.util.List<String> extraInvalidLines(String extra) {
+        java.util.List<String> bad = new java.util.ArrayList<>();
+        if (extra == null) return bad;
+        if (extra.length() > 16384) { bad.add("extra>16KiB"); return bad; }
+        if (extra.split("\n", -1).length > 128) { bad.add("extra>128 lineas"); return bad; }
+        for (String raw : extra.split("\n")) {
+            String line = raw.trim();
+            if (line.isEmpty() || line.startsWith("#")) continue;
+            int eq = line.indexOf('=');
+            String key = eq > 0 ? line.substring(0, eq).trim() : "";
+            if (eq <= 0 || !key.matches("[A-Za-z0-9_.]+")
+                    || (key.startsWith("env.") && !key.substring(4)
+                            .matches("[A-Z_][A-Z0-9_]*"))
+                    || (key.startsWith("env.") && !isAllowedEnv(key.substring(4)))
+                    || isRouteKey(key))
+                bad.add(key.isEmpty() ? "(linea sin clave)" : key);
+            // R15: impossible language/country is invalid, shown by key
+            // only (never echo values: extra may carry secrets).
+            if (key.equals("user_language") || key.equals("user_country")) {
+                try {
+                    int v = Integer.parseInt(line.substring(eq + 1).trim());
+                    boolean ok = key.equals("user_country") ? (v >= 1 && v <= 111)
+                            : (v == 1 || v == 2 || v == 3 || v == 4 || v == 5
+                               || v == 6 || v == 9 || v == 12);
+                    if (!ok) bad.add(key);
+                } catch (NumberFormatException e) { bad.add(key); }
+            }
+        }
+        return bad;
+    }
+
+    /** Extra lines that override dialog-owned keys or export env vars. */
+    public static java.util.List<String> extraOverrideLines(String extra) {
+        java.util.List<String> hits = new java.util.ArrayList<>();
+        if (extra == null) return hits;
+        for (String raw : extra.split("\n")) {
+            String line = raw.trim();
+            int eq = line.indexOf('=');
+            if (eq <= 0) continue;
+            String key = line.substring(0, eq).trim();
+            if (OWNED_CVAR_KEYS.contains(key)
+                    || key.startsWith("env."))
+                hits.add(key); // R15: key only, values may be secrets
+        }
+        return hits;
+    }
 
     /** Writes settings.txt for the native side. */
     public void write(Context ctx) throws IOException {
@@ -421,8 +672,8 @@ public final class GraphicsSettings {
         List<String> preserved = new ArrayList<>();
         if (f.isFile()) {
             try (BufferedReader r = new BufferedReader(new FileReader(f))) {
-                String line;
-                while ((line = r.readLine()) != null) {
+                String line; int readLines = 0;
+                while ((line = r.readLine()) != null && ++readLines <= 4096) {
                     String t = line.trim();
                     if (t.isEmpty() || t.startsWith("#")) continue;
                     int eq = t.indexOf('=');
@@ -433,7 +684,12 @@ public final class GraphicsSettings {
                     // did not emit this time was deliberately turned off
                     // or left behind by a preset change, and preserving
                     // it would resurrect it on the next boot.
-                    if (!cvars.containsKey(key) && !OWNED_CVAR_KEYS.contains(key)) {
+                    // Hand-added env.* from the external file bypasses
+                    // the extra-box confirmation: never preserve it.
+                    if (!cvars.containsKey(key) && !OWNED_CVAR_KEYS.contains(key)
+                            && !key.startsWith("env.")
+                            && !isRouteKey(key) && t.length() <= 4096 // R29 full denylist+cap
+                            && preserved.size() < 512) {
                         preserved.add(key + "=" + t.substring(eq + 1).trim());
                     }
                 }
@@ -451,7 +707,9 @@ public final class GraphicsSettings {
         // select() does not do one either.
         File tmp = new File(parent != null ? parent : f.getAbsoluteFile().getParentFile(),
                 f.getName() + ".tmp");
-        try (PrintWriter w = new PrintWriter(new FileWriter(tmp, false))) {
+        try (java.io.FileOutputStream fos = new java.io.FileOutputStream(tmp, false);
+             PrintWriter w = new PrintWriter(new java.io.OutputStreamWriter(fos,
+                     java.nio.charset.StandardCharsets.UTF_8))) {
             w.println("# Child of Light — settings - one cvar per line");
             for (Map.Entry<String, String> e : cvars.entrySet()) {
                 w.println(e.getKey() + "=" + e.getValue());
@@ -464,7 +722,9 @@ public final class GraphicsSettings {
             // E/S: sin checkError() un settings.txt truncado o vacio (disco
             // lleno, almacenamiento retirado) parecia escrito y el arranque
             // siguiente corria con los defaults del SDK sin avisar.
+            w.flush();
             if (w.checkError()) throw new IOException("write " + tmp);
+            fos.getFD().sync(); // R25
         } catch (IOException e) {
             // (Round 2 second sweep, LOW-3.) Don't leave a stale .tmp behind
             // on the failure path: nothing reads *.tmp, but delete it here

@@ -2,20 +2,18 @@
 
 **Fecha:** 2026-11-13.
 **Proyecto:** port nativo del título (Xbox 360 → Android) por recompilación
-estática, en el repo `sndaniel-arch/Xbox-juego-port` (privado
-desde 2026-11-14 por decisión del propietario hasta que la cuenta vuelva a
-servir; era público por decisión del propietario, 2026-11-13).
+estática, en el repo público `sndaniel-arch/Xbox-juego-port`.
 
 ## Qué hay en este repo
 
 - **Solo código propio y herramientas**: workflows de GitHub Actions, scripts de
-  análisis, documentación y (más adelante) el código recompilado generado a
-  partir del ejecutable del juego.
+  análisis y documentación. El código recompilado generado en CI no se sube
+  como artefacto legible; solo viaja cifrado entre jobs del mismo run.
 - **NO hay código del juego, ni datos del juego, ni claves de descifrado, ni
   assets (texturas, audio, niveles, cinemáticas) en el repo.** El juego nunca
   se commitea.
 - **NO hay Releases públicos con APK.** La APK solo existe como artefacto
-  efímero de GitHub Actions, con retención de 7 días, y se borra sola.
+  efímero de GitHub Actions, con retención de 1 día, y se borra sola.
 
 ## Cómo se juega
 
@@ -34,7 +32,7 @@ en su propio teléfono.
   ninguna de las dos cosas: no lleva claves ni extrae contenido del juego.
 - Ningún proyecto de recompilación estática (recomp) ha sido tumbado por DMCA
   hasta hoy (verificado 2026-11-13). Aun así, el riesgo se concentra en la
-  APK, por eso nunca se publica como Release y su artefacto caduca en 7 días.
+  APK, por eso nunca se publica como Release y su artefacto caduca en 1 día.
 
 ## Contacto por retirada
 

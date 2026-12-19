@@ -720,6 +720,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
     kRunning,
     kSuspended,
     kFinished,
+    kFailed, // R41 pthread_create failed; WaitStarted must wake
   };
 
  public:
@@ -740,28 +741,33 @@ class PosixCondition<Thread> : public PosixConditionBase {
   }
   bool Initialize(Thread::CreationParameters params, ThreadStartData* start_data) {
     start_data->create_suspended = params.create_suspended;
+    auto fail = [this]() {
+      { std::lock_guard<std::mutex> lock(state_mutex_); state_ = State::kFailed; }
+      state_signal_.notify_all();
+      return false;
+    };
     pthread_attr_t attr;
     if (pthread_attr_init(&attr) != 0)
-      return false;
+      return fail();
     if (pthread_attr_setstacksize(&attr, params.stack_size) != 0) {
       pthread_attr_destroy(&attr);
-      return false;
+      return fail();
     }
     if (params.initial_priority != 0) {
       sched_param sched{};
       sched.sched_priority = params.initial_priority + 1;
       if (pthread_attr_setschedpolicy(&attr, SCHED_FIFO) != 0) {
         pthread_attr_destroy(&attr);
-        return false;
+        return fail();
       }
       if (pthread_attr_setschedparam(&attr, &sched) != 0) {
         pthread_attr_destroy(&attr);
-        return false;
+        return fail();
       }
     }
     if (pthread_create(&thread_, &attr, ThreadStartRoutine, start_data) != 0) {
       pthread_attr_destroy(&attr);
-      return false;
+      return fail();
     }
     pthread_attr_destroy(&attr);
     return true;
@@ -789,6 +795,18 @@ class PosixCondition<Thread> : public PosixConditionBase {
     // Match Canary/Edge behavior.
     // Force-cancel/join from the condition destructor can self-join/crash
     // depending on shutdown ordering, so threads must be stopped explicitly.
+    // R42: a finished, never-joined thread is a zombie holding its
+    // 16 MiB host stack; detach (never join) reclaims it safely.
+    bool finished = false;
+    { std::lock_guard<std::mutex> lock(state_mutex_); finished = state_ == State::kFinished; }
+    if (finished && thread_ && !joined_.exchange(true)) {
+      pthread_detach(thread_);
+#if defined(__APPLE__)
+      if (suspend_sem_ != SEM_FAILED) { sem_close(suspend_sem_); suspend_sem_ = SEM_FAILED; }
+#else
+      sem_destroy(&suspend_sem_);
+#endif
+    }
   }
 
   bool Signal() override { return true; }
@@ -854,8 +872,14 @@ class PosixCondition<Thread> : public PosixConditionBase {
   uint32_t system_id() const { return static_cast<uint32_t>(thread_); }
 #endif
 
+  bool finished_or_failed() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return state_ == State::kFinished || state_ == State::kFailed || joined_.load();
+  }
+
   uint64_t affinity_mask() {
     WaitStarted();
+    if (finished_or_failed()) return 0; // R41 pthread_t may be reused
 #if defined(__APPLE__)
     // macOS doesn't expose Linux-style pthread affinity masks; report every
     // logical processor as available.
@@ -887,6 +911,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
 
   void set_affinity_mask(uint64_t mask) {
     WaitStarted();
+    if (finished_or_failed()) return; // R41
 #if defined(__APPLE__)
     // macOS doesn't expose Linux-style pthread affinity masks; keep this a
     // no-op so higher layers can build and run.
@@ -913,6 +938,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
 
   int priority() {
     WaitStarted();
+    if (finished_or_failed()) return -1; // R41
     int policy;
     sched_param param{};
     int ret = pthread_getschedparam(thread_, &policy, &param);
@@ -925,6 +951,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
 
   void set_priority(int new_priority) {
     WaitStarted();
+    if (finished_or_failed()) return; // R41
     sched_param param{};
     param.sched_priority = new_priority;
     int result = pthread_setschedparam(thread_, SCHED_FIFO, &param);
@@ -945,6 +972,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
 
   void QueueUserCallback(std::function<void()> callback) {
     WaitStarted();
+    if (finished_or_failed()) return; // R41 never signal reused pthread_t
     {
       std::unique_lock<std::mutex> lock(callback_mutex_);
       user_callbacks_.push_back(std::move(callback));
@@ -1007,6 +1035,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
     }
     WaitStarted();
     std::unique_lock<std::mutex> lock(state_mutex_);
+    if (state_ == State::kFinished || state_ == State::kFailed || joined_.load()) return false; // R41 sem may be destroyed
     if (suspend_count_ == 0) {
       return false;
     }
@@ -1029,13 +1058,22 @@ class PosixCondition<Thread> : public PosixConditionBase {
     }
     WaitStarted();
     bool is_current_thread = pthread_self() == thread_;
+    bool first_suspend;
     {
       std::unique_lock<std::mutex> lock(state_mutex_);
+      if (state_ == State::kFinished || state_ == State::kFailed || joined_.load()) return false; // R41
       if (out_previous_suspend_count) {
         *out_previous_suspend_count = suspend_count_;
       }
+      // R37: only the 0->1 transition parks the host thread (mirror of
+      // Resume). Signalling on every nested Suspend consumed extra
+      // sem posts and left the thread parked after matching Resumes.
+      first_suspend = suspend_count_ == 0;
       state_ = State::kSuspended;
       ++suspend_count_;
+    }
+    if (!first_suspend && !is_current_thread) {
+      return true;
     }
 
     if (is_current_thread) {
@@ -1457,7 +1495,8 @@ class PosixThread : public PosixConditionHandle<Thread> {
 
   bool Initialize(CreationParameters params, std::function<void()> start_routine) {
     auto start_data = new ThreadStartData({std::move(start_routine), false, this});
-    return handle_.Initialize(params, start_data);
+    if (!handle_.Initialize(params, start_data)) { delete start_data; return false; } // R41
+    return true;
   }
 
   void set_name(std::string name) override {
@@ -1533,6 +1572,11 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
     std::unique_lock<std::mutex> lock(thread->handle_.state_mutex_);
     thread->handle_.state_signal_.wait(lock,
                                        [thread] { return thread->handle_.suspend_count_ == 0; });
+    // R37: Resume() also sem_post()ed for WaitSuspended(); this initial
+    // wait used the CV, so drain the orphan post or the first guest
+    // Suspend would consume it and never park.
+    while (sem_trywait(thread->handle_.suspend_sem_ptr()) == 0) {
+    }
   }
 
   start_routine();

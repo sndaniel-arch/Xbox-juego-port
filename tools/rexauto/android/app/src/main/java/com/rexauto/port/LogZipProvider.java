@@ -34,21 +34,37 @@ public final class LogZipProvider extends ContentProvider {
     /** Sufijo de autoridad; la autoridad completa es <package>.logprovider. */
     public static final String AUTHORITY_SUFFIX = ".logprovider";
 
-    /** Única ruta servida: content://<authority>/log.zip */
-    public static final String ZIP_PATH = "log.zip";
-
-    /** URI content:// del ZIP, construida con el package real de la app. */
-    public static Uri zipUri(Context context) {
+    /** Ruta servida: content://<authority>/<PROJECT>-log-<stamp>.zip */
+    public static Uri zipUri(Context context, File zip) {
         return new Uri.Builder()
                 .scheme("content")
                 .authority(context.getPackageName() + AUTHORITY_SUFFIX)
-                .path(ZIP_PATH)
+                .path(zip.getName())
                 .build();
     }
 
-    /** El fichero que sirve este provider: <cacheDir>/<PROJECT>-log.zip. */
-    public static File zipFile(Context context) {
-        return new File(context.getCacheDir(), BuildConfig.PROJECT + "-log.zip");
+    /** New per-share ZIP file; a second share never overwrites a ZIP an
+     *  earlier destination may still be reading through its URI. */
+    public static File newZipFile(Context context) {
+        return new File(context.getCacheDir(),
+                BuildConfig.PROJECT + "-log-" + System.currentTimeMillis() + ".zip");
+    }
+
+    /** Keep only the newest few generated ZIPs. */
+    public static void pruneOldZips(Context context, File keep) {
+        // R17: also prune orphan .zip.tmp from a dead process.
+        File[] tmps = context.getCacheDir().listFiles((d, n) ->
+                n.startsWith(BuildConfig.PROJECT + "-log-") && n.endsWith(".zip.tmp"));
+        if (tmps != null) for (File t : tmps) t.delete();
+        File[] files = context.getCacheDir().listFiles((d, n) ->
+                n.startsWith(BuildConfig.PROJECT + "-log-") && n.endsWith(".zip"));
+        if (files == null) return;
+        java.util.Arrays.sort(files, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+        int kept = 0;
+        for (File f : files) {
+            if (f.equals(keep)) { kept++; continue; }
+            if (++kept > 3) f.delete();
+        }
     }
 
     @Override
@@ -68,10 +84,19 @@ public final class LogZipProvider extends ContentProvider {
         if (!expectedAuthority.equals(uri.getAuthority())) {
             throw new FileNotFoundException("autoridad no válida");
         }
-        if (!("/" + ZIP_PATH).equals(uri.getPath())) {
+        String name = uri.getLastPathSegment();
+        if (name == null || !name.matches(
+                java.util.regex.Pattern.quote(BuildConfig.PROJECT) + "-log-[0-9]+\\.zip")) {
             throw new FileNotFoundException("ruta no válida");
         }
-        File f = zipFile(ctx);
+        File f = new File(ctx.getCacheDir(), name);
+        try {
+            if (!f.getCanonicalPath().startsWith(
+                    ctx.getCacheDir().getCanonicalPath() + File.separator))
+                throw new FileNotFoundException("ruta no válida");
+        } catch (java.io.IOException e) {
+            throw new FileNotFoundException("ruta no válida");
+        }
         if (!f.isFile()) throw new FileNotFoundException("el ZIP no existe");
         return f;
     }
@@ -96,15 +121,22 @@ public final class LogZipProvider extends ContentProvider {
             return new MatrixCursor(new String[]{
                     OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE});
         }
-        MatrixCursor c = new MatrixCursor(new String[]{
-                OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE});
-        c.addRow(new Object[]{f.getName(), f.length()});
+        String[] cols = projection != null ? projection
+                : new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE};
+        MatrixCursor c = new MatrixCursor(cols);
+        Object[] row = new Object[cols.length];
+        for (int i = 0; i < cols.length; i++) {
+            if (OpenableColumns.DISPLAY_NAME.equals(cols[i])) row[i] = f.getName();
+            else if (OpenableColumns.SIZE.equals(cols[i])) row[i] = f.length();
+        }
+        c.addRow(row);
         return c;
     }
 
     @Override
     public String getType(Uri uri) {
-        return "application/zip";
+        try { resolve(uri); return "application/zip"; }
+        catch (FileNotFoundException e) { return null; }
     }
 
     @Override

@@ -45,6 +45,7 @@ if [ "${2:-}" = "--verify-against" ]; then
   VERIFY_AGAINST="${3:-}"
 fi
 [ -n "$DEST" ] || { echo "uso: $0 <dest> [--verify-against <tree>]" >&2; exit 1; }
+case "$DEST" in /*) ;; *) DEST="$PWD/$DEST" ;; esac # R41 relative dest survives cd
 [ -e "$DEST" ] && { echo "$DEST ya existe; borrarlo o elegir otro" >&2; exit 1; }
 
 # 1. Fuente del delta: este checkout si es git, si no un clon temporal.
@@ -79,6 +80,7 @@ overlay_tracked() {
   done
 }
 overlay_tracked
+while IFS= read -r f; do case "$f" in ""|"#"*) continue;; esac; rm -f "$DEST/tools/rexauto/android/$f"; done < "$SRC/tools/overlay-deletions.txt"
 echo "[assemble] $COUNT archivos del repo copiados"
 # Sanity P0-2: el archivo del fix del pulso debe estar en el arbol.
 test -f "$DEST/tools/rexauto/android/app/src/main/java/com/rexauto/port/gamepad/VirtualPadView.java" \
@@ -104,7 +106,7 @@ overlay_tracked
 # (Ronda 10, auditor F - R10-F1; corregido ronda 11 - R11-A3/F1.)
 # Sin este mkdir -p el cp moria en un arbol recien clonado: rexauto@dac49b33
 # NO trae android/app/src/main/assets/ (239 entradas, ninguna bajo assets/).
-# El overlay SI crea el directorio hoy: hero_bg.jpg esta trackeado (452 KB,
+# El overlay SI crea el directorio hoy: hero_bg.jpg YA NO esta trackeado (borrado, manifiesto overlay-deletions),
 # commit 0372a32; el .gitignore solo ignora lo NO trackeado). El mkdir es
 # defensa en profundidad: se queda por si ese asset sale del tracking o el
 # checkout es anterior a 0372a32 (el CI hace el mismo mkdir -p, :580).

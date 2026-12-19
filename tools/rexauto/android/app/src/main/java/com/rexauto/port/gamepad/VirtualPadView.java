@@ -114,6 +114,9 @@ public class VirtualPadView extends View {
     private final float[] mEase = new float[14];         // animated 0..1 per control
     private int mDpadMask;
     private boolean mHidden;
+    private int mTabPointerId = -1; // R42 tab acts on release, like gear
+    private int mBuiltW, mBuiltH; private float mBuiltScale; private boolean mBuiltHidden;
+    private final int[] mBuiltInset = new int[4];
     private final int[] mInset = new int[4];             // L T R B safe insets
 
     private boolean mTicking;
@@ -195,7 +198,7 @@ public class VirtualPadView extends View {
     public VirtualPadView(Context context) {
         super(context);
         mSettings = PadSettings.get(context);
-        mHidden = mSettings.hidden();
+        mHidden = mSettings.hidden() || !mSettings.enabled();
         // The pad is a pure overlay: never steals focus, never shows keys.
         setFocusable(false);
         setClickable(true);
@@ -224,6 +227,9 @@ public class VirtualPadView extends View {
         android.view.ViewGroup.LayoutParams lp = new android.view.ViewGroup.LayoutParams(
                 android.view.ViewGroup.LayoutParams.MATCH_PARENT,
                 android.view.ViewGroup.LayoutParams.MATCH_PARENT);
+        for (int i = layout.getChildCount() - 1; i >= 0; i--)
+            if (layout.getChildAt(i) instanceof VirtualPadView)
+                layout.removeViewAt(i); // R26: never stack overlays
         VirtualPadView view = new VirtualPadView(activity);
         layout.addView(view, lp);
         Log.i(TAG, "virtual gamepad overlay installed");
@@ -235,7 +241,7 @@ public class VirtualPadView extends View {
      * Same dialog as the in-game gear; no overlay needs to exist.
      */
     public static void showSettings(Activity activity) {
-        PadSettingsDialog.show(activity, PadSettings.get(activity), () -> { });
+        PadSettingsDialog.show(activity, PadSettings.get(activity), () -> { }, true);
     }
 
     // -------------------------------------------------------------------------
@@ -246,8 +252,11 @@ public class VirtualPadView extends View {
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
         setOnApplyWindowInsetsListener((v, insets) -> {
+            // R18: transient bars redispatch insets without cutout
+            // change; rebuilding released held controls mid-game.
+            int[] before = mInset.clone();
             readInsets();
-            rebuild();
+            if (!java.util.Arrays.equals(before, mInset)) rebuild();
             return insets;
         });
         requestApplyInsets();
@@ -281,18 +290,58 @@ public class VirtualPadView extends View {
         if (w <= 0 || h <= 0) {
             return;
         }
+        // R32: unchanged geometry/settings must not kill held input
+        // (resume/insets transient). Exact geometry untouched.
+        if (w == mBuiltW && h == mBuiltH && mSettings.scale() == mBuiltScale
+                && mHidden == mBuiltHidden
+                && java.util.Arrays.equals(mInset, mBuiltInset)
+                && mControls != null && mControls.length > 0) {
+            invalidate(); return;
+        }
         releaseAll();
         mControls = PadGeometry.build(w, h,
                 mInset[0], mInset[1], mInset[2], mInset[3], mSettings.scale());
         mTab = PadGeometry.buildTab(w, h,
                 mInset[0], mInset[1], mInset[2], mInset[3], mSettings.scale());
+        mBuiltW = w; mBuiltH = h; mBuiltScale = mSettings.scale();
+        mBuiltHidden = mHidden; System.arraycopy(mInset, 0, mBuiltInset, 0, 4);
+        updateGestureExclusions(w, h);
         invalidate();
     }
 
+    // R24: edge controls must not trigger system back gesture.
+    private void updateGestureExclusions(int w, int h) {
+        if (android.os.Build.VERSION.SDK_INT < 29) return;
+        float density = getResources().getDisplayMetrics().density;
+        int edge = (int) (32 * density), budget = (int) (200 * density);
+        java.util.List<android.graphics.Rect> rects = new java.util.ArrayList<>();
+        int usedL = 0, usedR = 0;
+        java.util.List<PadGeometry.Control> all = new java.util.ArrayList<>();
+        if (mHidden) { if (mTab != null) all.add(mTab); }
+        else if (mControls != null) java.util.Collections.addAll(all, mControls);
+        for (PadGeometry.Control c : all) {
+            if (c == null) continue;
+            int l = Math.max(0, (int) c.visualLeft()), r = Math.min(w, (int) c.visualRight());
+            int t = Math.max(0, (int) c.visualTop()), b = Math.min(h, (int) c.visualBottom());
+            boolean leftEdge = l < edge, rightEdge = r > w - edge;
+            if (!leftEdge && !rightEdge) continue;
+            int height = Math.max(0, b - t);
+            if (leftEdge && usedL + height > budget) continue;
+            if (rightEdge && usedR + height > budget) continue;
+            rects.add(new android.graphics.Rect(l, t, r, b));
+            if (leftEdge) usedL += height;
+            if (rightEdge) usedR += height;
+        }
+        setSystemGestureExclusionRects(rects);
+    }
+
     /** Applies changed settings (from the dialog) and re-renders. */
-    void onSettingsChanged() {
+    public void onSettingsChanged() {
         mSettings = PadSettings.get(getContext());
-        mHidden = mSettings.hidden();
+        mHidden = mSettings.hidden() || !mSettings.enabled();
+        if (!mSettings.enabled()) releaseAll();
+        // Gear-only when disabled: tab stays reachable, controls hidden.
+        setVisibility(VISIBLE);
         rebuild();
     }
 
@@ -310,7 +359,8 @@ public class VirtualPadView extends View {
         // de pulsacion / triggers se congelaban (la entrada seguia bien:
         // updateControl() invalida en cada evento). Sin onDetachedFromWindow
         // no habia ningun sitio que limpiara el flag ni el callback.
-        removeCallbacks(mTick);
+        releaseAll(); // R11: never leave a DOWN stuck in native on detach
+        removeCallbacks(mTick); // R26: after releaseAll (it re-arms tick)
         mTicking = false;
         super.onDetachedFromWindow();
     }
@@ -349,10 +399,27 @@ public class VirtualPadView extends View {
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_POINTER_UP: {
                 final int idx = ev.getActionIndex();
-                releasePointer(ev.getPointerId(idx));
+                final int pid = ev.getPointerId(idx);
+                if (pid == mTabPointerId) {
+                    mTabPointerId = -1;
+                    if (mHidden && mTab != null
+                            && PadGeometry.hitContains(mTab, ev.getX(idx), ev.getY(idx))) {
+                        if (!mSettings.enabled()) openSettingsDialog();
+                        else {
+                            mSettings.setHidden(false);
+                            mSettings = PadSettings.get(getContext());
+                            mHidden = false;
+                            rebuild();
+                            performHaptic();
+                        }
+                    }
+                    return true;
+                }
+                releasePointer(pid);
                 return true;
             }
             case MotionEvent.ACTION_CANCEL: {
+                mTabPointerId = -1; // R42 brush-cancel never opens
                 releaseAll();
                 return true;
             }
@@ -369,13 +436,9 @@ public class VirtualPadView extends View {
         // the gesture stream and every later finger on a real control would
         // be lost). Touches on empty space are simply ignored here.
         if (mHidden) {
-            if (mTab != null && PadGeometry.hitContains(mTab, x, y)) {
-                mSettings.setHidden(false);
-                mSettings = PadSettings.get(getContext());
-                mHidden = false;
-                rebuild();
-                performHaptic();
-            }
+            // R42: arm only; release inside the tab acts (gear rule).
+            if (mTab != null && PadGeometry.hitContains(mTab, x, y))
+                mTabPointerId = pid;
             return true;
         }
 
@@ -383,14 +446,12 @@ public class VirtualPadView extends View {
         // A repeated POINTER_DOWN for a live pid replaces its record; recycle
         // the old one so the pool stays bounded.
         Pointer previous = mPointers.get(pid);
+        if (previous != null) releasePointer(pid); // R31 no stuck control
         Pointer p = obtainPointer();
         p.control = control;
         p.x = x;
         p.y = y;
         mPointers.put(pid, p);
-        if (previous != null) {
-            recyclePointer(previous);
-        }
 
         if (control >= 0) {
             mPressed[control] = true;
@@ -546,6 +607,8 @@ public class VirtualPadView extends View {
         if (Double.isNaN(ca) || Double.isNaN(cb)) {
             return Float.NaN;
         }
+        double sep = Math.abs(((ca - cb + 540) % 360) - 180);
+        if (sep > 90) return Float.NaN; // R26: opposite sectors, no hysteresis
         // Circular midpoint (handles the 180 / -180 wrap).
         final double radA = Math.toRadians(ca);
         final double radB = Math.toRadians(cb);
@@ -657,8 +720,10 @@ public class VirtualPadView extends View {
             // instead: releaseControl cancels the pending pulse, so there is
             // NO guaranteed 180 ms DOWN window (hunt 4 P1-1); at ~6 fps a
             // very short tap can still fall between two game polls.
-            mPulseEndAt[control] = SystemClock.uptimeMillis() + BUTTON_PULSE_MS;
-            startTick();
+            if (control == PadGeometry.ID_A || control == PadGeometry.ID_X) {
+                mPulseEndAt[control] = SystemClock.uptimeMillis() + BUTTON_PULSE_MS;
+                startTick();
+            } // Start/B/etc: plain level, a pulse would repeat the action
         }
     }
 
@@ -796,26 +861,27 @@ public class VirtualPadView extends View {
             mPressed[p.control] = false;
             mPressAt[p.control] = SystemClock.uptimeMillis();
             startTick();
-            if (mControls[p.control] != null
+            boolean otherOnGear = false;
+            for (int i = 0; i < mPointers.size(); i++) {
+                Pointer o = mPointers.get(mPointers.keyAt(i));
+                if (o != null && o.control == p.control) { otherOnGear = true; break; }
+            }
+            if (!otherOnGear && mControls[p.control] != null
                     && PadGeometry.hitContains(mControls[p.control], p.x, p.y)) {
-                openSettingsDialog();
+                openSettingsDialog(); // R26: only last finger opens
             }
             recyclePointer(p);
             return;
         }
         // Another finger may still hold the same control (two-thumb stick
         // handover): only release when the LAST holder lifts.
-        boolean stillHeld = false;
+        Pointer survivor = null;
         for (int i = 0; i < mPointers.size(); i++) {
             Pointer other = mPointers.get(mPointers.keyAt(i));
-            if (other != null && other.control == p.control) {
-                stillHeld = true;
-                break;
-            }
+            if (other != null && other.control == p.control) { survivor = other; break; }
         }
-        if (!stillHeld) {
-            releaseControl(p.control);
-        }
+        if (survivor == null) releaseControl(p.control);
+        else updateControl(survivor);
         recyclePointer(p);
     }
 
@@ -910,11 +976,12 @@ public class VirtualPadView extends View {
      * cancel or layout rebuild as logically stuck-down on the native side.
      */
     private void releaseAll() {
+        mTabPointerId = -1; // R42 pause/detach/settings disarm tab
         for (int i = 0; i < mPressed.length; i++) {
-            if (mPressed[i] || mDownSent[i]) {
-                releaseControl(i);
-            }
+            if (mPressed[i] || mDownSent[i]) releaseControl(i);
+            mPressed[i] = false; mDownSent[i] = false;
         }
+        setDpadMask(0); mDpadMask = 0;
         for (int i = 0; i < mPointers.size(); i++) {
             recyclePointer(mPointers.get(mPointers.keyAt(i)));
         }
@@ -1015,12 +1082,12 @@ public class VirtualPadView extends View {
 
     private void drawShadowCircle(Canvas canvas, float cx, float cy, float r) {
         mTheme.shadow.setColor(PadTheme.withOpacity(PadTheme.SHADOW, mSettings.opacity()));
-        canvas.drawCircle(cx, cy + r * 0.07f, r * 1.01f, mTheme.shadow);
+        canvas.drawCircle(cx, cy + r * 0.05f, r * 0.95f, mTheme.shadow); // R12: painted pixel never exceeds reference cap
     }
 
     private void drawShadowRoundRect(Canvas canvas, float l, float t, float r, float b) {
         mTheme.shadow.setColor(PadTheme.withOpacity(PadTheme.SHADOW, mSettings.opacity()));
-        mTheme.rect.set(l, t + (b - t) * 0.09f, r, b + (b - t) * 0.09f);
+        mTheme.rect.set(l, t + (b - t) * 0.09f, r, b); // R15 shadow never exceeds visual
         canvas.drawRoundRect(mTheme.rect, (b - t) / 2f, (b - t) / 2f, mTheme.shadow);
     }
 
@@ -1072,13 +1139,13 @@ public class VirtualPadView extends View {
         drawShadowCircle(canvas, c.cx, c.cy, r);
 
         // Four arms (drawn from the hub outwards).
-        drawArm(canvas, c.cx, c.cy - r * 0.55f, armW, r * 1.10f, corner, true,
+        drawArm(canvas, c.cx, c.cy - r * 0.55f, armW, r * 0.90f, corner, true,
                 (active & DP_UP) != 0, accent, op);
-        drawArm(canvas, c.cx, c.cy + r * 0.55f, armW, r * 1.10f, corner, true,
+        drawArm(canvas, c.cx, c.cy + r * 0.55f, armW, r * 0.90f, corner, true,
                 (active & DP_DOWN) != 0, accent, op);
-        drawArm(canvas, c.cx - r * 0.55f, c.cy, r * 1.10f, armW, corner, false,
+        drawArm(canvas, c.cx - r * 0.55f, c.cy, r * 0.90f, armW, corner, false,
                 (active & DP_LEFT) != 0, accent, op);
-        drawArm(canvas, c.cx + r * 0.55f, c.cy, r * 1.10f, armW, corner, false,
+        drawArm(canvas, c.cx + r * 0.55f, c.cy, r * 0.90f, armW, corner, false,
                 (active & DP_RIGHT) != 0, accent, op);
 
         // Hub.
@@ -1115,7 +1182,9 @@ public class VirtualPadView extends View {
         mTheme.stroke.setColor(active
                 ? PadTheme.withOpacity(PadTheme.STROKE_PRESSED, op)
                 : PadTheme.withOpacity(accent, op * 0.55f));
-        canvas.drawRoundRect(mTheme.rect, corner, corner, mTheme.stroke);
+        float inset = mTheme.stroke.getStrokeWidth() / 2f;
+        mTheme.rect.inset(inset, inset);
+        canvas.drawRoundRect(mTheme.rect, Math.max(0f, corner - inset), Math.max(0f, corner - inset), mTheme.stroke);
     }
 
     private void drawArrow(Canvas canvas, float cx, float cy, float armW,
@@ -1212,7 +1281,9 @@ public class VirtualPadView extends View {
 
         mTheme.stroke.setStrokeWidth(Math.max(1.5f, hh * 0.14f));
         mTheme.stroke.setColor(hairline(pressed));
-        canvas.drawRoundRect(mTheme.rect, hh, hh, mTheme.stroke);
+        float inset = mTheme.stroke.getStrokeWidth() / 2f;
+        mTheme.rect.set(c.cx - hw + inset, c.cy - hh + inset, c.cx + hw - inset, c.cy + hh - inset);
+        canvas.drawRoundRect(mTheme.rect, hh - inset, hh - inset, mTheme.stroke);
 
         // Analog triggers show their value as a fill bar.
         if (c.id == PadGeometry.ID_LT || c.id == PadGeometry.ID_RT) {
@@ -1242,7 +1313,8 @@ public class VirtualPadView extends View {
         canvas.drawRoundRect(mTheme.rect, t.halfW, t.halfW, mTheme.fill);
         mTheme.stroke.setStrokeWidth(1.5f);
         mTheme.stroke.setColor(PadTheme.withOpacity(PadTheme.CAP_EDGE, op * 0.6f));
-        canvas.drawRoundRect(mTheme.rect, t.halfW, t.halfW, mTheme.stroke);
+        mTheme.rect.inset(0.75f, 0.75f);
+        canvas.drawRoundRect(mTheme.rect, t.halfW - 0.75f, t.halfW - 0.75f, mTheme.stroke);
         // Grip dots.
         mTheme.glyph.setColor(PadTheme.withOpacity(PadTheme.CAP_EDGE, op * 0.8f));
         final float dot = t.halfW * 0.28f;
