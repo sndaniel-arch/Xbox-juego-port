@@ -17,7 +17,7 @@ jobs:
           fetch-depth: 1
       - run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "2215bb82c20329f0e4bbaecd9b6768d186f857a0"
+          test "$(git rev-parse HEAD)" = "c2f7ce160b6b34fd2cbb06a1776ed8143a729717"
           echo "3c811f46ac69e5c26d485f476130a1ced9ad0a70833c5ec950c7f609ae4d13b6  lote4-missing24.zip" | sha256sum -c -
           unzip -q -o lote4-missing24.zip
           rm -f lote4-missing24.zip
