@@ -1,0 +1,54 @@
+name: unpack-lote4-safe (temporal, se borra solo)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: unpack-lote4-safe
+  cancel-in-progress: false
+
+jobs:
+  unpack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout rollback-v144
+        uses: actions/checkout@v4
+        with:
+          ref: rollback-v144
+          fetch-depth: 1
+
+      - name: Verificar ZIP exacto
+        run: |
+          set -euo pipefail
+          echo "HEAD antes: $(git rev-parse HEAD)"
+          test -f lote4-safe-closure-nowf.zip
+          echo "bb3a94ac0bb84f1c4de2188ede40b99bd04033d8785bdbedd508257507dccec9  lote4-safe-closure-nowf.zip" | sha256sum -c -
+
+      - name: Reemplazar arbol por snapshot seguro
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/keep-workflow
+          cp .github/workflows/recompile-android-rexauto.yml /tmp/keep-workflow/
+          git rm -r -q --cached . >/dev/null 2>&1 || true
+          find . -mindepth 1 -maxdepth 1 ! -name .git ! -name lote4-safe-closure-nowf.zip -exec rm -rf {} +
+          unzip -q lote4-safe-closure-nowf.zip
+          rm -f lote4-safe-closure-nowf.zip
+          mkdir -p .github/workflows
+          cp /tmp/keep-workflow/recompile-android-rexauto.yml .github/workflows/
+          test -z "$(find . -path ./.git -prune -o -type f \( -iname '*.zip' -o -iname '*.stfs' -o -iname '*.xex' -o -iname '*.ipk' \) -print)"
+          git add -A
+          git status --short
+          echo "tree parcial: $(git write-tree)"
+
+      - name: Commit y push a rollback-v144
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git diff --cached --quiet && { echo "::error::Sin cambios tras desempaquetar"; exit 1; }
+          git commit -m "Lote 4 seguro: launcher verificado, ISO solo por secreto"
+          git push origin HEAD:rollback-v144
