@@ -50,6 +50,14 @@ def _gdrive_id(url):
     return None
 
 
+def _gdrive_folder_id(url):
+    u = urllib.parse.urlparse(url)
+    if u.username or u.password or u.hostname not in ("drive.google.com", "docs.google.com"):
+        return None
+    m = re.search(r"/drive/(?:u/\d+/)?folders/([A-Za-z0-9_-]+)", u.path)
+    return m.group(1) if m else None
+
+
 def _filename_from_response(resp, url):
     cd = resp.headers.get("Content-Disposition", "")
     m = re.search(r"filename\*=(?:UTF-8'')?\"?([^\";]+)", cd, re.I) or \
@@ -67,6 +75,33 @@ def _filename_from_response(resp, url):
 def download(url, dest_dir):
     if not url.lower().startswith("https://"): raise SystemExit("only https links")
     os.makedirs(dest_dir, exist_ok=True)
+    folder_id = _gdrive_folder_id(url)
+    if folder_id:
+        log("Google Drive folder link -> gdown (id redacted)")
+        import gdown
+        if getattr(gdown, "__version__", "") != "5.2.0":
+            raise SystemExit("gdown 5.2.0 required")
+        folder_dest = os.path.join(dest_dir, "drive-folder")
+        os.makedirs(folder_dest, exist_ok=True)
+        out = gdown.download_folder(id=folder_id, output=folder_dest, quiet=True, use_cookies=False)
+        if not out:
+            raise SystemExit("gdown could not fetch the folder -- is it shared as 'Anyone with the link'?")
+        candidates = []
+        total = 0
+        for base, _dirs, files in os.walk(folder_dest):
+            for name in files:
+                path = os.path.join(base, name)
+                size = os.path.getsize(path)
+                total += size
+                if total > MAX_DOWNLOAD:
+                    raise SystemExit("download too large")
+                if size == 1585451008:
+                    with open(path, "rb") as fh:
+                        if fh.read(4) == b"LIVE":
+                            candidates.append(path)
+        if len(candidates) != 1:
+            raise SystemExit("Drive folder must contain exactly one Child of Light LIVE package of 1585451008 bytes")
+        return candidates[0]
     gid = _gdrive_id(url)
     if gid:
         log("Google Drive link -> gdown (id redacted)")
