@@ -58,6 +58,17 @@ def _gdrive_folder_id(url):
     return m.group(1) if m else None
 
 
+def _gdown_call(fn, **kwargs):
+    """gdown/requests exceptions can embed the Drive URL with its id. GitHub
+    only masks the exact ISO_URL string, not a rebuilt URL, so report just the
+    exception type instead of letting the traceback reach the log."""
+    try:
+        return fn(**kwargs)
+    except Exception as e:
+        raise SystemExit("gdown failed (%s; details redacted) -- is the link shared as "
+                         "'Anyone with the link'?" % type(e).__name__) from None
+
+
 def _filename_from_response(resp, url):
     cd = resp.headers.get("Content-Disposition", "")
     m = re.search(r"filename\*=(?:UTF-8'')?\"?([^\";]+)", cd, re.I) or \
@@ -83,7 +94,7 @@ def download(url, dest_dir):
             raise SystemExit("gdown 5.2.0 required")
         folder_dest = os.path.join(dest_dir, "drive-folder")
         os.makedirs(folder_dest, exist_ok=True)
-        out = gdown.download_folder(id=folder_id, output=folder_dest, quiet=True, use_cookies=False)
+        out = _gdown_call(gdown.download_folder, id=folder_id, output=folder_dest, quiet=True, use_cookies=False)
         if not out:
             raise SystemExit("gdown could not fetch the folder -- is it shared as 'Anyone with the link'?")
         candidates = []
@@ -108,7 +119,7 @@ def download(url, dest_dir):
         import gdown  # pinned by CI; never pip-install unpinned here
         if getattr(gdown,"__version__","") != "5.2.0":
             raise SystemExit("gdown 5.2.0 required")
-        out = gdown.download(id=gid, output=os.path.join(dest_dir, ""), quiet=True, fuzzy=True)
+        out = _gdown_call(gdown.download, id=gid, output=os.path.join(dest_dir, ""), quiet=True, fuzzy=True)
         if out and os.path.isfile(out):
             if os.path.commonpath([os.path.abspath(out),os.path.abspath(dest_dir)]) != os.path.abspath(dest_dir): raise SystemExit("gdown output outside dest")
             if os.path.getsize(out) > MAX_DOWNLOAD: os.remove(out); raise SystemExit("download too large")
@@ -264,6 +275,12 @@ def main():
     url, dest = sys.argv[1].strip(), os.path.abspath(sys.argv[2])
     if not url:
         raise SystemExit("empty URL")
+    # ISO_SHA256 is OPTIONAL: CI only has the ISO_URL secret, and integrity
+    # there is the exact size + LIVE magic ("Verify game container" step).
+    # When set it is enforced; a malformed value fails before downloading.
+    _exp = os.environ.get("ISO_SHA256", "").strip().lower()
+    if _exp and not re.fullmatch(r"[0-9a-f]{64}", _exp):
+        raise SystemExit("ISO_SHA256 is set but malformed (expected 64 hex characters)")
     got = download(url, os.path.join(dest, "dl"))
     # (A-1.) Hash the downloaded FILE before unpacking: pick_container()
     # returns a DIRECTORY for .xex/.zip/STFS inputs, and the workflow cannot
@@ -271,13 +288,9 @@ def main():
     # real dispatch input. The hash is of the file as downloaded (an archive
     # URL hashes the archive, not its contents).
     sha = _sha256_file(got)
-    _exp = os.environ.get("ISO_SHA256", "").strip().lower()
-    if os.environ.get("GITHUB_ACTIONS")=="true" and not re.fullmatch(r"[0-9a-f]{64}",_exp):
-        raise SystemExit("ISO_SHA256 required in GitHub Actions")
-    if _exp and sha.lower() != _exp:
+    if _exp and sha != _exp:
         raise SystemExit("SHA-256 mismatch before unpack")
-    log("downloaded file: %s" % got)
-    log("downloaded sha256: %s" % sha)
+    log("downloaded file: %s" % got)  # never log the hash itself
     root = unpack(got, dest) or got
     container = pick_container(root)
     log("container for rexauto: %s" % container)
