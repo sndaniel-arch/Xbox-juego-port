@@ -40,6 +40,7 @@
 #include <sys/resource.h>
 #include <jni.h>
 
+#include <cstdio>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -54,7 +55,6 @@
 #include <fmt/format.h>
 
 #include "android_gamepad.h"
-namespace rexport::gamepad { void DetachVirtualPad(); } // R33 fwd (header upstream)
 #include "stfs_asset.h"
 #if REX_HAVE_ADRENOTOOLS
 #include <adrenotools/driver.h>

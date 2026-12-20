@@ -18,6 +18,7 @@
 #include <memory>
 
 #include <rex/logging.h>
+#include <rex/ui/windowed_app.h>
 
 // The generated childoflight_app.h uses PPCImageConfig (declared extern in
 // the generated PCH, via childoflight_init.h) but includes neither header
