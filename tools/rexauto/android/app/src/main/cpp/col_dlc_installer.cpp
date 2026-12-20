@@ -528,6 +528,10 @@ void InstallDlcPackages(rex::Runtime* runtime) {
           continue;
         }
       }
+      // Codex audit: actually register it here, as the R9 comment above
+      // promises. Filters below (type/title/whitelist/size) skip the
+      // install, but a present source must not prune its installed copy.
+      expected_content_ids.insert(content_id);
       const auto content_type =
           static_cast<rex::system::XContentType>(header->metadata.content_type);
       if (content_type != rex::system::XContentType::kMarketplaceContent) {
@@ -578,9 +582,6 @@ void InstallDlcPackages(rex::Runtime* runtime) {
         ++skipped_count;
         continue;
       }
-      // R28: expected only after type+title validate (invalid source
-      // must not protect a prunable installed copy forever).
-      expected_content_ids.insert(content_id);
       // P1-1: InstallContent uses filename() as the installed folder name,
       // so the staged file must be named by the STFS header content ID (40
       // uppercase hex), not by whatever the dump file was called. Copy
