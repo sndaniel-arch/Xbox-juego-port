@@ -23,8 +23,11 @@ fi
 
 cd "$XR"
 # Reset to pristine upstream (keeps submodules; drops the build dir).
+# git clean -fd does not remove ignored dirs, so a stale build/ configured
+# with another generator would survive and break cmake -G Ninja below.
 git checkout -- .
 git clean -fd
+rm -rf build
 git submodule update --init --recursive -q
 
 # Hunt 2, P2-8: si un parche falta del dir, el build saldria sin ese parche
