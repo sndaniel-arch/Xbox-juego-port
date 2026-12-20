@@ -1457,6 +1457,6 @@ jobs:
         with:
           name: logs-android-${{ env.REX_PROJECT }}
           path: |
-            ${{ runner.temp }}/logs-android-redacted/*.log
+            ${{ runner.temp }}/logs-android-redacted/**/*.log
           if-no-files-found: ignore
           retention-days: 1
