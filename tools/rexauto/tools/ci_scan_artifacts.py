@@ -34,6 +34,11 @@ def sniff(head, name, allow_apk, size=None):
     if allow_apk and norm.lower().startswith("lib/") and norm.lower().endswith(".so") \
             and head.startswith(b"\x7fELF"):
         return None
+    # JAR/v1 signing blocks (META-INF/*.RSA|*.DSA|*.EC) are DER and start
+    # with 30 82; without this, a v1-signed APK fails Verify APK as
+    # "PKCS12/DER". Only the signature entries, only inside an APK scan.
+    if allow_apk and re.fullmatch(r"(?i)META-INF/[^/]+\.(RSA|DSA|EC)", norm):
+        return None
     for magic, label in MAGICS:
         if head.startswith(magic):
             return label
