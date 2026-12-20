@@ -680,7 +680,7 @@ void InstallDlcPackages(rex::Runtime* runtime) {
             auto* cm = runtime->kernel_state()->content_manager();
             if (cm && XSUCCEEDED(cm->ReadContentHeaderFile(
                     content_id, 0, title_id,
-                    rex::system::xam::XContentType::kMarketplaceContent,
+                    rex::system::XContentType::kMarketplaceContent,
                     current)) &&
                 current.display_name() != expected) {
               rex::system::xam::XCONTENT_AGGREGATE_DATA patched = current;
