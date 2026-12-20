@@ -137,6 +137,13 @@ public final class SafPollInputStream extends InputStream {
     }
     @Override public void close() throws IOException {
         if (closed) return; closed = true;
-        try { in.close(); } finally { afd.close(); }
+        // FileInputStream(FileDescriptor) is not the fd owner on Android:
+        // in.close() leaves our Os.dup() open. Close it here, or every SAF
+        // copy leaks one fd and a cancelled pipe provider never sees EPIPE.
+        try { in.close(); } finally {
+            try { if (fd.valid()) Os.close(fd); }
+            catch (ErrnoException e) { android.util.Log.w("SafPollInputStream", "dup close failed", e); }
+            finally { afd.close(); }
+        }
     }
 }

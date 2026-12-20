@@ -585,7 +585,7 @@ public final class StfsExtractor {
             List<FileChannel> out = new ArrayList<>();
             try {
                 // R25: keep dup PFDs in pfds list: constructor failure
-                // caller closes them; Svod.close detaches after channels.
+                // caller closes them; Svod.close closes them after channels.
                 for (ParcelFileDescriptor p : new ArrayList<>(pfds)) {
                     ParcelFileDescriptor d = p.dup(); pfds.add(d);
                     out.add(new FileInputStream(d.getFileDescriptor()).getChannel());
@@ -801,9 +801,9 @@ public final class StfsExtractor {
 
         @Override public void close() {
             for (FileChannel f : files) try { f.close(); } catch (IOException ignored) { }
-            int dup = Math.max(0, pfds.size() - files.size());
-            for (int i = pfds.size() - dup; i < pfds.size(); i++)
-                try { pfds.get(i).detachFd(); } catch (Exception ignored) { }
+            // Closing a channel opened over a borrowed FileDescriptor does
+            // not close the fd on Android: the dups stay owned by their PFD.
+            // Detaching them here leaked one fd per fragment; close them all.
             for (ParcelFileDescriptor p : pfds) try { p.close(); } catch (IOException ignored) { }
         }
     }

@@ -1382,8 +1382,10 @@ public class SetupActivity extends Activity {
             status.post(() -> status.announceForAccessibility(sLastMessage));
         applyImmersive();
         columns.requestApplyInsets();
-        if (playBtn != null) playBtn.post(() -> playBtn.requestFocus());
-        else if (pickBtn != null) pickBtn.post(() -> pickBtn.requestFocus());
+        // Capture the view: a second rebuild queued before this runnable
+        // (import finishing during a window resize) nulls the field first.
+        final Button focusBtn = playBtn != null ? playBtn : pickBtn;
+        if (focusBtn != null) focusBtn.post(() -> focusBtn.requestFocus());
         if (sImportRunning) { setBusy(true); if (sOpStatus == null) status.setText(R.string.op_running); }
         updateCancelButton();
         refreshDlcStatus();
@@ -3619,6 +3621,10 @@ public class SetupActivity extends Activity {
                         BuildConfig.TITLE_ID);
                 java.util.List<String[]> extractedCands = findExtractedCandidates(
                         appResolver, tree, DocumentsContract.getTreeDocumentId(tree));
+                // Both scans swallow a cancelled query as "truncated": without
+                // this check, cancelling on the last folder reported
+                // err_scan_partial instead of the cancellation.
+                checkCancelled();
                 // unified attempt list: {rank, depth, path, kind, index}
                 java.util.List<Object[]> attempts = new ArrayList<>();
                 for (int i = 0; i < pkgs.size(); i++) {

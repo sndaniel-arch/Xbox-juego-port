@@ -10,6 +10,13 @@ import android.widget.Button;
  *  guards): those use applyBToNegative so B = continue, never kill. */
 public final class DialogPad {
     private DialogPad() {}
+    // View.setTag(int, Object) throws IllegalArgumentException when the key's
+    // package byte (key >>> 24) is 0x00 or 0x01. 0x7E is valid and cannot
+    // collide with this app's own resource ids (0x7F).
+    private static final int TAG_APPLIED = 0x7E00C01D;
+    private static final int TAG_B_TO_NEGATIVE = 0x7E00C01E;
+    private static final int TAG_ARMED_AT = 0x7E00C01F;
+    private static final int TAG_SAFE_BUTTON = 0x7E00C020;
     // R28: post-dismiss guard timestamp (double-tap through dialogs).
     private static volatile long sLastDismissAt;
     public static boolean recentlyDismissed() {
@@ -17,12 +24,12 @@ public final class DialogPad {
     }
     /** R29: explicit safe-button mark for inverted dialogs. */
     public static void markSafeButton(AlertDialog d, int which) {
-        if (d.getWindow() != null) d.getWindow().getDecorView().setTag(0xC020, which);
+        if (d.getWindow() != null) d.getWindow().getDecorView().setTag(TAG_SAFE_BUTTON, which);
     }
     /** R28/R29: marked safe first; lone positive is safe by being alone. */
     static Button safeButton(AlertDialog d) {
         if (d.getWindow() != null) {
-            Object m = d.getWindow().getDecorView().getTag(0xC020);
+            Object m = d.getWindow().getDecorView().getTag(TAG_SAFE_BUTTON);
             if (m instanceof Integer) {
                 Button b = d.getButton((Integer) m);
                 if (b != null && b.isEnabled()) return b;
@@ -60,8 +67,8 @@ public final class DialogPad {
         }
         if (d.getWindow() == null) return; // R26: no window, nothing to arm
         View decor = d.getWindow().getDecorView();
-        if (Boolean.TRUE.equals(decor.getTag(0xC01D))) { decor.setTag(0xC01E, bToNegative); return; }
-        decor.setTag(0xC01D, Boolean.TRUE); decor.setTag(0xC01E, bToNegative);
+        if (Boolean.TRUE.equals(decor.getTag(TAG_APPLIED))) { decor.setTag(TAG_B_TO_NEGATIVE, bToNegative); return; }
+        decor.setTag(TAG_APPLIED, Boolean.TRUE); decor.setTag(TAG_B_TO_NEGATIVE, bToNegative);
         decor.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
         // R23: callers overwrite OnShowListener and buttons consume
         // touches before decor listener, so arm on attach and disable
@@ -75,7 +82,7 @@ public final class DialogPad {
                     // R24: never touch enabled: callers hold destructive/
                     // gate buttons disabled 900ms. Intercept touches only.
                     long armedAt = android.os.SystemClock.uptimeMillis();
-                    v.setTag(0xC01F, armedAt);
+                    v.setTag(TAG_ARMED_AT, armedAt);
                     // R28: overlay consumer covers lists/switches/sliders
                     // too (children consumed before decor listener).
                     if (v instanceof android.widget.FrameLayout) {
@@ -107,7 +114,7 @@ public final class DialogPad {
             });
         d.setOnKeyListener((dlg, k, e) -> {
             // R28: key guard during the 300ms arm window.
-            Object armed = decor.getTag(0xC01F);
+            Object armed = decor.getTag(TAG_ARMED_AT);
             if (armed instanceof Long && e.getAction() == KeyEvent.ACTION_DOWN
                     && android.os.SystemClock.uptimeMillis() - (Long) armed < 300
                     && (k == KeyEvent.KEYCODE_BUTTON_A || k == KeyEvent.KEYCODE_BUTTON_B
@@ -118,10 +125,10 @@ public final class DialogPad {
                         || k == KeyEvent.KEYCODE_BACK || k == KeyEvent.KEYCODE_ESCAPE)) // R32
                 return true;
             if (k == KeyEvent.KEYCODE_BUTTON_B || k == KeyEvent.KEYCODE_ESCAPE
-                    || (Boolean.TRUE.equals(decor.getTag(0xC01E)) && k == KeyEvent.KEYCODE_BACK)) {
+                    || (Boolean.TRUE.equals(decor.getTag(TAG_B_TO_NEGATIVE)) && k == KeyEvent.KEYCODE_BACK)) {
                 if (e.getAction() != KeyEvent.ACTION_DOWN) return true;
                 if (e.getRepeatCount() > 0) return true; // held B never cancels a guard
-                if (Boolean.TRUE.equals(decor.getTag(0xC01E))) {
+                if (Boolean.TRUE.equals(decor.getTag(TAG_B_TO_NEGATIVE))) {
                     Button neg = d.getButton(AlertDialog.BUTTON_NEGATIVE);
                     if (neg != null && neg.isEnabled()) neg.performClick();
                     return true; // never cancel: cancel means finish()
