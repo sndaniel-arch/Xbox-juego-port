@@ -600,7 +600,11 @@ public final class StfsExtractor {
         Svod(ByteBuffer hdr, List<FileChannel> channels, List<ParcelFileDescriptor> pfds) throws IOException {
             this.pfds = pfds == null ? new ArrayList<>() : pfds;
             files = channels;
-            hdr.duplicate().position(0x37D).get(rootHash);
+            // Absolute gets: Buffer.position() returns Buffer (not
+            // ByteBuffer) at source level 8, so chaining .get(byte[])
+            // after it does not compile (run #76).
+            for (int i = 0; i < rootHash.length; i++)
+                rootHash[i] = hdr.get(0x37D + i);
             int v = 0x379;
             egdf = (hdr.get(v + 0x18) & 0x40) != 0;
             startDataBlock = u24le(hdr, v + 0x1C);
