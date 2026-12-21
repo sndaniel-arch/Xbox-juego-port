@@ -1392,7 +1392,12 @@ jobs:
             [ -x "$_objdump" ] || _objdump="$(command -v llvm-objdump || true)"
             [ -n "$_objdump" ] && [ -x "$_objdump" ] || { echo "::error::llvm-objdump missing: ARMv8 gate cannot run"; exit 1; }
             "$_objdump" -d "$_so" > /tmp/dis.txt || { echo "::error::objdump failed $_so"; exit 1; }
-            if grep -Eq '\b(ldadd|stadd|ldclr|stclr|ldset|stset|ldeor|steor|ldsmax|stsmax|ldsmin|stsmin|ldumax|stumax|ldumin|stumin|cas|swp|ldapr|stllr|udot|sdot|smmla|ummla|usmmla|bfdot|bfmmla|bfcvt|fjcvtzs|crc32|aes|sha1|sha256|sha512|pmull|rdvl|addvl)[a-z0-9]*\b' /tmp/dis.txt; then echo "::error::$_so has post-armv8-a instructions"; exit 1; fi
+            # Run #78: plain grep flagged the NDK libc++_shared.so outline-
+            # atomics helpers (__aarch64_*, hwcap-guarded, ldaxr/stlxr
+            # fallback) and even the swprintf symbol. The checker matches
+            # only the mnemonic field and allows LSE solely inside those
+            # guarded helpers; everything else post-v8 still fails.
+            python3 tools/rexauto/tools/ci_check_armv8.py /tmp/dis.txt "$_so" || exit 1
           done
           [ "$_found" = 1 ] || { echo "::error::no .so in APK"; exit 1; }
           echo "16K page alignment OK"
