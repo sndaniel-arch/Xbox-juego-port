@@ -22,6 +22,30 @@ MAGICS = [
 ]
 BAD_EXT = re.compile(r"(?i)(^|/)(cover|aurora|hero_bg)(\.|$)|(^|/)(\.env|credentials\.json|google-services\.json|gradle\.properties|local\.properties)$|\.(xex|stfs|ipk|iso|bik|wmv|rdpk|xexp|keystore|p12|pem|jks|key|pfx|bin|img|pirs|live|con|dds|ktx|wav|mp3|ogg|png|jpg|jpeg|webp|gif|mp4|flac|svg|arc|pak|dat|xbe)$")
 MIPMAP = re.compile(r"(?i)(^|/)(app/src/main/res|res)/mipmap-[^/]+/ic_launcher\.png$")
+# Run #77: AAPT2 resource shrinking renames compiled icons to flat
+# res/<short>.png (res/9w.png, res/o-.png...), so the mipmap path
+# allowlist never matches inside a release APK and Verify APK fails
+# on the launcher's own icons. Allow flat res/*.png only inside an
+# APK scan, only as a real PNG whose IHDR is icon-sized (<=512x512;
+# xxxhdpi launcher is 192, adaptive foreground 432), only <=256 KiB,
+# and never under an art name. Game/hero art (1920x1080, hundreds of
+# KiB) and assets/ PNGs stay blocked; scan_zip also caps the count
+# and total bytes so art cannot be sliced into icon-sized tiles.
+APK_RES_PNG = re.compile(r"(?i)^res/[^/]+\.png$")
+ART_NAME = re.compile(r"(?i)(^|/)(cover|aurora|hero_bg)(\.|$)")
+
+def is_apk_res_png(head, norm, size):
+    if not APK_RES_PNG.match(norm) or ART_NAME.search(norm):
+        return False
+    if size is not None and size > 262144:
+        return False
+    if len(head) < 24 or not head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return False
+    if head[12:16] != b"IHDR":
+        return False
+    width = int.from_bytes(head[16:20], "big")
+    height = int.from_bytes(head[20:24], "big")
+    return 0 < width <= 512 and 0 < height <= 512
 
 def sniff(head, name, allow_apk, size=None):
     norm = name.replace("\\", "/")
@@ -29,6 +53,8 @@ def sniff(head, name, allow_apk, size=None):
     # source path and the compiled APK res/ path.
     if MIPMAP.search(norm) and head.startswith(b"\x89PNG\r\n\x1a\n") \
             and (size is None or size <= 262144):
+        return None
+    if allow_apk and is_apk_res_png(head, norm, size):
         return None
     # R42: ELF is legitimate only as an APK native library entry.
     if allow_apk and norm.lower().startswith("lib/") and norm.lower().endswith(".so") \
@@ -82,6 +108,8 @@ def scan_tree(root, allow_apk=False):
 
 def scan_zip(path, allow_apk=False, _depth=0):
     bad = []
+    res_png_count = 0
+    res_png_bytes = 0
     with zipfile.ZipFile(path) as zf:
         for info in zf.infolist():
             if info.is_dir():
@@ -99,6 +127,13 @@ def scan_zip(path, allow_apk=False, _depth=0):
                     except Exception:
                         bad.append((info.filename, "nested-zip-unreadable"))
                 continue
+            if allow_apk and is_apk_res_png(head, info.filename.replace("\\", "/"),
+                                             info.file_size):
+                res_png_count += 1
+                res_png_bytes += info.file_size
+                if res_png_count > 32 or res_png_bytes > 1048576:
+                    bad.append((info.filename, "res-png-budget"))
+                    continue
             hit = sniff(head, info.filename, allow_apk, info.file_size)
             if hit:
                 bad.append((info.filename, hit))
