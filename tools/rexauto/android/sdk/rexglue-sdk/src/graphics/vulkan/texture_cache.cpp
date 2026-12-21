@@ -127,7 +127,7 @@ constexpr VkDeviceSize kEtc2UploadPoolPageSize = VkDeviceSize(16) * 1024 * 1024;
 // A texture that fails to transcode 3 times in a row is served the 1x1
 // placeholder for 60 submissions (~1 s at 60 fps, same cooldown as the
 // R8-C1 pipeline retry) instead of retrying every frame.
-constexpr uint32_t kEtc2MaxBlocksPerSubmission = 4096;
+constexpr uint32_t kEtc2MaxBlocksPerSubmission = 16384; // SPEEDFIX phone test: 4096 left intro textures placeholder/late for many submissions; 16k = one 512x512 level per submission, still bounded
 constexpr uint32_t kEtc2MaxConsecutiveFailures = 3;
 constexpr uint64_t kEtc2FailureCooldownSubmissions = 60;
 
