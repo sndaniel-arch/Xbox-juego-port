@@ -1430,7 +1430,9 @@ jobs:
           grep -aq "^application-label:'Child of Light'" /tmp/badging.txt || { echo "::error::unexpected APK label"; exit 1; }
           grep -aq "launchable-activity: name='com.rexauto.port.SetupActivity'" /tmp/badging.txt || { echo "::error::unexpected launchable activity"; exit 1; }
           if grep -aq "application-debuggable" /tmp/badging.txt; then echo "::error::debuggable APK"; exit 1; fi # R40
-          grep -aq "^package: name='com.rexauto.port'" /tmp/badging.txt || { echo "::error::unexpected package"; exit 1; }
+          # applicationId = com.rexauto.port.$rexName (build.gradle.kts), so the
+          # exact package is com.rexauto.port.childoflight, not the namespace.
+          grep -aq "^package: name='com.rexauto.port.${{ env.REX_PROJECT }}'" /tmp/badging.txt || { echo "::error::unexpected package (expected com.rexauto.port.${{ env.REX_PROJECT }})"; exit 1; }
           cp "$APK" "${{ runner.temp }}/${{ env.REX_PROJECT }}-android.apk"
           SIZE=$(stat -c%s "$APK")
           {
