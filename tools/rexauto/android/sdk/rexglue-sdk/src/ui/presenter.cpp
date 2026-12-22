@@ -1440,9 +1440,15 @@ void Presenter::UpdateSurfacePaintConnectionFromUIThread(bool* repaint_needed_ou
           // Don't know yet what the first result was (success or suboptimal).
           surface_paint_connection_was_optimal_at_successful_paint_.store(false);
           // (Run #16, C-02.) New connection, new budget of consecutive
-          // suboptimal presents and a new forced recreate.
+          // suboptimal presents. NOT a new forced recreate: the forced
+          // recreate itself ends in this reconnect, so resetting
+          // forced_suboptimal_recreate_done_ here re-armed it every
+          // time and the swapchain recreated every 60 presents forever
+          // (phone log run #82: recreate every ~1.3 s). The flag only
+          // clears when a present is finally optimal (PaintAndPresent
+          // kPresented), so a later surface that starts suboptimal
+          // again still gets its one forced recreate.
           consecutive_suboptimal_presents_.store(0);
-          forced_suboptimal_recreate_done_.store(false);
           surface_paint_connection_state_.store(SurfacePaintConnectionState::kConnectedPaintable);
           surface_paint_connection_has_implicit_vsync_ = is_vsync_implicit;
           surface_width_in_paint_connection_ = surface_width;
@@ -1563,8 +1569,11 @@ Presenter::PaintResult Presenter::PaintAndPresent(bool execute_ui_drawers) {
   switch (result) {
     case PaintResult::kPresented:
       surface_paint_connection_was_optimal_at_successful_paint_.store(true);
-      // (Run #16, C-02.) An optimal present breaks the suboptimal streak.
+      // (Run #16, C-02.) An optimal present breaks the suboptimal streak
+      // and re-arms the one forced recreate for a future connection
+      // that starts suboptimal (see reconnect note above).
       consecutive_suboptimal_presents_.store(0);
+      forced_suboptimal_recreate_done_.store(false);
       break;
     case PaintResult::kPresentedSuboptimal: {
       // (Batch 1 — swapchain audit.) Diagnostic counters so a suboptimal /
