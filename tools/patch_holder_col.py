@@ -36,9 +36,15 @@ Fix (every site LOGS when it fires; no silent guards, no forced state):
      balanced pair (defense if Alloc(20) failed in gate C).
 """
 import glob
+import os
+import re
 import sys
 
 MARKER = "HOLDER_FIX_R82"
+
+# Functions that receive a recovery block, and what those blocks call.
+RECOVERY_FUNCS = ("sub_824C5150", "sub_824C4B70", "sub_824C52F8")
+RECOVERY_CALLEES = ("sub_827AE488", "sub_8242EAC8")
 
 CTOR = """\t// %s gate A: global 0x82D17754 nunca lo escribe el juego (vale 0
 \t// siempre) y el ctor retornaba con holder 0. Salto directo al bloque
@@ -172,6 +178,52 @@ def patch_func(text, name, edits):
     return text[:start] + body + text[end:], len(edits)
 
 
+def ensure_decls(text, path):
+    """Declare RECOVERY_CALLEES before use in a TU that has recovery blocks.
+
+    Each TU includes only its own shard header, which need not declare the
+    functions the recovery blocks call (run #83: undeclared sub_8242EAC8).
+    Independent of the per-function MARKER check, so a tree patched by the
+    older script gets its missing declarations too. Returns (text, added).
+    """
+    first_def = re.search(r"^DEFINE_REX_FUNC\(", text, re.M)
+    if first_def is None:
+        raise SystemExit("patch_holder: no DEFINE_REX_FUNC in %s" % path)
+    includes = list(re.finditer(r'^#include[ \t]+[<"]([^>"\n]+)[>"][^\n]*\n',
+                                text[:first_def.start()], re.M))
+    if not includes:
+        raise SystemExit("patch_holder: no #include before code in %s" % path)
+    shards = [m for m in includes if re.search(r"_funcs(\.\d+)?\.h$", m.group(1))]
+    at = (shards or includes)[-1].end()
+    header = ""
+    if shards:
+        hpath = os.path.join(os.path.dirname(path), shards[-1].group(1))
+        if os.path.isfile(hpath):
+            with open(hpath, encoding="utf-8", errors="surrogateescape") as f:
+                header = f.read()
+    missing = []
+    for callee in RECOVERY_CALLEES:
+        uses = []
+        for name in RECOVERY_FUNCS:
+            span = func_span(text, name)
+            if span is not None:
+                pos = text.find("%s(ctx, base);" % callee, span[0], span[1])
+                if pos >= 0:
+                    uses.append(pos)
+        if not uses:
+            continue
+        decl = re.compile(r"^[ \t]*(?:DECLARE|DEFINE)_REX_FUNC\(%s\)" % callee, re.M)
+        if decl.search(header) or decl.search(text, 0, min(uses)):
+            continue
+        missing.append(callee)
+    if not missing:
+        return text, 0
+    block = "// %s: el shard no declara lo que llaman los bloques recovery.\n" % MARKER
+    block += "".join("DECLARE_REX_FUNC(%s);\n" % c for c in missing)
+    print("patch_holder: %s declares %s" % (path, ", ".join(missing)))
+    return text[:at] + block + text[at:], len(missing)
+
+
 def main():
     files = []
     for pat in sys.argv[1:]:
@@ -223,10 +275,17 @@ def main():
                 anchor = "\t// lwz r3,0(r29)\n\tctx.r3.u64 = REX_LOAD_U32(ctx.r29.u32 + 0);\n"
                 if body.count(anchor) != 2:
                     raise SystemExit("patch_holder: 59F10 anchor x%d" % body.count(anchor))
-                body = body.replace(anchor, HOLDER_ENTER + anchor, 1)
-                body = body.replace(anchor, HOLDER_LEAVE + anchor, 1)
+                # Positional insert: a second replace() would re-find the
+                # first anchor (ENTER keeps it) and stack both guards
+                # before Enter, leaving Leave unguarded (run #83 review).
+                first, second = body.find(anchor), body.rfind(anchor)
+                body = (body[:first] + HOLDER_ENTER + body[first:second]
+                        + HOLDER_LEAVE + body[second:])
                 text = text[:start] + body + text[end:]
                 total += 2
+        if any("DEFINE_REX_FUNC(%s)" % name in text for name in RECOVERY_FUNCS):
+            text, n = ensure_decls(text, path)
+            total += n
         if text != orig:
             with open(path, "w", encoding="utf-8", errors="surrogateescape") as f:
                 f.write(text)
