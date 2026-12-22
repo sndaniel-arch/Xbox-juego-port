@@ -1110,7 +1110,11 @@ public class SetupActivity extends Activity {
                 }
             }
             v.setPadding(basePad + l, baseTop + t, basePad + r, basePad + b);
-            return WindowInsets.CONSUMED;
+            // WindowInsets.CONSUMED is API 30+; minSdk is 28, where
+            // touching the field throws NoSuchFieldError in this
+            // listener on first layout (same entry-kick class).
+            return Build.VERSION.SDK_INT >= 30
+                    ? WindowInsets.CONSUMED : insets.consumeSystemWindowInsets();
         });
         frame.addView(columns, new android.widget.FrameLayout.LayoutParams(-1, -1));
 
@@ -1243,7 +1247,13 @@ public class SetupActivity extends Activity {
         if (landscape) {
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -1, 1.12f);
             lp.rightMargin = (int) (26 * dp); leftScroll.setLayoutParams(lp);
-            left.setLayoutParams(new LinearLayout.LayoutParams(-1, -2));
+            // left's parent is leftScroll (ScrollView extends
+            // FrameLayout): LinearLayout.LayoutParams here made
+            // FrameLayout.onMeasure throw ClassCastException on the
+            // first landscape layout -- run #81 kicked out on entry
+            // with no UI and no crash.txt (Java crash, native handler
+            // never runs). Params must match the PARENT type.
+            left.setLayoutParams(new android.widget.FrameLayout.LayoutParams(-1, -2));
         } else {
             leftScroll.setLayoutParams(new LinearLayout.LayoutParams(-1, 0, 1.2f));
         }
