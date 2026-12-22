@@ -778,6 +778,11 @@ jobs:
           # the manifest injection, the codegen output and the glob first.
           $gen = "$env:REXAUTO_WORK\${{ env.REX_PROJECT }}\port\generated\default"
           python "$env:GITHUB_WORKSPACE\tools\localize_fix_col.py" "$gen\childoflight_recomp.*.cpp"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Holder fix (run #82 crash): +156 sub-object / holder creation
+          # with logging, see tools/patch_holder_col.py. Fails loud if an
+          # anchor moved; never ship an unpatched tree silently.
+          python "$env:GITHUB_WORKSPACE\tools\patch_holder_col.py" "$gen\childoflight_recomp.*.cpp"
           exit $LASTEXITCODE
 
       - name: Verify register-as-local codegen + localize
