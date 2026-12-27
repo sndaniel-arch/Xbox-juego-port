@@ -320,10 +320,14 @@ class VulkanTextureCache final : public TextureCache {
     bool etc2_progress_active() const { return etc2_progress_active_; }
     uint32_t etc2_next_loop_level() const { return etc2_next_loop_level_; }
     uint32_t etc2_next_slice() const { return etc2_next_slice_; }
-    void SetEtc2Progress(uint32_t loop_level, uint32_t slice) {
+    // (Run #90.) Block row within the slice where a row-split transcode
+    // resumes; 0 for whole-slice progress.
+    uint32_t etc2_next_row() const { return etc2_next_row_; }
+    void SetEtc2Progress(uint32_t loop_level, uint32_t slice, uint32_t row = 0) {
       etc2_progress_active_ = true;
       etc2_next_loop_level_ = loop_level;
       etc2_next_slice_ = slice;
+      etc2_next_row_ = row;
     }
     void ClearEtc2Progress() { etc2_progress_active_ = false; }
     // Registers the partial-load watch (base range, and mips range when
@@ -443,6 +447,7 @@ class VulkanTextureCache final : public TextureCache {
     bool etc2_progress_active_ = false;
     uint32_t etc2_next_loop_level_ = 0;
     uint32_t etc2_next_slice_ = 0;
+    uint32_t etc2_next_row_ = 0;
     // (Hunt v1.4.6 round 7, A2-R7-02.) Set by
     // NoteEtc2PartialLoadWatchFired (guest CPU thread, via
     // SharedMemory::FireWatches under the global critical region) when a
