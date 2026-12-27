@@ -14,6 +14,9 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
+#include <string>
+#include <unordered_map>
 
 #include <rex/assert.h>
 #include <rex/chrono/clock.h>
@@ -236,6 +239,44 @@ X_RESULT SDLInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
     // Simulate an "untouched" controller. When we become active again the
     // pressed buttons aren't lost and will be visible again.
     std::memset(&out_state->gamepad, 0, sizeof(out_state->gamepad));
+  }
+  // (Run #89 telemetry.) Log the button mask actually delivered to the
+  // guest -- here, after the inactive zeroing above, not the raw SDL
+  // event -- and only when it changes, per device, so the touch pad and
+  // a physical pad polling alternately do not fake changes. This tells
+  // "the game never received A/START" apart from "it received it and
+  // ignored it" (run #88 report, input-wait hypothesis). The static map
+  // has its own mutex: GetDeviceState already runs under
+  // controllers_mutex_ via DrainAndLock, but the map outlives any one
+  // driver instance. Lock order is always controllers -> this mutex.
+  {
+    const uint16_t delivered_buttons = uint16_t(out_state->gamepad.buttons);
+    static std::mutex delivered_buttons_mutex;
+    static std::unordered_map<uint64_t, uint16_t> last_delivered_buttons;
+    std::lock_guard<std::mutex> delivered_lock(delivered_buttons_mutex);
+    auto last_it = last_delivered_buttons.find(uint64_t(id));
+    if (last_it == last_delivered_buttons.end() || last_it->second != delivered_buttons) {
+      last_delivered_buttons[uint64_t(id)] = delivered_buttons;
+      std::string names;
+      const struct {
+        uint16_t bit;
+        const char* name;
+      } named_buttons[] = {
+          {uint16_t(X_INPUT_GAMEPAD_A), "A"},     {uint16_t(X_INPUT_GAMEPAD_B), "B"},
+          {uint16_t(X_INPUT_GAMEPAD_X), "X"},     {uint16_t(X_INPUT_GAMEPAD_Y), "Y"},
+          {uint16_t(X_INPUT_GAMEPAD_START), "START"},
+      };
+      for (const auto& named : named_buttons) {
+        if (delivered_buttons & named.bit) {
+          if (!names.empty()) {
+            names += '+';
+          }
+          names += named.name;
+        }
+      }
+      REXLOG_INFO("INPUT buttons=0x{:04X} device={} names={}", delivered_buttons, uint64_t(id),
+                  names.empty() ? "-" : names);
+    }
   }
   return X_ERROR_SUCCESS;
 }
