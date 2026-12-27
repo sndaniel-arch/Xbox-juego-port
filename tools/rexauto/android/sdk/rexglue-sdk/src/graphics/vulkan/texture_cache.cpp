@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstring>
 #include <memory>
@@ -1750,6 +1751,44 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
       return false;
     }
 
+    // (Run #89 telemetry, PERF etc2.) 1 Hz aggregate of the CPU BC->ETC2
+    // transcode below: blocks and CPU ms actually transcoded, distinct
+    // textures touched, and retranscodes (a fresh, non-resume load of a
+    // key that already completed a transcode load once -- the repeated
+    // re-transcode suspect from the run #88 report). The transcode runs
+    // synchronously on the graphics thread (see the budget comment at
+    // kEtc2MaxBlocksPerSubmission), so plain function-local statics are
+    // enough; no atomics, no mutex. The window is flushed at the entry of
+    // the first ETC2 call at least 1 s after it opened, so a quiet period
+    // logs nothing and the next window starts clean. TextureKey is a
+    // protected nested type, nameable here inside a member but not in the
+    // anonymous namespace above, hence the statics live in this branch.
+    static uint64_t etc2_perf_blocks = 0;
+    static uint64_t etc2_perf_transcode_ns = 0;
+    static uint32_t etc2_perf_retrans = 0;
+    static std::unordered_set<TextureKey, TextureKey::Hasher> etc2_perf_window_keys;
+    static std::unordered_set<TextureKey, TextureKey::Hasher> etc2_perf_completed_keys;
+    static std::chrono::steady_clock::time_point etc2_perf_window_start;
+    static bool etc2_perf_window_open = false;
+    {
+      const auto etc2_perf_now = std::chrono::steady_clock::now();
+      if (!etc2_perf_window_open) {
+        etc2_perf_window_open = true;
+        etc2_perf_window_start = etc2_perf_now;
+      } else if (etc2_perf_now - etc2_perf_window_start >= std::chrono::seconds(1)) {
+        if (etc2_perf_blocks > 0 || etc2_perf_retrans > 0) {
+          REXGPU_INFO("PERF etc2 blocks_1s={} ms_1s={:.1f} textures_1s={} retrans_1s={}",
+                      etc2_perf_blocks, double(etc2_perf_transcode_ns) / 1.0e6,
+                      etc2_perf_window_keys.size(), etc2_perf_retrans);
+        }
+        etc2_perf_blocks = 0;
+        etc2_perf_transcode_ns = 0;
+        etc2_perf_retrans = 0;
+        etc2_perf_window_keys.clear();
+        etc2_perf_window_start = etc2_perf_now;
+      }
+    }
+
     const texture_util::TextureGuestLayout& guest_layout = vulkan_texture.guest_layout();
     xenos::DataDimension dimension = texture_key.dimension;
     bool is_3d = dimension == xenos::DataDimension::k3D;
@@ -1884,6 +1923,52 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
         vulkan_texture.ClearEtc2Progress();
       }
     }
+    // (Run #89 telemetry.) Per-call accumulator for the PERF etc2 window
+    // above. RAII because this branch has six exits after the transcode
+    // loop (invalidated, nothing uploaded, incomplete, success) and the
+    // CPU was spent on every one of them. A resume continuation
+    // (resume position past the first slice) is the same load finishing,
+    // not a retranscode; only a fresh start of an already-completed key
+    // counts. Base/mips-only loads are not distinguished.
+    struct Etc2PerfGuard {
+      TextureKey key;
+      bool fresh_start;
+      uint64_t blocks = 0;
+      uint64_t transcode_ns = 0;
+      bool completed = false;
+      uint64_t& window_blocks;
+      uint64_t& window_transcode_ns;
+      uint32_t& window_retrans;
+      std::unordered_set<TextureKey, TextureKey::Hasher>& window_keys;
+      std::unordered_set<TextureKey, TextureKey::Hasher>& completed_keys;
+      ~Etc2PerfGuard() {
+        if (blocks > 0) {
+          window_blocks += blocks;
+          window_transcode_ns += transcode_ns;
+          window_keys.insert(key);
+          if (fresh_start && completed_keys.find(key) != completed_keys.end()) {
+            ++window_retrans;
+          }
+        }
+        if (completed) {
+          // Telemetry only: bound the remembered set on long sessions.
+          if (completed_keys.size() > 32768) {
+            completed_keys.clear();
+          }
+          completed_keys.insert(key);
+        }
+      }
+    };
+    Etc2PerfGuard etc2_perf_guard{texture_key,
+                                  resume_loop_level == loop_level_first && resume_slice == 0,
+                                  0,
+                                  0,
+                                  false,
+                                  etc2_perf_blocks,
+                                  etc2_perf_transcode_ns,
+                                  etc2_perf_retrans,
+                                  etc2_perf_window_keys,
+                                  etc2_perf_completed_keys};
     // False when the loop stopped early: either the per-submission budget
     // ran out (a deferral, not a failure) or a slice failed transiently
     // (staging allocation, guest block with no data). Either way the
@@ -1998,6 +2083,9 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
           etc2_load_complete = false;
           break;
         }
+        // (Run #89 telemetry.) Time only the decode + re-encode loop of
+        // this slice, once per slice, not per block.
+        const auto etc2_slice_start = std::chrono::steady_clock::now();
         for (uint32_t bz = 0; bz < level_depth; ++bz) {
           for (uint32_t by = 0; by < y_blocks; ++by) {
             for (uint32_t bx = 0; bx < x_blocks; ++bx) {
@@ -2023,6 +2111,11 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
             }
           }
         }
+        etc2_perf_guard.transcode_ns += uint64_t(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - etc2_slice_start)
+                .count());
+        etc2_perf_guard.blocks += slice_blocks;
         if (!etc2_load_complete) {
           break;
         }
@@ -2209,6 +2302,9 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
     }
     etc2_failed_textures_.erase(texture_key);
     ClearTexturePlaceholder(texture_key);
+    // (Run #89 telemetry.) Remember the key as completed so a later fresh
+    // load of it counts as a retranscode in PERF etc2.
+    etc2_perf_guard.completed = true;
     return true;
   }
   VkPipeline pipeline = texture_key.scaled_resolve ? load_pipelines_scaled_[load_shader]
