@@ -34,6 +34,18 @@ Fix (every site LOGS when it fires; no silent guards, no forced state):
      is saved/restored around the Alloc+ctor recovery.
   3. sub_82459F10: if holder == 0, log once and skip Enter/Leave as a
      balanced pair (defense if Alloc(20) failed in gate C).
+
+Telemetry (run #89, log only, no behavior change):
+  4. sub_824C6A68 is the real SetState (r3 = this, r4 = new state,
+     current state at this+152; sub_824C4D70 is the state-2 per-frame
+     handler that calls it). Inserted right after the existing
+     lwz r11,152(r3), it logs each transition (this, old -> new, caller
+     LR, repeats of the previous episode) and a heartbeat every 300
+     repeated SetState calls with the same this+state -- the R24
+     failure mode was SetState(1) every frame with no log. It touches
+     no guest register and no guest memory; transition logs are capped
+     (first 200, then every 300th) so alternating objects cannot flood
+     the log and slow the game.
 """
 import glob
 import os
@@ -147,6 +159,38 @@ HOLDER_LEAVE = """\t// %s: holder nulo; el Enter no corrio, saltar Leave (equili
 \tif (ctx.r29.u32 == 0) goto loc_82459F98;
 """ % MARKER
 
+STATE_MARKER = "STATE_R89"
+
+STATE_TELEMETRY = """\t// %s telemetria (run #89): SetState real sub_824C6A68; r3=this,
+\t// r4=estado nuevo, r11=estado actual (this+152, ya cargado arriba).
+\t// Solo log: no toca registros ni memoria guest. Transicion siempre
+\t// (tope: primeras 200 y luego cada 300, anti-inundacion); repeticion
+\t// del mismo this+estado cada 300 llamadas (modo de fallo R24:
+\t// SetState(1) cada frame sin log).
+\t{
+\t\tstatic uint32_t state_r89_last_this = 0;
+\t\tstatic int32_t state_r89_last_new = -1;
+\t\tstatic uint32_t state_r89_repeats = 0;
+\t\tstatic uint32_t state_r89_total = 0;
+\t\tstatic uint32_t state_r89_transitions = 0;
+\t\t++state_r89_total;
+\t\tif (ctx.r3.u32 == state_r89_last_this && ctx.r4.s32 == state_r89_last_new) {
+\t\t\t++state_r89_repeats;
+\t\t\tif (state_r89_repeats %% 300 == 0) {
+\t\t\t\tREXLOG_INFO("STATE repeat this={:08X} state={} repeats={} total={} lr={:08X}", ctx.r3.u32, ctx.r4.s32, state_r89_repeats, state_r89_total, static_cast<uint32_t>(ctx.lr));
+\t\t\t}
+\t\t} else {
+\t\t\t++state_r89_transitions;
+\t\t\tif (state_r89_transitions <= 200 || state_r89_transitions %% 300 == 0) {
+\t\t\t\tREXLOG_INFO("STATE this={:08X} old={} new={} repeats_prev={} total={} lr={:08X}", ctx.r3.u32, r11.s32, ctx.r4.s32, state_r89_repeats, state_r89_total, static_cast<uint32_t>(ctx.lr));
+\t\t\t}
+\t\t\tstate_r89_last_this = ctx.r3.u32;
+\t\t\tstate_r89_last_new = ctx.r4.s32;
+\t\t\tstate_r89_repeats = 0;
+\t\t}
+\t}
+""" % STATE_MARKER
+
 
 def func_span(text, name):
     start = text.find("DEFINE_REX_FUNC(%s)" % name)
@@ -158,14 +202,14 @@ def func_span(text, name):
     return start, end + 3
 
 
-def patch_func(text, name, edits):
+def patch_func(text, name, edits, marker=MARKER):
     """edits: list of (anchor, insert_after_anchor_or_None, insert_before)."""
     span = func_span(text, name)
     if span is None:
         raise SystemExit("patch_holder: %s not found" % name)
     start, end = span
     body = text[start:end]
-    if MARKER in body:
+    if marker in body:
         return text, 0
     for anchor, after, before in edits:
         if body.count(anchor) != 1:
@@ -295,6 +339,15 @@ def main():
                 text = text[:start] + body + text[end:]
                 total += 2
                 func_edits += 2
+        if "DEFINE_REX_FUNC(sub_824C6A68)" in text:
+            seen.add("sub_824C6A68")
+            text, n = patch_func(text, "sub_824C6A68", [
+                ("\t// lwz r11,152(r3)\n\tr11.u64 = REX_LOAD_U32(ctx.r3.u32 + 152);\n"
+                 "\t// mr r31,r3\n\tctx.r31.u64 = ctx.r3.u64;\n",
+                 STATE_TELEMETRY, None),
+            ], marker=STATE_MARKER)
+            total += n
+            func_edits += n
         if any("DEFINE_REX_FUNC(%s)" % name in text for name in RECOVERY_FUNCS):
             text, n = ensure_decls(text, path)
             total += n
@@ -303,15 +356,18 @@ def main():
                 f.write(text)
             print("patch_holder: %s patched" % path)
     expected = {"sub_8242EAC8", "sub_824C5150", "sub_824C4B70",
-                "sub_824C52F8", "sub_82459F10"}
+                "sub_824C52F8", "sub_82459F10", "sub_824C6A68"}
     if seen != expected:
         raise SystemExit("patch_holder: missing functions %s (seen %s)"
                          % (sorted(expected - seen), sorted(seen)))
-    if total == 0 or func_edits not in (0, 9):
+    # 10 = pristine tree (9 holder + 1 STATE); 1 = holder-patched tree
+    # gaining only STATE; 9 = STATE-patched tree gaining only holder;
+    # 0 = fully patched, only declarations may be added.
+    if total == 0 or func_edits not in (0, 1, 9, 10):
         raise SystemExit("patch_holder: %d edits (%d de funcion), expected "
-                         "9 de funcion o solo declaraciones sobre arbol "
+                         "10/9/1 de funcion o solo declaraciones sobre arbol "
                          "ya parcheado" % (total, func_edits))
-    print("patch_holder: %d edits, marker %s" % (total, MARKER))
+    print("patch_holder: %d edits, marker %s + %s" % (total, MARKER, STATE_MARKER))
 
 
 if __name__ == "__main__":
