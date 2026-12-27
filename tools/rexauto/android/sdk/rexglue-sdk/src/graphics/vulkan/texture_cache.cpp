@@ -1873,6 +1873,11 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
       uint32_t z_extent;
       uint32_t loop_level;
       uint32_t slice;
+      // (Run #90.) Row-split chunk: block rows [row_start, row_start +
+      // row_count) of the slice; row_count == y_blocks for a whole slice.
+      uint32_t row_start = 0;
+      uint32_t row_count = 0;
+      uint32_t level_height = 0;
     };
     std::vector<Etc2LevelUpload> uploads;
     const SharedMemory& guest_shared_memory = shared_memory();
@@ -1908,6 +1913,7 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
     vulkan_texture.ArmEtc2PartialLoadWatch(shared_memory());
     uint32_t resume_loop_level = loop_level_first;
     uint32_t resume_slice = 0;
+    uint32_t resume_row = 0;
     if (vulkan_texture.etc2_progress_active()) {
       const uint32_t saved_loop_level = vulkan_texture.etc2_next_loop_level();
       const uint32_t saved_slice = vulkan_texture.etc2_next_slice();
@@ -1915,6 +1921,7 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
           saved_slice < array_size) {
         resume_loop_level = saved_loop_level;
         resume_slice = saved_slice;
+        resume_row = vulkan_texture.etc2_next_row();
       } else {
         // The requested range moved under a saved position (the texture
         // was re-outdated after a completed load, or the request shrank):
@@ -1960,7 +1967,8 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
       }
     };
     Etc2PerfGuard etc2_perf_guard{texture_key,
-                                  resume_loop_level == loop_level_first && resume_slice == 0,
+                                  resume_loop_level == loop_level_first && resume_slice == 0 &&
+                                      resume_row == 0,
                                   0,
                                   0,
                                   false,
@@ -2054,45 +2062,72 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
           etc2_budget_.submission = submission_current;
           etc2_budget_.blocks_used = 0;
         }
-        if (etc2_budget_.blocks_used > 0 &&
-            etc2_budget_.blocks_used + slice_blocks > kEtc2MaxBlocksPerSubmission) {
+        // (Run #90.) Row-split oversized 2D slices. Run #89 phone log:
+        // one 262144-block slice transcoded whole in a single call
+        // (3396.8 ms on the graphics thread) because the first-slice
+        // guard above let it past the 16384-block budget. A slice that
+        // fits the remaining budget still goes whole; a bigger 2D slice
+        // (level_depth == 1, not the packed mip tail) transcodes only
+        // the block rows the remaining budget covers and resumes at the
+        // next row next submission, so no call exceeds the budget by
+        // more than one block row. Packed tails and 3D slices keep the
+        // whole-slice path (small, or depth-interleaved tiling).
+        const bool etc2_row_split =
+            level_depth == 1 && level_packed != 0 && loop_level < level_packed &&
+            slice_blocks > kEtc2MaxBlocksPerSubmission;
+        uint32_t etc2_row_start = 0;
+        uint32_t etc2_row_count = y_blocks;
+        if (etc2_row_split) {
+          etc2_row_start = (loop_level == resume_loop_level && slice == resume_slice)
+                               ? resume_row
+                               : 0;
+          if (etc2_row_start >= y_blocks) {
+            etc2_row_start = 0;
+          }
+          const uint64_t etc2_budget_left =
+              etc2_budget_.blocks_used >= kEtc2MaxBlocksPerSubmission
+                  ? 0
+                  : kEtc2MaxBlocksPerSubmission - etc2_budget_.blocks_used;
+          uint32_t etc2_rows_affordable =
+              x_blocks ? uint32_t(etc2_budget_left / x_blocks) : 0;
+          if (etc2_rows_affordable == 0) {
+            if (etc2_budget_.blocks_used > 0) {
+              vulkan_texture.SetEtc2Progress(loop_level, slice, etc2_row_start);
+              etc2_load_complete = false;
+              break;
+            }
+            // Progress guarantee: at least one block row per submission.
+            etc2_rows_affordable = 1;
+          }
+          etc2_row_count = std::min(etc2_rows_affordable, y_blocks - etc2_row_start);
+        } else if (etc2_budget_.blocks_used > 0 &&
+                   etc2_budget_.blocks_used + slice_blocks > kEtc2MaxBlocksPerSubmission) {
           vulkan_texture.SetEtc2Progress(loop_level, slice);
           etc2_load_complete = false;
           break;
         }
-        etc2_budget_.blocks_used += slice_blocks;
-        // One Request per (level, slice): a single level slice is at most
-        // one pool page for 2D/cube/array (4096x4096 ETC2 RGBA,
-        // level_depth == 1). A 3D slice can be larger -- it spans the
-        // whole depth -- and is caught by the oversized check above, so
-        // reaching this Request means the slice fits. A nullptr here is
-        // a transient staging failure, retried on the next frame like a
-        // scratch buffer allocation failure.
+        const uint64_t etc2_chunk_blocks =
+            etc2_row_split ? uint64_t(x_blocks) * etc2_row_count : slice_blocks;
+        etc2_budget_.blocks_used += etc2_chunk_blocks;
+        const VkDeviceSize etc2_chunk_size =
+            etc2_row_split ? VkDeviceSize(etc2_bytes_per_block) * etc2_chunk_blocks
+                           : slice_size;
         VkBuffer upload_buffer = VK_NULL_HANDLE;
         VkDeviceSize upload_offset = 0;
         uint8_t* upload_mapping = etc2_upload_pool_->Request(
-            submission_current, size_t(slice_size), size_t(16), upload_buffer, upload_offset);
+            submission_current, size_t(etc2_chunk_size), size_t(16), upload_buffer,
+            upload_offset);
         if (!upload_mapping) {
-          // (Audit A-3b.) Staging allocation failure: transient, but
-          // count it -- a texture that fails every frame is served the
-          // 1x1 placeholder after N failures instead of retrying forever.
-          // The slices already transcoded in this call are still uploaded
-          // below; the next call resumes at this slice.
-          vulkan_texture.SetEtc2Progress(loop_level, slice);
+          vulkan_texture.SetEtc2Progress(loop_level, slice, etc2_row_start);
           RecordEtc2TranscodeFailure(texture_key, submission_current);
           etc2_load_complete = false;
           break;
         }
-        // (Run #89 telemetry.) Time only the decode + re-encode loop of
-        // this slice, once per slice, not per block.
         const auto etc2_slice_start = std::chrono::steady_clock::now();
         for (uint32_t bz = 0; bz < level_depth; ++bz) {
-          for (uint32_t by = 0; by < y_blocks; ++by) {
+          for (uint32_t by = etc2_row_start; by < etc2_row_start + etc2_row_count; ++by) {
             for (uint32_t bx = 0; bx < x_blocks; ++bx) {
               uint8_t guest_block[16];
-              // (Hunt v1.4.6 round 3, A1-R3-07.) No "block with no data"
-              // case: the read always succeeds (see ReadGuestBcBlock), so
-              // the old failure-counting branch here could never fire.
               ReadGuestBcBlock(guest_shared_memory, level_guest_layout, guest_level_base,
                                texture_key, is_3d_tiling, bx, by, bz, slice, guest_block,
                                guest_bytes_per_block);
@@ -2100,7 +2135,7 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
               uint8_t* etc2_block =
                   upload_mapping +
                   (VkDeviceSize(etc2_bytes_per_block) *
-                   ((uint64_t(bz) * y_blocks + by) * x_blocks + bx));
+                   ((uint64_t(bz) * etc2_row_count + (by - etc2_row_start)) * x_blocks + bx));
               if (is_etc2_rgba) {
                 etc2::DecodeBc3Block(guest_block, pixels);
                 etc2::EncodeEtc2Rgba8(pixels, etc2_block);
@@ -2115,12 +2150,16 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - etc2_slice_start)
                 .count());
-        etc2_perf_guard.blocks += slice_blocks;
-        if (!etc2_load_complete) {
+        etc2_perf_guard.blocks += etc2_chunk_blocks;
+        uploads.push_back(Etc2LevelUpload{upload_buffer, upload_offset, x_blocks, y_blocks,
+                                          level_depth, loop_level, slice, etc2_row_start,
+                                          etc2_row_count, level_height});
+        if (etc2_row_split && etc2_row_start + etc2_row_count < y_blocks) {
+          vulkan_texture.SetEtc2Progress(loop_level, slice,
+                                         etc2_row_start + etc2_row_count);
+          etc2_load_complete = false;
           break;
         }
-        uploads.push_back(Etc2LevelUpload{upload_buffer, upload_offset, x_blocks, y_blocks,
-                                          level_depth, loop_level, slice});
       }
     }
     // (Hunt v1.4.6 round 7, A2-R7-02.) The guest rewrote the range while
@@ -2232,16 +2271,23 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
                    (level_offset_blocks_y + VkDeviceSize(upload->y_blocks) * level_offset_z));
         }
         copy_region.bufferRowLength = upload->x_blocks * block_width;
-        copy_region.bufferImageHeight = upload->y_blocks * block_height;
+        copy_region.bufferImageHeight = upload->row_count * block_height;
         copy_region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         copy_region.imageSubresource.mipLevel = level;
         copy_region.imageSubresource.baseArrayLayer = is_3d ? 0 : slice;
         copy_region.imageSubresource.layerCount = 1;
         copy_region.imageOffset.x = 0;
-        copy_region.imageOffset.y = 0;
+        // (Run #90.) Row-split chunk lands at its block-row offset; the
+        // extent height clamps to the real level height at the bottom
+        // edge (Vulkan allows a non-block-multiple extent only there).
+        copy_region.imageOffset.y = int32_t(upload->row_start * block_height);
         copy_region.imageOffset.z = 0;
         copy_region.imageExtent.width = std::max(width >> level, UINT32_C(1));
-        copy_region.imageExtent.height = std::max(height >> level, UINT32_C(1));
+        copy_region.imageExtent.height =
+            upload->row_count < upload->y_blocks
+                ? std::min(upload->row_count * block_height,
+                           upload->level_height - upload->row_start * block_height)
+                : std::max(height >> level, UINT32_C(1));
         copy_region.imageExtent.depth = std::max(depth >> level, UINT32_C(1));
       }
     }
