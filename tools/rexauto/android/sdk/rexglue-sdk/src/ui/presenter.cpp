@@ -1749,6 +1749,15 @@ Presenter::PaintResult Presenter::PaintAndPresent(bool execute_ui_drawers) {
       static uint64_t last_presented_count = 0;
       static uint64_t last_guest_count = 0;
       static bool fps_log_initialized = false;
+      // (Run #89 telemetry.) STALL episode tracking, sampled at the same
+      // 1 Hz as the Guest FPS line below: guest produced no frame for
+      // >= 2 s while presents keep happening (e.g. UI repaints of the
+      // mailbox image). Log once per episode, never per sample. Note
+      // this only runs on a successful present; if presents also stop,
+      // no sample runs and nothing logs here.
+      static bool stall_active = false;
+      static bool stall_logged = false;
+      static fps_clock::time_point stall_since;
       std::lock_guard<std::mutex> lock(fps_log_mutex);
       const fps_clock::time_point now = fps_clock::now();
       if (!fps_log_initialized) {
@@ -1766,6 +1775,25 @@ Presenter::PaintResult Presenter::PaintAndPresent(bool execute_ui_drawers) {
         const double frame_ms = presented_fps > 0.0 ? 1000.0 / presented_fps : 0.0;
         REXLOG_INFO("Guest FPS: {:.1f} (frame {:.1f} ms, guest {:.1f} fps)", presented_fps,
                     frame_ms, guest_fps);
+        if (guest_count == last_guest_count) {
+          if (!stall_active) {
+            stall_active = true;
+            stall_logged = false;
+            // The interval just measured already had zero guest frames,
+            // so the episode started at or before its beginning.
+            stall_since = last_log_time;
+          }
+          const double stall_seconds =
+              std::chrono::duration<double>(now - stall_since).count();
+          if (!stall_logged && stall_seconds >= 2.0) {
+            stall_logged = true;
+            REXLOG_WARN("STALL guest=0 for {:.0f}s presented_fps={:.1f}", stall_seconds,
+                        presented_fps);
+          }
+        } else {
+          stall_active = false;
+          stall_logged = false;
+        }
         last_log_time = now;
         last_presented_count = presented_frame_number;
         last_guest_count = guest_count;
