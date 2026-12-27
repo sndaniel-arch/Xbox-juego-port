@@ -16,6 +16,7 @@
 #include <atomic>
 #include <chrono>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 #include <rex/chrono/clock.h>
@@ -42,6 +43,56 @@
 namespace rex::kernel::xboxkrnl {
 using namespace rex::system;
 using rex::runtime::current_ppc_context;
+
+// Run 91 telemetry (solo log): dónde duermen los hilos guest. Agrega
+// esperas por (función, hilo, objeto/handle, timeout infinito) con cuenta
+// y ms bloqueado; vuelca top-5 cada 5 s si cambió y una línea WAITLONG
+// al salir de una espera >500 ms. Sin cambio de comportamiento.
+namespace {
+struct WaitAgg { const char* fn; uint32_t tid; uint32_t obj; bool infinite;
+                 uint64_t count = 0; uint64_t blocked_ms = 0; uint32_t last_result = 0; };
+std::mutex g_wait_mu;
+std::vector<WaitAgg> g_waits;
+std::chrono::steady_clock::time_point g_wait_last_dump{};
+uint64_t g_wait_last_total_ms = 0;
+void WaitTelemetry(const char* fn, uint32_t obj, bool infinite,
+                   std::chrono::steady_clock::time_point t0, uint32_t result) {
+  auto now = std::chrono::steady_clock::now();
+  uint64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - t0).count();
+  uint32_t tid = 0;
+  if (auto* th = XThread::GetCurrentThread()) tid = th->thread_id();
+  if (ms > 500) {
+    REXLOG_WARN("WAITLONG fn={} tid={} obj={:#x} infinite={} blocked_ms={} result={:#x}",
+                fn, tid, obj, infinite ? 1 : 0, ms, result);
+  }
+  std::lock_guard<std::mutex> lock(g_wait_mu);
+  WaitAgg* slot = nullptr;
+  for (auto& w : g_waits) {
+    if (w.fn == fn && w.tid == tid && w.obj == obj && w.infinite == infinite) { slot = &w; break; }
+  }
+  if (!slot) {
+    if (g_waits.size() >= 128) return;
+    g_waits.push_back(WaitAgg{fn, tid, obj, infinite});
+    slot = &g_waits.back();
+  }
+  slot->count++;
+  slot->blocked_ms += ms;
+  slot->last_result = result;
+  uint64_t total = 0;
+  for (auto& w : g_waits) total += w.blocked_ms;
+  if (now - g_wait_last_dump < std::chrono::seconds(5) || total == g_wait_last_total_ms) return;
+  g_wait_last_dump = now;
+  g_wait_last_total_ms = total;
+  std::vector<WaitAgg> top = g_waits;
+  std::sort(top.begin(), top.end(),
+            [](const WaitAgg& a, const WaitAgg& b) { return a.blocked_ms > b.blocked_ms; });
+  for (size_t i = 0; i < top.size() && i < 5; i++) {
+    REXLOG_WARN("WAITTOP fn={} tid={} obj={:#x} infinite={} count={} blocked_ms={} last_result={:#x}",
+                top[i].fn, top[i].tid, top[i].obj, top[i].infinite ? 1 : 0,
+                top[i].count, top[i].blocked_ms, top[i].last_result);
+  }
+}
+}  // namespace
 
 // (Hunt v1.4.6, verificación profunda, segundo barrido, V-FE-12.)
 // TranslateVirtual never validates and never returns null, so a guest
@@ -646,7 +697,9 @@ u32 KeDelayExecutionThread_entry(u32 processor_mode, u32 alertable, mapped_u64 i
     thread->DeliverAPCs();
   }
 
+  auto wait_t0 = std::chrono::steady_clock::now();
   X_STATUS result = thread->Delay(processor_mode, alertable, *interval_ptr);
+  WaitTelemetry("KeDelay", 0, false, wait_t0, result);
 
   if (alertable && result == X_STATUS_USER_APC) {
     thread->DeliverAPCs();
@@ -1330,8 +1383,10 @@ u32 KeWaitForSingleObject_entry(mapped_void object_ptr, u32 wait_reason, u32 pro
   // object_ptr.guest_address(), (uint32_t)wait_reason,
   //(uint32_t)processor_mode, (uint32_t)alertable,
   // timeout_ptr ? (int64_t)timeout : -1);
+  auto wait_t0 = std::chrono::steady_clock::now();
   auto result = xeKeWaitForSingleObject(object_ptr, wait_reason, processor_mode, alertable,
                                         timeout_ptr ? &timeout : nullptr);
+  WaitTelemetry("KeWaitSingle", object_ptr.guest_address(), !timeout_ptr, wait_t0, result);
   // REXKRNL_IMPORT_RESULT("KeWaitForSingleObject", "{:#x}", result);
   return result;
 }
@@ -1349,7 +1404,9 @@ u32 NtWaitForSingleObjectEx_entry(u32 object_handle, u32 wait_mode, u32 alertabl
   auto object = REX_KERNEL_OBJECTS()->LookupObject<XObject>(object_handle);
   if (object) {
     uint64_t timeout = timeout_ptr ? static_cast<uint64_t>(*timeout_ptr) : 0u;
+    auto wait_t0 = std::chrono::steady_clock::now();
     result = object->Wait(3, wait_mode, alertable, timeout_ptr ? &timeout : nullptr);
+    WaitTelemetry("NtWaitSingle", object_handle, !timeout_ptr, wait_t0, result);
     if (alertable && result == X_STATUS_USER_APC) {
       // (Hunt v1.4.6, ronda 3, A3-R3-20.) GetCurrentThread() is null
       // on a host thread with no guest TLS; DeliverAPCs only when there is one.
