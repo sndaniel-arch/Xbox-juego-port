@@ -6127,8 +6127,13 @@ void VulkanCommandProcessor::UpdateDynamicState(const draw_util::ViewportInfo& v
                          scissor_rect.offset.x, scissor_rect.offset.y,
                          scissor_rect.extent.width, scissor_rect.extent.height,
                          draw_resolution_scale_x, draw_resolution_scale_y,
-                         int32_t(int16_t(pa_sc_window_offset.value & 0xFFFF)),
-                         int32_t(int16_t(pa_sc_window_offset.value >> 16)),
+                         // (Run #90.) PA_SC_WINDOW_OFFSET packs 15-bit
+                         // signed X (bits 0-14) and Y (bits 16-30); reading
+                         // int16 halves printed tile 2's -384 as 32384 in
+                         // run #89. Sign-extend from bit 14.
+                         int32_t((pa_sc_window_offset.value & 0x7FFF) ^ 0x4000) - 0x4000,
+                         int32_t(((pa_sc_window_offset.value >> 16) & 0x7FFF) ^ 0x4000) -
+                             0x4000,
                          uint32_t(pa_sc_window_offset.value),
                          {viewport_info.ndc_scale[0], viewport_info.ndc_scale[1],
                           viewport_info.ndc_scale[2]},
