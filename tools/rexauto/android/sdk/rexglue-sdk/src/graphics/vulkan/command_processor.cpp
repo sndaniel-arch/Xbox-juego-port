@@ -5304,6 +5304,12 @@ void VulkanCommandProcessor::WriteGuestOcclusionResult(uint32_t sample_count_add
   sample_counts->StencilFail_B = 0;
 }
 
+// PERF telemetry (run #89): accumulated blocking fence-wait time, drained
+// once per second by the TILE/PERF aggregation in UpdateDynamicState.
+// Telemetry only; no behavior change.
+static std::atomic<uint64_t> perf89_fence_wait_ns{0};
+static std::atomic<uint64_t> perf89_fence_waits{0};
+
 void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_submission) {
   // Only report once, no need to retry a wait that won't succeed anyway.
   if (device_lost_) {
@@ -5331,9 +5337,16 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
     // defined by vkQueueSubmit additionally include in the first
     // synchronization scope all commands that occur earlier in submission
     // order."
+    const auto perf89_fence_wait_start = std::chrono::steady_clock::now();
     VkResult wait_result =
         dfn.vkWaitForFences(device, uint32_t(await_submission - submission_completed_),
                             submissions_in_flight_fences_.data(), VK_TRUE, UINT64_MAX);
+    perf89_fence_wait_ns.fetch_add(
+        uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                     std::chrono::steady_clock::now() - perf89_fence_wait_start)
+                     .count()),
+        std::memory_order_relaxed);
+    perf89_fence_waits.fetch_add(1, std::memory_order_relaxed);
     if (wait_result == VK_SUCCESS) {
       fences_awaited += await_submission - submission_completed_;
     } else {
@@ -6020,6 +6033,24 @@ void VulkanCommandProcessor::UpdateDynamicState(const draw_util::ViewportInfo& v
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
 
+  // PERF telemetry (run #89): draws counted here, CPU time inside this
+  // function accumulated by the RAII timer, both drained 1 Hz by the
+  // TILE/PERF aggregation below. Telemetry only; no behavior change.
+  static std::atomic<uint64_t> perf89_dynstate_ns{0};
+  static uint32_t perf89_draws_1s = 0;
+  ++perf89_draws_1s;
+  struct Perf89DynStateTimer {
+    std::chrono::steady_clock::time_point start;
+    ~Perf89DynStateTimer() {
+      perf89_dynstate_ns.fetch_add(
+          uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                       std::chrono::steady_clock::now() - start)
+                       .count()),
+          std::memory_order_relaxed);
+    }
+  };
+  Perf89DynStateTimer perf89_dynstate_timer{std::chrono::steady_clock::now()};
+
   const RegisterFile& regs = *register_file_;
   uint32_t draw_resolution_scale_x = texture_cache_ ? texture_cache_->draw_resolution_scale_x() : 1;
   uint32_t draw_resolution_scale_y = texture_cache_ ? texture_cache_->draw_resolution_scale_y() : 1;
@@ -6064,15 +6095,24 @@ void VulkanCommandProcessor::UpdateDynamicState(const draw_util::ViewportInfo& v
   scissor_rect.extent.height = scissor.extent[1];
   SetScissor(scissor_rect);
 
-  // CROP576 telemetry (run #84): aggregate distinct viewport/scissor tuples
-  // per second so the phone log names which draw state cuts at guest y~384
-  // without flooding. Presenter geometry is already proven complete.
+  // CROP576 telemetry (run #84), extended as TILE (run #89): aggregate
+  // distinct viewport/scissor tuples per second so the phone log names
+  // which draw state cuts at guest y~384 without flooding. TILE adds the
+  // PA_SC_WINDOW_OFFSET window offset (signed 16-bit halves of the raw
+  // register value; the struct's field names are not used anywhere in
+  // this tree) and the host NDC scale/offset from ViewportInfo, to tell
+  // a wrong tile-2 NDC transform from an empty tile. Presenter geometry
+  // is already proven complete.
   {
     struct Crop576DrawEntry {
       int32_t vp_x, vp_y, vp_w, vp_h;
       int32_t sc_x, sc_y;
       uint32_t sc_w, sc_h;
       uint32_t scale_x, scale_y;
+      int32_t win_x, win_y;
+      uint32_t win_raw;
+      float ndc_scale[3];
+      float ndc_offset[3];
       uint32_t count;
     };
     static Crop576DrawEntry crop576_entries[24] = {};
@@ -6086,14 +6126,25 @@ void VulkanCommandProcessor::UpdateDynamicState(const draw_util::ViewportInfo& v
                          int32_t(viewport_info.xy_extent[1]),
                          scissor_rect.offset.x, scissor_rect.offset.y,
                          scissor_rect.extent.width, scissor_rect.extent.height,
-                         draw_resolution_scale_x, draw_resolution_scale_y, 0};
+                         draw_resolution_scale_x, draw_resolution_scale_y,
+                         int32_t(int16_t(pa_sc_window_offset.value & 0xFFFF)),
+                         int32_t(int16_t(pa_sc_window_offset.value >> 16)),
+                         uint32_t(pa_sc_window_offset.value),
+                         {viewport_info.ndc_scale[0], viewport_info.ndc_scale[1],
+                          viewport_info.ndc_scale[2]},
+                         {viewport_info.ndc_offset[0], viewport_info.ndc_offset[1],
+                          viewport_info.ndc_offset[2]},
+                         0};
     bool crop576_found = false;
     for (uint32_t i = 0; i < crop576_entry_count; ++i) {
       Crop576DrawEntry& e = crop576_entries[i];
       if (e.vp_x == key.vp_x && e.vp_y == key.vp_y && e.vp_w == key.vp_w &&
           e.vp_h == key.vp_h && e.sc_x == key.sc_x && e.sc_y == key.sc_y &&
           e.sc_w == key.sc_w && e.sc_h == key.sc_h && e.scale_x == key.scale_x &&
-          e.scale_y == key.scale_y) {
+          e.scale_y == key.scale_y && e.win_x == key.win_x &&
+          e.win_y == key.win_y && e.win_raw == key.win_raw &&
+          std::memcmp(e.ndc_scale, key.ndc_scale, sizeof(e.ndc_scale)) == 0 &&
+          std::memcmp(e.ndc_offset, key.ndc_offset, sizeof(e.ndc_offset)) == 0) {
         ++e.count;
         crop576_found = true;
         break;
@@ -6121,15 +6172,33 @@ void VulkanCommandProcessor::UpdateDynamicState(const draw_util::ViewportInfo& v
       for (uint32_t i = 0; i < crop576_entry_count; ++i) {
         const Crop576DrawEntry& e = crop576_entries[i];
         REXGPU_WARN(
-            "CROP576 draw vp=({},{}) {}x{} bottom={} scissor=({},{}) {}x{} "
-            "sc_bottom={} scale={}x{} draws_1s={}",
+            "TILE draw vp=({},{}) {}x{} bottom={} scissor=({},{}) {}x{} "
+            "sc_bottom={} scale={}x{} win_off=({},{}) win_raw={:#x} "
+            "ndc_scale=({:.6f},{:.6f},{:.6f}) "
+            "ndc_offset=({:.6f},{:.6f},{:.6f}) draws_1s={}",
             e.vp_x, e.vp_y, e.vp_w, e.vp_h, e.vp_y + e.vp_h, e.sc_x, e.sc_y,
             e.sc_w, e.sc_h, e.sc_y + int32_t(e.sc_h), e.scale_x, e.scale_y,
-            e.count);
+            e.win_x, e.win_y, e.win_raw, e.ndc_scale[0], e.ndc_scale[1],
+            e.ndc_scale[2], e.ndc_offset[0], e.ndc_offset[1],
+            e.ndc_offset[2], e.count);
       }
       if (crop576_overflow) {
-        REXGPU_WARN("CROP576 draw overflow_draws_1s={}", crop576_overflow);
+        REXGPU_WARN("TILE draw overflow_draws_1s={}", crop576_overflow);
       }
+      // PERF (run #89), same 1 Hz window: draws through
+      // UpdateDynamicState, CPU ms accumulated inside it (completed
+      // calls; the current call lands in the next window), and blocking
+      // fence-wait ms/waits from CheckSubmissionFenceAndDeviceLoss.
+      REXGPU_WARN(
+          "PERF cp draws_1s={} dynstate_ms_1s={:.3f} "
+          "fence_wait_ms_1s={:.3f} fence_waits_1s={}",
+          perf89_draws_1s,
+          double(perf89_dynstate_ns.exchange(0, std::memory_order_relaxed)) /
+              1.0e6,
+          double(perf89_fence_wait_ns.exchange(0, std::memory_order_relaxed)) /
+              1.0e6,
+          perf89_fence_waits.exchange(0, std::memory_order_relaxed));
+      perf89_draws_1s = 0;
       crop576_entry_count = 0;
       crop576_overflow = 0;
     }
