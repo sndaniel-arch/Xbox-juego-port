@@ -1243,12 +1243,18 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
     return true;
   }
 
-  // CROP576 telemetry (run #84): aggregate distinct resolve rects per second
-  // to name a resolve that only copies down to guest y~384.
+  // CROP576 telemetry (run #84), extended as TILE (run #89): aggregate
+  // distinct resolve rects per second to name a resolve that only copies
+  // down to guest y~384. TILE adds the color/depth EDRAM pitch (tiles),
+  // format and MSAA from resolve_info, plus which targets this resolve
+  // clears, to tell a tile-2 clear/transfer apart from a plain copy.
   {
     struct Crop576ResolveEntry {
       uint32_t edram_x, edram_y, width, height;
       uint32_t dest_base, dest_length;
+      uint32_t color_pitch_tiles, color_format, color_msaa, color_64bpp;
+      uint32_t depth_pitch_tiles, depth_format, depth_msaa;
+      uint32_t clear_color, clear_depth;
       uint32_t count;
     };
     static Crop576ResolveEntry crop576_entries[24] = {};
@@ -1262,13 +1268,30 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
         uint32_t(resolve_info.coordinate_info.width_div_8) << 3,
         uint32_t(resolve_info.height_div_8) << 3,
         uint32_t(resolve_info.copy_dest_base),
-        uint32_t(resolve_info.copy_dest_extent_length), 0};
+        uint32_t(resolve_info.copy_dest_extent_length),
+        uint32_t(resolve_info.color_edram_info.pitch_tiles),
+        uint32_t(resolve_info.color_edram_info.format),
+        uint32_t(resolve_info.color_edram_info.msaa_samples),
+        uint32_t(resolve_info.color_edram_info.format_is_64bpp),
+        uint32_t(resolve_info.depth_edram_info.pitch_tiles),
+        uint32_t(resolve_info.depth_edram_info.format),
+        uint32_t(resolve_info.depth_edram_info.msaa_samples),
+        uint32_t(resolve_info.IsClearingColor()),
+        uint32_t(resolve_info.IsClearingDepth()), 0};
     bool crop576_found = false;
     for (uint32_t i = 0; i < crop576_entry_count; ++i) {
       Crop576ResolveEntry& e = crop576_entries[i];
       if (e.edram_x == key.edram_x && e.edram_y == key.edram_y &&
           e.width == key.width && e.height == key.height &&
-          e.dest_base == key.dest_base && e.dest_length == key.dest_length) {
+          e.dest_base == key.dest_base && e.dest_length == key.dest_length &&
+          e.color_pitch_tiles == key.color_pitch_tiles &&
+          e.color_format == key.color_format &&
+          e.color_msaa == key.color_msaa && e.color_64bpp == key.color_64bpp &&
+          e.depth_pitch_tiles == key.depth_pitch_tiles &&
+          e.depth_format == key.depth_format &&
+          e.depth_msaa == key.depth_msaa &&
+          e.clear_color == key.clear_color &&
+          e.clear_depth == key.clear_depth) {
         ++e.count;
         crop576_found = true;
         break;
@@ -1293,13 +1316,18 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
       for (uint32_t i = 0; i < crop576_entry_count; ++i) {
         const Crop576ResolveEntry& e = crop576_entries[i];
         REXGPU_WARN(
-            "CROP576 resolve edram=({},{}) {}x{} bottom={} dest_base={:#x} "
-            "dest_len={} resolves_1s={}",
+            "TILE resolve edram=({},{}) {}x{} bottom={} dest_base={:#x} "
+            "dest_len={} color_pitch_tiles={} color_format={} "
+            "color_msaa={} color_64bpp={} depth_pitch_tiles={} "
+            "depth_format={} depth_msaa={} clear_color={} clear_depth={} "
+            "resolves_1s={}",
             e.edram_x, e.edram_y, e.width, e.height, e.edram_y + e.height,
-            e.dest_base, e.dest_length, e.count);
+            e.dest_base, e.dest_length, e.color_pitch_tiles, e.color_format,
+            e.color_msaa, e.color_64bpp, e.depth_pitch_tiles, e.depth_format,
+            e.depth_msaa, e.clear_color, e.clear_depth, e.count);
       }
       if (crop576_overflow) {
-        REXGPU_WARN("CROP576 resolve overflow_resolves_1s={}",
+        REXGPU_WARN("TILE resolve overflow_resolves_1s={}",
                     crop576_overflow);
       }
       crop576_entry_count = 0;
