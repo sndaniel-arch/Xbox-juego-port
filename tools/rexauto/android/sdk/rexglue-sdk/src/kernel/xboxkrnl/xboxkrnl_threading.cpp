@@ -49,6 +49,7 @@ using rex::runtime::current_ppc_context;
 // y ms bloqueado; vuelca top-5 cada 5 s si cambió y una línea WAITLONG
 // al salir de una espera >500 ms. Sin cambio de comportamiento.
 namespace {
+// Run 93: WaitMultiple/SignalAndWait/Yield instrumentados, top-15.
 // Run 92: además del top de esperas, quién señala cada objeto (WAITSIG)
 // y el LR guest de quien espera/señala, tipo dispatch y timeout pedido.
 // Solo log en esperas/señales; KeSetEventBoostPriority y KeReleaseMutant
@@ -115,7 +116,7 @@ void WaitTelemetry(const char* fn, uint32_t obj, bool infinite,
   std::vector<WaitAgg> top = g_waits;
   std::sort(top.begin(), top.end(),
             [](const WaitAgg& a, const WaitAgg& b) { return a.blocked_ms > b.blocked_ms; });
-  for (size_t i = 0; i < top.size() && i < 5; i++) {
+  for (size_t i = 0; i < top.size() && i < 15; i++) {
     REXLOG_WARN("WAITTOP fn={} tid={} obj={:#x} type={} lr={:#x} infinite={} timeout_ms={} count={} ok={} timeouts={} blocked_ms={} last_result={:#x}",
                 top[i].fn, top[i].tid, top[i].obj, top[i].obj_type, top[i].lr,
                 top[i].infinite ? 1 : 0, top[i].timeout_ms, top[i].count,
@@ -124,7 +125,7 @@ void WaitTelemetry(const char* fn, uint32_t obj, bool infinite,
   std::vector<SigAgg> sigs = g_sigs;
   std::sort(sigs.begin(), sigs.end(),
             [](const SigAgg& a, const SigAgg& b) { return a.count > b.count; });
-  for (size_t i = 0; i < sigs.size() && i < 8; i++) {
+  for (size_t i = 0; i < sigs.size() && i < 15; i++) {
     REXLOG_WARN("WAITSIG op={} tid={} obj={:#x} lr={:#x} count={}",
                 sigs[i].op, sigs[i].tid, sigs[i].obj, sigs[i].lr, sigs[i].count);
   }
@@ -746,7 +747,9 @@ u32 KeDelayExecutionThread_entry(u32 processor_mode, u32 alertable, mapped_u64 i
 }
 
 u32 NtYieldExecution_entry() {
+  auto wait_t0 = std::chrono::steady_clock::now();
   rex::thread::MaybeYield();
+  WaitTelemetry("NtYield", 0, false, wait_t0, 0);
   return X_STATUS_SUCCESS;
 }
 
@@ -1520,9 +1523,12 @@ u32 KeWaitForMultipleObjects_entry(u32 count, mapped_u32 objects_ptr, u32 wait_t
     return X_STATUS_INVALID_PARAMETER;
   }
   uint64_t timeout = timeout_ptr ? static_cast<uint64_t>(*timeout_ptr) : 0u;
+  auto wait_t0 = std::chrono::steady_clock::now();
   X_STATUS result = XObject::WaitMultiple(
       uint32_t(objects.size()), reinterpret_cast<XObject**>(objects.data()), wait_type, wait_reason,
       processor_mode, alertable, timeout_ptr ? &timeout : nullptr);
+  WaitTelemetry("KeWaitMultiple", count ? objects_ptr[0] : 0, !timeout_ptr, wait_t0, result,
+                static_cast<int64_t>(timeout), static_cast<int32_t>(count));
   if (alertable && result == X_STATUS_USER_APC) {
     // (Hunt v1.4.6, ronda 3, A3-R3-20.) GetCurrentThread() is null
     // on a host thread with no guest TLS; DeliverAPCs only when there is one.
@@ -1588,8 +1594,12 @@ u32 NtWaitForMultipleObjectsEx_entry(u32 count, mapped_u32 handles, u32 wait_typ
     return X_STATUS_INVALID_PARAMETER;
   }
   uint64_t timeout = timeout_ptr ? static_cast<uint64_t>(*timeout_ptr) : 0u;
-  return xeNtWaitForMultipleObjectsEx(count, handles, wait_type, wait_mode, alertable,
-                                      timeout_ptr ? &timeout : nullptr);
+  auto wait_t0 = std::chrono::steady_clock::now();
+  uint32_t result = xeNtWaitForMultipleObjectsEx(count, handles, wait_type, wait_mode, alertable,
+                                                 timeout_ptr ? &timeout : nullptr);
+  WaitTelemetry("NtWaitMultiple", count ? uint32_t(handles[0]) : 0, !timeout_ptr,
+                wait_t0, result, static_cast<int64_t>(timeout), static_cast<int32_t>(count));
+  return result;
 }
 
 u32 NtSignalAndWaitForSingleObjectEx_entry(u32 signal_handle, u32 wait_handle, u32 alertable,
@@ -1606,8 +1616,12 @@ u32 NtSignalAndWaitForSingleObjectEx_entry(u32 signal_handle, u32 wait_handle, u
   auto wait_object = REX_KERNEL_OBJECTS()->LookupObject<XObject>(wait_handle);
   if (signal_object && wait_object) {
     uint64_t timeout = timeout_ptr ? static_cast<uint64_t>(*timeout_ptr) : 0u;
+    auto wait_t0 = std::chrono::steady_clock::now();
     result = XObject::SignalAndWait(signal_object.get(), wait_object.get(), 3, 1, alertable,
                                     timeout_ptr ? &timeout : nullptr);
+    SigTelemetry("NtSignalAndWait", signal_handle);
+    WaitTelemetry("NtSignalAndWait", wait_handle, !timeout_ptr, wait_t0, result,
+                  static_cast<int64_t>(timeout));
   } else {
     result = X_STATUS_INVALID_HANDLE;
   }
