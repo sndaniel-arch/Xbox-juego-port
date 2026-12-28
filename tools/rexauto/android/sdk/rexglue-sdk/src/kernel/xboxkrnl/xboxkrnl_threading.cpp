@@ -1527,7 +1527,7 @@ u32 KeWaitForMultipleObjects_entry(u32 count, mapped_u32 objects_ptr, u32 wait_t
   X_STATUS result = XObject::WaitMultiple(
       uint32_t(objects.size()), reinterpret_cast<XObject**>(objects.data()), wait_type, wait_reason,
       processor_mode, alertable, timeout_ptr ? &timeout : nullptr);
-  WaitTelemetry("KeWaitMultiple", count ? objects_ptr[0] : 0, !timeout_ptr, wait_t0, result,
+  WaitTelemetry("KeWaitMultiple", count ? uint32_t(objects_ptr[0]) : 0u, !timeout_ptr, wait_t0, result,
                 static_cast<int64_t>(timeout), static_cast<int32_t>(count));
   if (alertable && result == X_STATUS_USER_APC) {
     // (Hunt v1.4.6, ronda 3, A3-R3-20.) GetCurrentThread() is null
