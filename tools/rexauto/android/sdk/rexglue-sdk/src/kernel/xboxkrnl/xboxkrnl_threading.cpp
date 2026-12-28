@@ -49,35 +49,64 @@ using rex::runtime::current_ppc_context;
 // y ms bloqueado; vuelca top-5 cada 5 s si cambió y una línea WAITLONG
 // al salir de una espera >500 ms. Sin cambio de comportamiento.
 namespace {
+// Run 92: además del top de esperas, quién señala cada objeto (WAITSIG)
+// y el LR guest de quien espera/señala, tipo dispatch y timeout pedido.
+// Solo log en esperas/señales; KeSetEventBoostPriority y KeReleaseMutant
+// dejan de ser stubs (semántica real, como Xenia).
 struct WaitAgg { const char* fn; uint32_t tid; uint32_t obj; bool infinite;
-                 uint64_t count = 0; uint64_t blocked_ms = 0; uint32_t last_result = 0; };
+                 uint32_t lr = 0; int32_t obj_type = -1; int64_t timeout_ms = -1;
+                 uint64_t count = 0; uint64_t blocked_ms = 0; uint32_t last_result = 0;
+                 uint64_t ok_count = 0; uint64_t timeout_count = 0; };
+struct SigAgg { const char* op; uint32_t tid; uint32_t obj; uint32_t lr = 0;
+                uint64_t count = 0; };
 std::mutex g_wait_mu;
 std::vector<WaitAgg> g_waits;
+std::vector<SigAgg> g_sigs;
 std::chrono::steady_clock::time_point g_wait_last_dump{};
 uint64_t g_wait_last_total_ms = 0;
+uint32_t GuestLr() {
+  auto* ctx = current_ppc_context();
+  return ctx ? static_cast<uint32_t>(ctx->lr) : 0;
+}
+void SigTelemetry(const char* op, uint32_t obj) {
+  uint32_t tid = 0;
+  if (auto* th = XThread::GetCurrentThread()) tid = th->thread_id();
+  uint32_t lr = GuestLr();
+  std::lock_guard<std::mutex> lock(g_wait_mu);
+  for (auto& g : g_sigs) {
+    if (g.op == op && g.tid == tid && g.obj == obj && g.lr == lr) { g.count++; return; }
+  }
+  if (g_sigs.size() < 128) g_sigs.push_back(SigAgg{op, tid, obj, lr, 1});
+}
 void WaitTelemetry(const char* fn, uint32_t obj, bool infinite,
-                   std::chrono::steady_clock::time_point t0, uint32_t result) {
+                   std::chrono::steady_clock::time_point t0, uint32_t result,
+                   int64_t timeout_raw = 0, int32_t obj_type = -1) {
   auto now = std::chrono::steady_clock::now();
   uint64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - t0).count();
   uint32_t tid = 0;
   if (auto* th = XThread::GetCurrentThread()) tid = th->thread_id();
+  uint32_t lr = GuestLr();
+  // timeout_raw: unidades 100 ns; negativo = relativo, 0 = poll.
+  int64_t timeout_ms = infinite ? -1 : (timeout_raw < 0 ? -timeout_raw / 10000 : timeout_raw);
   if (ms > 500) {
-    REXLOG_WARN("WAITLONG fn={} tid={} obj={:#x} infinite={} blocked_ms={} result={:#x}",
-                fn, tid, obj, infinite ? 1 : 0, ms, result);
+    REXLOG_WARN("WAITLONG fn={} tid={} obj={:#x} type={} lr={:#x} infinite={} timeout_ms={} blocked_ms={} result={:#x}",
+                fn, tid, obj, obj_type, lr, infinite ? 1 : 0, timeout_ms, ms, result);
   }
   std::lock_guard<std::mutex> lock(g_wait_mu);
   WaitAgg* slot = nullptr;
   for (auto& w : g_waits) {
-    if (w.fn == fn && w.tid == tid && w.obj == obj && w.infinite == infinite) { slot = &w; break; }
+    if (w.fn == fn && w.tid == tid && w.obj == obj && w.infinite == infinite && w.lr == lr) { slot = &w; break; }
   }
   if (!slot) {
     if (g_waits.size() >= 128) return;
-    g_waits.push_back(WaitAgg{fn, tid, obj, infinite});
+    g_waits.push_back(WaitAgg{fn, tid, obj, infinite, lr, obj_type, timeout_ms});
     slot = &g_waits.back();
   }
   slot->count++;
   slot->blocked_ms += ms;
   slot->last_result = result;
+  if (result == 0) slot->ok_count++;
+  if (result == 0x102) slot->timeout_count++;
   uint64_t total = 0;
   for (auto& w : g_waits) total += w.blocked_ms;
   if (now - g_wait_last_dump < std::chrono::seconds(5) || total == g_wait_last_total_ms) return;
@@ -87,9 +116,17 @@ void WaitTelemetry(const char* fn, uint32_t obj, bool infinite,
   std::sort(top.begin(), top.end(),
             [](const WaitAgg& a, const WaitAgg& b) { return a.blocked_ms > b.blocked_ms; });
   for (size_t i = 0; i < top.size() && i < 5; i++) {
-    REXLOG_WARN("WAITTOP fn={} tid={} obj={:#x} infinite={} count={} blocked_ms={} last_result={:#x}",
-                top[i].fn, top[i].tid, top[i].obj, top[i].infinite ? 1 : 0,
-                top[i].count, top[i].blocked_ms, top[i].last_result);
+    REXLOG_WARN("WAITTOP fn={} tid={} obj={:#x} type={} lr={:#x} infinite={} timeout_ms={} count={} ok={} timeouts={} blocked_ms={} last_result={:#x}",
+                top[i].fn, top[i].tid, top[i].obj, top[i].obj_type, top[i].lr,
+                top[i].infinite ? 1 : 0, top[i].timeout_ms, top[i].count,
+                top[i].ok_count, top[i].timeout_count, top[i].blocked_ms, top[i].last_result);
+  }
+  std::vector<SigAgg> sigs = g_sigs;
+  std::sort(sigs.begin(), sigs.end(),
+            [](const SigAgg& a, const SigAgg& b) { return a.count > b.count; });
+  for (size_t i = 0; i < sigs.size() && i < 8; i++) {
+    REXLOG_WARN("WAITSIG op={} tid={} obj={:#x} lr={:#x} count={}",
+                sigs[i].op, sigs[i].tid, sigs[i].obj, sigs[i].lr, sigs[i].count);
   }
 }
 }  // namespace
@@ -699,7 +736,7 @@ u32 KeDelayExecutionThread_entry(u32 processor_mode, u32 alertable, mapped_u64 i
 
   auto wait_t0 = std::chrono::steady_clock::now();
   X_STATUS result = thread->Delay(processor_mode, alertable, *interval_ptr);
-  WaitTelemetry("KeDelay", 0, false, wait_t0, result);
+  WaitTelemetry("KeDelay", 0, false, wait_t0, result, static_cast<int64_t>(*interval_ptr));
 
   if (alertable && result == X_STATUS_USER_APC) {
     thread->DeliverAPCs();
@@ -823,6 +860,7 @@ void KeInitializeMutant_entry(ppc_ptr_t<X_DISPATCH_HEADER> mutant_ptr, u32 initi
 }
 
 void KeInitializeEvent_entry(ppc_ptr_t<X_KEVENT> event_ptr, u32 event_type, u32 initial_state) {
+  SigTelemetry("KeInitEvent", event_ptr.guest_address());
   // (Hunt v1.4.6, ronda 3, A3-R3-07.) Zero() is null-safe, the header
   // writes below are not.
   if (!event_ptr) {
@@ -855,6 +893,7 @@ uint32_t xeKeSetEvent(X_KEVENT* event_ptr, uint32_t increment, uint32_t wait) {
 }
 
 u32 KeSetEvent_entry(ppc_ptr_t<X_KEVENT> event_ptr, u32 increment, u32 wait) {
+  SigTelemetry("KeSetEvent", event_ptr.guest_address());
   // (Hunt v1.4.6, ronda 9, A3-R9-04.) xeKeSetEvent below hands the
   // pointer straight to GetNativeObject, which reads the dispatch
   // header (and StashHandle writes it on first use). Validate the
@@ -868,6 +907,7 @@ u32 KeSetEvent_entry(ppc_ptr_t<X_KEVENT> event_ptr, u32 increment, u32 wait) {
 }
 
 u32 KePulseEvent_entry(ppc_ptr_t<X_KEVENT> event_ptr, u32 increment, u32 wait) {
+  SigTelemetry("KePulseEvent", event_ptr.guest_address());
   // (Hunt v1.4.6, ronda 9, A3-R9-04.) As in KeSetEvent_entry above.
   if (event_ptr && !GuestRangeWritable(event_ptr.guest_address(), sizeof(X_KEVENT))) {
     return 0;
@@ -882,6 +922,7 @@ u32 KePulseEvent_entry(ppc_ptr_t<X_KEVENT> event_ptr, u32 increment, u32 wait) {
 }
 
 u32 KeResetEvent_entry(ppc_ptr_t<X_KEVENT> event_ptr) {
+  SigTelemetry("KeResetEvent", event_ptr.guest_address());
   // (Hunt v1.4.6, ronda 9, A3-R9-04.) As in KeSetEvent_entry above.
   if (event_ptr && !GuestRangeWritable(event_ptr.guest_address(), sizeof(X_KEVENT))) {
     return 0;
@@ -952,6 +993,7 @@ uint32_t xeNtSetEvent(uint32_t handle, rex::be<uint32_t>* previous_state_ptr) {
 }
 
 u32 NtSetEvent_entry(u32 handle, mapped_u32 previous_state_ptr) {
+  SigTelemetry("NtSetEvent", handle);
   // (Hunt v1.4.6, ronda 9, A3-R9-02.) previous_state_ptr is a 4-byte
   // out-param written by xeNtSetEvent below when the handle is valid.
   // Validated here, where the guest address is still known (the
@@ -965,6 +1007,7 @@ u32 NtSetEvent_entry(u32 handle, mapped_u32 previous_state_ptr) {
 }
 
 u32 NtPulseEvent_entry(u32 handle, mapped_u32 previous_state_ptr) {
+  SigTelemetry("NtPulseEvent", handle);
   // (Hunt v1.4.6, ronda 9, A3-R9-02.) As in NtSetEvent_entry above:
   // 4-byte out-param, written below when the handle is valid.
   if (previous_state_ptr &&
@@ -1386,7 +1429,12 @@ u32 KeWaitForSingleObject_entry(mapped_void object_ptr, u32 wait_reason, u32 pro
   auto wait_t0 = std::chrono::steady_clock::now();
   auto result = xeKeWaitForSingleObject(object_ptr, wait_reason, processor_mode, alertable,
                                         timeout_ptr ? &timeout : nullptr);
-  WaitTelemetry("KeWaitSingle", object_ptr.guest_address(), !timeout_ptr, wait_t0, result);
+  int32_t obj_type = -1;
+  if (object_ptr && GuestRangeReadable(object_ptr.guest_address(), 1)) {
+    obj_type = *REX_KERNEL_MEMORY()->TranslateVirtual<const uint8_t*>(object_ptr.guest_address());
+  }
+  WaitTelemetry("KeWaitSingle", object_ptr.guest_address(), !timeout_ptr, wait_t0, result,
+                static_cast<int64_t>(timeout), obj_type);
   // REXKRNL_IMPORT_RESULT("KeWaitForSingleObject", "{:#x}", result);
   return result;
 }
@@ -1406,7 +1454,8 @@ u32 NtWaitForSingleObjectEx_entry(u32 object_handle, u32 wait_mode, u32 alertabl
     uint64_t timeout = timeout_ptr ? static_cast<uint64_t>(*timeout_ptr) : 0u;
     auto wait_t0 = std::chrono::steady_clock::now();
     result = object->Wait(3, wait_mode, alertable, timeout_ptr ? &timeout : nullptr);
-    WaitTelemetry("NtWaitSingle", object_handle, !timeout_ptr, wait_t0, result);
+    WaitTelemetry("NtWaitSingle", object_handle, !timeout_ptr, wait_t0, result,
+                  static_cast<int64_t>(timeout));
     if (alertable && result == X_STATUS_USER_APC) {
       // (Hunt v1.4.6, ronda 3, A3-R3-20.) GetCurrentThread() is null
       // on a host thread with no guest TLS; DeliverAPCs only when there is one.
@@ -2281,18 +2330,42 @@ u32 InterlockedFlushSList_entry(ppc_ptr_t<X_SLIST_HEADER> plist_ptr) {
   return first;
 }
 
+// Run 92: eran stubs que perdían la señal / nunca soltaban el mutant.
+// Semántica real (Xenia): KeSetEventBoostPriority = KeSetEvent(evt,1,0);
+// KeReleaseMutant suelta el mutant del llamante. WAITSIG los nombra si
+// el juego los llama (en run 91 no aparecieron en el log).
+u32 KeSetEventBoostPriority_entry(ppc_ptr_t<X_KEVENT> event_ptr) {
+  SigTelemetry("KeSetEventBoostPriority", event_ptr.guest_address());
+  if (event_ptr && !GuestRangeWritable(event_ptr.guest_address(), sizeof(X_KEVENT))) {
+    return 0;
+  }
+  return xeKeSetEvent(event_ptr, 1, 0);
+}
+u32 KeReleaseMutant_entry(ppc_ptr_t<X_DISPATCH_HEADER> mutant_ptr, u32 priority_increment,
+                          u32 abandon, u32 wait) {
+  SigTelemetry("KeReleaseMutant", mutant_ptr.guest_address());
+  if (!mutant_ptr || !GuestRangeWritable(mutant_ptr.guest_address(), sizeof(X_DISPATCH_HEADER))) {
+    return 0;
+  }
+  auto mutant = XObject::GetNativeObject<XMutant>(REX_KERNEL_STATE(), mutant_ptr, 2);
+  if (!mutant) {
+    return 0;
+  }
+  return mutant->ReleaseMutant(priority_increment, abandon != 0, wait != 0);
+}
+REX_EXPORT(__imp__KeSetEventBoostPriority, rex::kernel::xboxkrnl::KeSetEventBoostPriority_entry)
+REX_EXPORT(__imp__KeReleaseMutant, rex::kernel::xboxkrnl::KeReleaseMutant_entry)
+
 REX_EXPORT_STUB(__imp__KeInsertByKeyDeviceQueue);
 REX_EXPORT_STUB(__imp__KeInsertDeviceQueue);
 REX_EXPORT_STUB(__imp__KeInsertHeadQueue);
 REX_EXPORT_STUB(__imp__KeInsertQueue);
 // (Audit A3, ronda 6, R6-03.) Was a bare stub: r3 came back as the
 // first argument. 0 is the honest value (FALSE / previous count 0).
-REX_EXPORT_STUB_RETURN(__imp__KeReleaseMutant, 0);
 REX_EXPORT_STUB(__imp__KeRemoveByKeyDeviceQueue);
 REX_EXPORT_STUB(__imp__KeRemoveDeviceQueue);
 REX_EXPORT_STUB(__imp__KeRemoveEntryDeviceQueue);
 REX_EXPORT_STUB(__imp__KeRemoveQueue);
-REX_EXPORT_STUB(__imp__KeSetEventBoostPriority);
 REX_EXPORT_STUB(__imp__KiApcNormalRoutineNop_);
 
 u32 KeSuspendThread_entry(mapped_void kthread_ptr) {
