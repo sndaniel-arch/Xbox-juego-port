@@ -15,7 +15,9 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <memory>
+#include <string>
 #include <mutex>
 #include <vector>
 
@@ -54,60 +56,104 @@ namespace {
 // y el LR guest de quien espera/señala, tipo dispatch y timeout pedido.
 // Solo log en esperas/señales; KeSetEventBoostPriority y KeReleaseMutant
 // dejan de ser stubs (semántica real, como Xenia).
+// Run 95: ok de WaitMultiple corregido (WaitAny devuelve indice 0..count-1,
+// no solo 0), lista completa de objetos + wait_type en la clave, histograma
+// de resultados por indice, y registro de esperas EN CURSO (WAITINFLIGHT):
+// un hilo bloqueado para siempre nunca volvia y era invisible al top.
 struct WaitAgg { const char* fn; uint32_t tid; uint32_t obj; bool infinite;
                  uint32_t lr = 0; int32_t obj_type = -1; int64_t timeout_ms = -1;
+                 int32_t wait_type = -1; std::vector<uint32_t> objs;
                  uint64_t count = 0; uint64_t blocked_ms = 0; uint32_t last_result = 0;
-                 uint64_t ok_count = 0; uint64_t timeout_count = 0; };
+                 uint64_t ok_count = 0; uint64_t timeout_count = 0;
+                 uint64_t abandoned_count = 0; uint64_t hist[8] = {}; };
 struct SigAgg { const char* op; uint32_t tid; uint32_t obj; uint32_t lr = 0;
                 uint64_t count = 0; };
+struct Inflight { const char* fn; uint32_t tid; uint32_t lr = 0;
+                  int32_t wait_type = -1; std::vector<uint32_t> objs;
+                  std::chrono::steady_clock::time_point t0; };
 std::mutex g_wait_mu;
 std::vector<WaitAgg> g_waits;
 std::vector<SigAgg> g_sigs;
+std::vector<Inflight> g_inflight;
 std::chrono::steady_clock::time_point g_wait_last_dump{};
 uint64_t g_wait_last_total_ms = 0;
 uint32_t GuestLr() {
   auto* ctx = current_ppc_context();
   return ctx ? static_cast<uint32_t>(ctx->lr) : 0;
 }
+uint32_t GuestTid() {
+  if (auto* th = XThread::GetCurrentThread()) return th->thread_id();
+  return 0;
+}
+std::string ObjsStr(const std::vector<uint32_t>& objs) {
+  std::string out;
+  char buf[16];
+  for (size_t i = 0; i < objs.size() && i < 8; i++) {
+    snprintf(buf, sizeof(buf), "%s%08x", i ? "," : "", objs[i]);
+    out += buf;
+  }
+  if (objs.size() > 8) out += ",...";
+  return out;
+}
 void SigTelemetry(const char* op, uint32_t obj) {
-  uint32_t tid = 0;
-  if (auto* th = XThread::GetCurrentThread()) tid = th->thread_id();
+  uint32_t tid = GuestTid();
   uint32_t lr = GuestLr();
   std::lock_guard<std::mutex> lock(g_wait_mu);
   for (auto& g : g_sigs) {
     if (g.op == op && g.tid == tid && g.obj == obj && g.lr == lr) { g.count++; return; }
   }
-  if (g_sigs.size() < 128) g_sigs.push_back(SigAgg{op, tid, obj, lr, 1});
+  if (g_sigs.size() < 256) g_sigs.push_back(SigAgg{op, tid, obj, lr, 1});
+}
+// Registro en curso: llamar ANTES de esperar y al volver (WaitEnd).
+void WaitBegin(const char* fn, int32_t wait_type, std::vector<uint32_t> objs) {
+  std::lock_guard<std::mutex> lock(g_wait_mu);
+  if (g_inflight.size() >= 64) return;
+  g_inflight.push_back(Inflight{fn, GuestTid(), GuestLr(), wait_type, std::move(objs),
+                                std::chrono::steady_clock::now()});
+}
+void WaitEnd(const char* fn) {
+  uint32_t tid = GuestTid();
+  std::lock_guard<std::mutex> lock(g_wait_mu);
+  for (size_t i = 0; i < g_inflight.size(); i++) {
+    if (g_inflight[i].fn == fn && g_inflight[i].tid == tid) {
+      g_inflight.erase(g_inflight.begin() + static_cast<long>(i));
+      return;
+    }
+  }
 }
 void WaitTelemetry(const char* fn, uint32_t obj, bool infinite,
                    std::chrono::steady_clock::time_point t0, uint32_t result,
-                   int64_t timeout_raw = 0, int32_t obj_type = -1) {
+                   int64_t timeout_raw = 0, int32_t obj_type = -1,
+                   int32_t wait_type = -1, std::vector<uint32_t> objs = {}) {
   auto now = std::chrono::steady_clock::now();
   uint64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - t0).count();
-  uint32_t tid = 0;
-  if (auto* th = XThread::GetCurrentThread()) tid = th->thread_id();
+  uint32_t tid = GuestTid();
   uint32_t lr = GuestLr();
-  // timeout_raw: unidades 100 ns; negativo = relativo, 0 = poll.
   int64_t timeout_ms = infinite ? -1 : (timeout_raw < 0 ? -timeout_raw / 10000 : timeout_raw);
   if (ms > 500) {
-    REXLOG_WARN("WAITLONG fn={} tid={} obj={:#x} type={} lr={:#x} infinite={} timeout_ms={} blocked_ms={} result={:#x}",
-                fn, tid, obj, obj_type, lr, infinite ? 1 : 0, timeout_ms, ms, result);
+    REXLOG_WARN("WAITLONG fn={} tid={} obj={:#x} type={} wait_type={} objs={} lr={:#x} infinite={} timeout_ms={} blocked_ms={} result={:#x}",
+                fn, tid, obj, obj_type, wait_type, ObjsStr(objs), lr, infinite ? 1 : 0, timeout_ms, ms, result);
   }
   std::lock_guard<std::mutex> lock(g_wait_mu);
   WaitAgg* slot = nullptr;
   for (auto& w : g_waits) {
-    if (w.fn == fn && w.tid == tid && w.obj == obj && w.infinite == infinite && w.lr == lr) { slot = &w; break; }
+    if (w.fn == fn && w.tid == tid && w.obj == obj && w.infinite == infinite && w.lr == lr &&
+        w.wait_type == wait_type && w.objs == objs) { slot = &w; break; }
   }
   if (!slot) {
     if (g_waits.size() >= 128) return;
-    g_waits.push_back(WaitAgg{fn, tid, obj, infinite, lr, obj_type, timeout_ms});
+    g_waits.push_back(WaitAgg{fn, tid, obj, infinite, lr, obj_type, timeout_ms, wait_type, objs});
     slot = &g_waits.back();
   }
   slot->count++;
   slot->blocked_ms += ms;
   slot->last_result = result;
-  if (result == 0) slot->ok_count++;
+  // WaitAny (wait_type!=0): exito = indice 0..count-1. WaitAll/single: 0.
+  bool ok = (wait_type > 0) ? (result < objs.size()) : (result == 0);
+  if (ok) slot->ok_count++;
+  if (result < 8) slot->hist[result]++;
   if (result == 0x102) slot->timeout_count++;
+  if (result >= 0x80 && result < 0x80 + 64) slot->abandoned_count++;
   uint64_t total = 0;
   for (auto& w : g_waits) total += w.blocked_ms;
   if (now - g_wait_last_dump < std::chrono::seconds(5) || total == g_wait_last_total_ms) return;
@@ -117,15 +163,25 @@ void WaitTelemetry(const char* fn, uint32_t obj, bool infinite,
   std::sort(top.begin(), top.end(),
             [](const WaitAgg& a, const WaitAgg& b) { return a.blocked_ms > b.blocked_ms; });
   for (size_t i = 0; i < top.size() && i < 15; i++) {
-    REXLOG_WARN("WAITTOP fn={} tid={} obj={:#x} type={} lr={:#x} infinite={} timeout_ms={} count={} ok={} timeouts={} blocked_ms={} last_result={:#x}",
-                top[i].fn, top[i].tid, top[i].obj, top[i].obj_type, top[i].lr,
-                top[i].infinite ? 1 : 0, top[i].timeout_ms, top[i].count,
-                top[i].ok_count, top[i].timeout_count, top[i].blocked_ms, top[i].last_result);
+    REXLOG_WARN("WAITTOP fn={} tid={} obj={:#x} type={} wait_type={} objs={} lr={:#x} infinite={} timeout_ms={} count={} ok={} timeouts={} abandoned={} hist={}/{}/{}/{}/{} blocked_ms={} last_result={:#x}",
+                top[i].fn, top[i].tid, top[i].obj, top[i].obj_type, top[i].wait_type,
+                ObjsStr(top[i].objs), top[i].lr, top[i].infinite ? 1 : 0, top[i].timeout_ms,
+                top[i].count, top[i].ok_count, top[i].timeout_count, top[i].abandoned_count,
+                top[i].hist[0], top[i].hist[1], top[i].hist[2], top[i].hist[3], top[i].hist[4],
+                top[i].blocked_ms, top[i].last_result);
+  }
+  // Esperas en curso >2 s: el hilo que nunca vuelve aparece aqui.
+  for (auto& f : g_inflight) {
+    uint64_t age = std::chrono::duration_cast<std::chrono::milliseconds>(now - f.t0).count();
+    if (age > 2000) {
+      REXLOG_WARN("WAITINFLIGHT fn={} tid={} wait_type={} objs={} lr={:#x} age_ms={}",
+                  f.fn, f.tid, f.wait_type, ObjsStr(f.objs), f.lr, age);
+    }
   }
   std::vector<SigAgg> sigs = g_sigs;
   std::sort(sigs.begin(), sigs.end(),
             [](const SigAgg& a, const SigAgg& b) { return a.count > b.count; });
-  for (size_t i = 0; i < sigs.size() && i < 15; i++) {
+  for (size_t i = 0; i < sigs.size() && i < 25; i++) {
     REXLOG_WARN("WAITSIG op={} tid={} obj={:#x} lr={:#x} count={}",
                 sigs[i].op, sigs[i].tid, sigs[i].obj, sigs[i].lr, sigs[i].count);
   }
@@ -1429,6 +1485,7 @@ u32 KeWaitForSingleObject_entry(mapped_void object_ptr, u32 wait_reason, u32 pro
   // object_ptr.guest_address(), (uint32_t)wait_reason,
   //(uint32_t)processor_mode, (uint32_t)alertable,
   // timeout_ptr ? (int64_t)timeout : -1);
+  WaitBegin("KeWaitSingle", -1, {object_ptr.guest_address()});
   auto wait_t0 = std::chrono::steady_clock::now();
   auto result = xeKeWaitForSingleObject(object_ptr, wait_reason, processor_mode, alertable,
                                         timeout_ptr ? &timeout : nullptr);
@@ -1436,8 +1493,9 @@ u32 KeWaitForSingleObject_entry(mapped_void object_ptr, u32 wait_reason, u32 pro
   if (object_ptr && GuestRangeReadable(object_ptr.guest_address(), 1)) {
     obj_type = *REX_KERNEL_MEMORY()->TranslateVirtual<const uint8_t*>(object_ptr.guest_address());
   }
+  WaitEnd("KeWaitSingle");
   WaitTelemetry("KeWaitSingle", object_ptr.guest_address(), !timeout_ptr, wait_t0, result,
-                static_cast<int64_t>(timeout), obj_type);
+                static_cast<int64_t>(timeout), obj_type, -1, {object_ptr.guest_address()});
   // REXKRNL_IMPORT_RESULT("KeWaitForSingleObject", "{:#x}", result);
   return result;
 }
@@ -1455,10 +1513,12 @@ u32 NtWaitForSingleObjectEx_entry(u32 object_handle, u32 wait_mode, u32 alertabl
   auto object = REX_KERNEL_OBJECTS()->LookupObject<XObject>(object_handle);
   if (object) {
     uint64_t timeout = timeout_ptr ? static_cast<uint64_t>(*timeout_ptr) : 0u;
+    WaitBegin("NtWaitSingle", -1, {object_handle});
     auto wait_t0 = std::chrono::steady_clock::now();
     result = object->Wait(3, wait_mode, alertable, timeout_ptr ? &timeout : nullptr);
+    WaitEnd("NtWaitSingle");
     WaitTelemetry("NtWaitSingle", object_handle, !timeout_ptr, wait_t0, result,
-                  static_cast<int64_t>(timeout));
+                  static_cast<int64_t>(timeout), -1, -1, {object_handle});
     if (alertable && result == X_STATUS_USER_APC) {
       // (Hunt v1.4.6, ronda 3, A3-R3-20.) GetCurrentThread() is null
       // on a host thread with no guest TLS; DeliverAPCs only when there is one.
@@ -1523,12 +1583,17 @@ u32 KeWaitForMultipleObjects_entry(u32 count, mapped_u32 objects_ptr, u32 wait_t
     return X_STATUS_INVALID_PARAMETER;
   }
   uint64_t timeout = timeout_ptr ? static_cast<uint64_t>(*timeout_ptr) : 0u;
+  std::vector<uint32_t> telem_objs;
+  for (uint32_t n = 0; n < count; n++) telem_objs.push_back(uint32_t(objects_ptr[n]));
+  WaitBegin("KeWaitMultiple", static_cast<int32_t>(wait_type), telem_objs);
   auto wait_t0 = std::chrono::steady_clock::now();
   X_STATUS result = XObject::WaitMultiple(
       uint32_t(objects.size()), reinterpret_cast<XObject**>(objects.data()), wait_type, wait_reason,
       processor_mode, alertable, timeout_ptr ? &timeout : nullptr);
+  WaitEnd("KeWaitMultiple");
   WaitTelemetry("KeWaitMultiple", count ? uint32_t(objects_ptr[0]) : 0u, !timeout_ptr, wait_t0, result,
-                static_cast<int64_t>(timeout), static_cast<int32_t>(count));
+                static_cast<int64_t>(timeout), static_cast<int32_t>(count),
+                static_cast<int32_t>(wait_type), telem_objs);
   if (alertable && result == X_STATUS_USER_APC) {
     // (Hunt v1.4.6, ronda 3, A3-R3-20.) GetCurrentThread() is null
     // on a host thread with no guest TLS; DeliverAPCs only when there is one.
@@ -1594,11 +1659,16 @@ u32 NtWaitForMultipleObjectsEx_entry(u32 count, mapped_u32 handles, u32 wait_typ
     return X_STATUS_INVALID_PARAMETER;
   }
   uint64_t timeout = timeout_ptr ? static_cast<uint64_t>(*timeout_ptr) : 0u;
+  std::vector<uint32_t> telem_objs;
+  for (uint32_t n = 0; n < count && n < 64; n++) telem_objs.push_back(uint32_t(handles[n]));
+  WaitBegin("NtWaitMultiple", static_cast<int32_t>(wait_type), telem_objs);
   auto wait_t0 = std::chrono::steady_clock::now();
   uint32_t result = xeNtWaitForMultipleObjectsEx(count, handles, wait_type, wait_mode, alertable,
                                                  timeout_ptr ? &timeout : nullptr);
+  WaitEnd("NtWaitMultiple");
   WaitTelemetry("NtWaitMultiple", count ? uint32_t(handles[0]) : 0, !timeout_ptr,
-                wait_t0, result, static_cast<int64_t>(timeout), static_cast<int32_t>(count));
+                wait_t0, result, static_cast<int64_t>(timeout), static_cast<int32_t>(count),
+                static_cast<int32_t>(wait_type), telem_objs);
   return result;
 }
 
